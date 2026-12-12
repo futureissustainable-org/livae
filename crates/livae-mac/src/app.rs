@@ -304,6 +304,11 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     if before.sound != after.sound {
         crate::sound::schedule();
     }
+    if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !test_mode() {
+        livae_core::gaze::ensure_models_async(config::support_dir(), || {
+            dispatch2::DispatchQueue::main().exec_async(crate::settings::refresh);
+        });
+    }
     if before.glass != after.glass {
         crate::launcher::set_glass(after.glass);
         crate::clipboard::set_glass(after.glass);
@@ -762,7 +767,11 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
         crate::hud::show(text, NSPoint::new(crate::ui::OFFSCREEN, crate::ui::OFFSCREEN));
     }
     if let Some(kind) = args.iter().position(|a| a == "--break").and_then(|i| args.get(i + 1)) {
-        crate::breaks::show_test_break(kind == "long");
+        if kind == "look-away" {
+            crate::breaks::show_test_look_away();
+        } else {
+            crate::breaks::show_test_break(kind == "long");
+        }
     }
     if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
         let q = q.clone();

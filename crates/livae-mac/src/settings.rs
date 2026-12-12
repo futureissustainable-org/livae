@@ -21,8 +21,9 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSObject, NS
 use crate::config;
 use crate::glass::Glass;
 use livae_core::evening;
+use livae_core::gaze;
 use livae_core::icons::Icon;
-use livae_core::settings::{DrillMode, EveningFlow};
+use livae_core::settings::{BreakMode, DrillMode, EveningFlow};
 use livae_core::tokens;
 
 const W: f64 = 720.0;
@@ -79,6 +80,11 @@ struct Ui {
     ignore_reset: Retained<NSButton>,
     history_count: Retained<NSTextField>,
     breaks_status: Retained<NSTextField>,
+    break_mode: Retained<NSPopUpButton>,
+    break_mode_help: Retained<NSTextField>,
+    break_every: Retained<NSPopUpButton>,
+    break_length: Retained<NSPopUpButton>,
+    camera_access: Permission,
     journal_status: Retained<NSTextField>,
     /// The habits' names under their row, and the menus that rename and remove one.
     habits_help: Retained<NSTextField>,
@@ -246,8 +252,33 @@ define_class!(
             if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
                 let on = sw.state() == NSControlStateValueOn;
                 config::update(|s| s.breaks.enabled = on);
+                if on && config::get().breaks.mode == BreakMode::LookAway {
+                    gaze::ensure_models_async(config::support_dir(), || {
+                        dispatch2::DispatchQueue::main().exec_async(refresh);
+                    });
+                }
                 refresh();
             }
+        }
+
+        #[unsafe(method(breakModeChanged:))]
+        fn break_mode_changed(&self, sender: Option<&AnyObject>) {
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
+                let i = p.indexOfSelectedItem().clamp(0, BreakMode::ALL.len() as isize - 1) as usize;
+                let mode = BreakMode::ALL[i];
+                config::update(|s| s.breaks.mode = mode);
+                if mode == BreakMode::LookAway {
+                    gaze::ensure_models_async(config::support_dir(), || {
+                        dispatch2::DispatchQueue::main().exec_async(refresh);
+                    });
+                }
+                refresh();
+            }
+        }
+
+        #[unsafe(method(allowCamera:))]
+        fn allow_camera(&self, _s: Option<&AnyObject>) {
+            crate::camera::allow(refresh);
         }
 
         #[unsafe(method(breakEveryChanged:))]
@@ -786,6 +817,32 @@ pub fn refresh() {
         let (items, pinned) = crate::clipboard::counts();
         history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
         breaks_status.setStringValue(&NSString::from_str(&crate::breaks::status_line()));
+        if let Some(ui) = u.borrow().as_ref() {
+            let mode_idx = BreakMode::ALL.iter().position(|m| *m == s.breaks.mode).unwrap_or(0);
+            ui.break_mode.selectItemAtIndex(mode_idx as isize);
+            let look_away = s.breaks.mode == BreakMode::LookAway;
+            ui.break_every.setEnabled(!look_away);
+            ui.break_length.setEnabled(!look_away);
+            let help_line = if !look_away {
+                "Timed breaks with quotes on your schedule".to_string()
+            } else {
+                match gaze::download_status(&config::support_dir()) {
+                    gaze::DownloadStatus::Ready => "20 s every 20 min, 3 s warning, no quotes. Camera only during breaks.".to_string(),
+                    gaze::DownloadStatus::Downloading => "Downloading local gaze model (7 MB)...".to_string(),
+                    gaze::DownloadStatus::Failed(why) => format!("Gaze model download failed: {why}"),
+                    gaze::DownloadStatus::Missing => "20 s every 20 min, 3 s warning, no quotes (7 MB local model).".to_string(),
+                }
+            };
+            ui.break_mode_help.setStringValue(&NSString::from_str(&help_line));
+            ui.camera_access.set(if !look_away {
+                Access::Note("Used only in Look away mode")
+            } else {
+                match crate::camera::access() {
+                    crate::camera::CameraAccess::Authorized => Access::Allowed,
+                    crate::camera::CameraAccess::NotDetermined | crate::camera::CameraAccess::Denied => Access::Blocked,
+                }
+            });
+        }
         // The time has its own row below: here, only whether today's note is done.
         let journal_line = if !s.journal.enabled {
             "Off".to_string()
@@ -1185,6 +1242,16 @@ fn build(mtm: MainThreadMarker) {
     let breaks_status = help();
     p.row("Break reminders", &[(&breaks_on, 40.0, 22.0)], Some(&breaks_status));
     p.group();
+    let break_mode = popup(
+        BreakMode::ALL.iter().map(|m| m.label().to_string()).collect(),
+        BreakMode::ALL.iter().position(|m| *m == s.breaks.mode).unwrap_or(0),
+        sel!(breakModeChanged:),
+    );
+    let break_mode_help = help();
+    p.row("Mode", &[(&break_mode, VALUE_W, CONTROL_H)], Some(&break_mode_help));
+    let cam_allow = button("Allow…", sel!(allowCamera:));
+    let camera_access = Permission::new(&mut p, "Camera", &cam_allow);
+    p.group();
     let every = popup(BREAK_EVERY.iter().map(|m| format!("{m} min")).collect(), BREAK_EVERY.iter().position(|&m| m == s.breaks.mini_every_min).unwrap_or(1), sel!(breakEveryChanged:));
     p.row("Every", &[(&every, VALUE_W, CONTROL_H)], None);
     let length_label = |sec: u32| if sec < 60 { format!("{sec} s") } else { format!("{} min", sec / 60) };
@@ -1302,7 +1369,7 @@ fn build(mtm: MainThreadMarker) {
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
             window, glass, launcher, clipboard, folders, home_only: reset, ignored, ignore_reset, history_count,
-            breaks_status, journal_status, habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, camera_access, journal_status, habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });

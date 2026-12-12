@@ -91,12 +91,34 @@ impl Settings {
     }
 }
 
+/// How break reminders run: the classic timed break with quotes (`standard`), or a 20 s camera-gated look-away
+/// break every 20 min with a 3 s warning and no quotes (`look-away`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BreakMode {
+    #[default]
+    Standard,
+    LookAway,
+}
+
+impl BreakMode {
+    pub const ALL: [BreakMode; 2] = [BreakMode::Standard, BreakMode::LookAway];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BreakMode::Standard => "Standard (quotes)",
+            BreakMode::LookAway => "Look away (camera)",
+        }
+    }
+}
+
 /// Off until turned on in Settings. Then: 20 s mini breaks every 20 min that cannot be skipped, long breaks off,
 /// weekends off, the timer resets after 5 min away (Stretchly's rhythm).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Breaks {
     pub enabled: bool,
+    pub mode: BreakMode,
     pub mini_every_min: u32,
     pub mini_seconds: u32,
     /// A mini break cannot be skipped (Stretchly "strict mode").
@@ -122,6 +144,7 @@ impl Default for Breaks {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: BreakMode::Standard,
             mini_every_min: 20,
             mini_seconds: 20,
             mini_strict: true,
@@ -140,21 +163,40 @@ impl Default for Breaks {
 
 impl Breaks {
     /// The scheduler's rules, in seconds. A break interval, a break and a long break last at least a minute, a
-    /// second and a minute.
+    /// second and a minute. In `LookAway` mode, the rhythm is fixed to 3 s warning and 20 s every 20 min with no
+    /// long quote breaks, leaving the user's `Standard` schedule intact when switching back.
     pub fn rules(&self) -> crate::breaks::Rules {
-        crate::breaks::Rules {
-            enabled: self.enabled,
-            every: self.mini_every_min.max(1) as f64 * 60.0,
-            mini_seconds: self.mini_seconds.max(1) as f64,
-            mini_strict: self.mini_strict,
-            long_enabled: self.long_enabled,
-            long_every: self.long_every,
-            long_seconds: self.long_minutes.max(1) as f64 * 60.0,
-            long_postpone: self.long_postpone_min as f64 * 60.0,
-            weekends_off: self.weekends_off,
-            natural_reset: self.natural_reset_min as f64 * 60.0,
-            notice: self.notice_seconds as f64,
-            delay: self.delay_min.max(1) as f64 * 60.0,
+        match self.mode {
+            BreakMode::Standard => crate::breaks::Rules {
+                enabled: self.enabled,
+                mode: BreakMode::Standard,
+                every: self.mini_every_min.max(1) as f64 * 60.0,
+                mini_seconds: self.mini_seconds.max(1) as f64,
+                mini_strict: self.mini_strict,
+                long_enabled: self.long_enabled,
+                long_every: self.long_every,
+                long_seconds: self.long_minutes.max(1) as f64 * 60.0,
+                long_postpone: self.long_postpone_min as f64 * 60.0,
+                weekends_off: self.weekends_off,
+                natural_reset: self.natural_reset_min as f64 * 60.0,
+                notice: self.notice_seconds as f64,
+                delay: self.delay_min.max(1) as f64 * 60.0,
+            },
+            BreakMode::LookAway => crate::breaks::Rules {
+                enabled: self.enabled,
+                mode: BreakMode::LookAway,
+                every: 20.0 * 60.0,
+                mini_seconds: 20.0,
+                mini_strict: self.mini_strict,
+                long_enabled: false,
+                long_every: self.long_every,
+                long_seconds: self.long_minutes.max(1) as f64 * 60.0,
+                long_postpone: self.long_postpone_min as f64 * 60.0,
+                weekends_off: self.weekends_off,
+                natural_reset: self.natural_reset_min as f64 * 60.0,
+                notice: 3.0,
+                delay: self.delay_min.max(1) as f64 * 60.0,
+            },
         }
     }
 }
@@ -432,6 +474,12 @@ mod tests {
         assert_eq!((off.enabled, off.snooze_pill, off.snooze_min), (true, false, 15));
         let text = toml::to_string_pretty(&Settings::defaults_for(Platform::Windows)).unwrap();
         assert!(text.contains("evening = \"journal-then-game\"") && text.contains("snooze_pill = true") && !text.contains("games ="), "{text}");
+        // Look-away mode fixes the 20 min / 3 s / 20 s rhythm without overwriting custom Standard values.
+        let la = parse("[breaks]\nenabled = true\nmode = \"look-away\"\nmini_every_min = 90\nmini_seconds = 60\nlong_enabled = true\nnotice_seconds = 10\n").unwrap().breaks;
+        assert_eq!(la.mode, BreakMode::LookAway);
+        let lr = la.rules();
+        assert_eq!((lr.mode, lr.every, lr.mini_seconds, lr.notice, lr.long_enabled), (BreakMode::LookAway, 1200.0, 20.0, 3.0, false));
+        assert_eq!((la.mini_every_min, la.mini_seconds, la.notice_seconds), (90, 60, 10));
     }
 
     #[test]

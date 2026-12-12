@@ -270,7 +270,11 @@ pub fn run() {
         if config::flag("--clipboard") { clipboard::set_query(&q) } else { launcher::set_query(&q) }
     }
     if let Some(kind) = config::value("--break") {
-        breaks::show_test(kind == "long");
+        if kind == "look-away" {
+            breaks::show_test_look_away();
+        } else {
+            breaks::show_test(kind == "long");
+        }
     }
     // `--game <id>` opens the test note too, then that page in it.
     let game = config::value("--game").and_then(|id| livae_core::games::view::Place::from_id(&id));
@@ -399,6 +403,9 @@ fn tick() {
         launcher::settings_changed(&before, &after);
         clipboard::settings_changed(&before, &after);
         sound::settings_changed(&before, &after);
+        if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway {
+            livae_core::gaze::ensure_models_async(config::data_dir(), || {});
+        }
     }
     update::tick();
     if !config::test_mode() {
@@ -423,6 +430,18 @@ fn command(cmd: u32) {
         tray::BREAK_PAUSE_HOUR => breaks::pause_for(60),
         tray::BREAK_PAUSE_MORNING => breaks::pause_until_morning(),
         tray::BREAK_RESUME => breaks::resume(),
+        tray::BREAK_LOOK_AWAY => {
+            config::update(|s| {
+                s.breaks.mode = if s.breaks.mode == livae_core::settings::BreakMode::LookAway {
+                    livae_core::settings::BreakMode::Standard
+                } else {
+                    livae_core::settings::BreakMode::LookAway
+                };
+            });
+            if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway {
+                livae_core::gaze::ensure_models_async(config::data_dir(), || {});
+            }
+        }
         tray::EQ_TOGGLE => {
             let before = config::get();
             config::update(|s| s.sound.eq = !s.sound.eq);

@@ -85,6 +85,7 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 #   device = the output's name (empty: every output), bands = 10 dB values 32 Hz to 16 kHz, boost = dB, filters = AutoEq text.\n\
 # [windows]: liquid_glass = true draws Liquid Glass (refraction, as on the Mac); false keeps the frosted glass.\n\
 # [breaks]: break reminders, off until enabled (minutes, seconds; strict breaks cannot be skipped).\n\
+#   mode: \"standard\" (timed breaks with quotes) or \"look-away\" (20 s every 20 min, 3 s warning, no quotes, camera only during breaks).\n\
 # [journal]: the evening note; at = \"HH:MM\", file = the Markdown file it is written to (\"~\" is your user folder).\n\
 #   [[journal.habits]]: label and key, one table per daily Yes/No (add, rename the label, or delete the table; key is\n\
 #   its line name in the journal, so keep it when renaming). snooze_pill = false hides the countdown capsule after a snooze.\n\

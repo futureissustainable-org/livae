@@ -10,6 +10,7 @@ pub mod evening;
 pub mod field;
 pub mod files;
 pub mod games;
+pub mod gaze;
 pub mod history;
 pub mod icons;
 pub mod journal;

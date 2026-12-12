@@ -45,6 +45,7 @@ pub const UPDATE: u32 = 17;
 pub const UPDATE_PAGE: u32 = 18;
 pub const UPDATE_SKIP: u32 = 19;
 pub const UPDATE_CHECK: u32 = 20;
+pub const BREAK_LOOK_AWAY: u32 = 21;
 
 /// What the icon shows: (paused, the dot's colour, light taskbar).
 type Look = (bool, Option<[u8; 3]>, bool);
@@ -183,6 +184,9 @@ pub fn menu(hwnd: HWND) -> u32 {
             sub(MF_STRING, BREAK_PAUSE_HOUR, "Pause for 1 hour");
             sub(MF_STRING, BREAK_PAUSE_MORNING, "Pause until tomorrow");
             sub(MF_STRING, BREAK_RESUME, "Resume");
+            let _ = AppendMenuW(breaks, MF_SEPARATOR, 0, PCWSTR::null());
+            let look_away = s.breaks.mode == livae_core::settings::BreakMode::LookAway;
+            sub(MF_STRING | if look_away { MF_CHECKED } else { MF_UNCHECKED }, BREAK_LOOK_AWAY, "Look-away mode (camera)");
             let _ = AppendMenuW(m, MF_POPUP, breaks.0 as usize, w!("Breaks"));
         }
         // The equaliser: what it is doing, on or off, and where its profiles live (settings.toml, [sound]).

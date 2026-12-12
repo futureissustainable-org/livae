@@ -9,7 +9,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
-use livae_core::breaks::{self, Action, Break, Deck, NaiveDateTime, Quote, Rules, Scheduler, Status, Tick};
+use livae_core::breaks::{self, Action, Break, Deck, GazeState, NaiveDateTime, Quote, Rules, Scheduler, Status, Tick};
+use livae_core::gaze::MonitorLayout;
+use livae_core::settings::BreakMode;
 use livae_core::tokens::{self, text};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -68,6 +70,12 @@ struct State {
     screens: Vec<Screen>,
     /// Redraws the time line at 30 fps while a break is on screen.
     progress: Option<Retained<NSTimer>>,
+    /// Active camera tracking session, present ONLY while a look-away break is on screen.
+    camera: Option<crate::camera::Session>,
+    /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
+    paused_since: Option<f64>,
+    /// Whether the currently shown break is look-away (for the completion chime).
+    look_away_active: bool,
     _target: Retained<Target>,
     _timer: Retained<NSTimer>,
 }
@@ -78,8 +86,17 @@ struct Screen {
     _blur: Retained<NSVisualEffectView>,
     /// The part of the time line still to go.
     fill: Retained<NSView>,
-    /// Minutes and seconds left, long breaks only.
+    /// Minutes and seconds left (long breaks) or big seconds left (look-away breaks).
     time: Option<Retained<NSTextField>>,
+    /// Calm 1-line gaze prompt (look-away breaks only).
+    prompt: Option<Retained<NSTextField>>,
+    /// Secondary safety escape shown after 45 s paused without progress (look-away breaks only).
+    switch_timed: Option<Retained<NSButton>>,
+    /// Primary "Skip break" button, re-centred when `switch_timed` appears.
+    skip_btn: Retained<NSButton>,
+    /// Screen width and control row baseline for re-centring.
+    width: f64,
+    control_y: f64,
 }
 
 thread_local! {
@@ -175,6 +192,12 @@ define_class!(
         fn postpone(&self, _s: Option<&AnyObject>) {
             act(|s, r, _, _| s.postpone(r));
         }
+
+        #[unsafe(method(switchTimed:))]
+        fn switch_timed(&self, _s: Option<&AnyObject>) {
+            let now = breaks::clock().0;
+            on_gaze(now, GazeState::Degraded(breaks::GazeReason::Unavailable));
+        }
     }
 );
 
@@ -266,6 +289,9 @@ pub fn install(mtm: MainThreadMarker) {
             focus_checked: 0.0,
             screens: Vec::new(),
             progress: None,
+            camera: None,
+            paused_since: None,
+            look_away_active: false,
             _target: target,
             _timer: timer,
         })
@@ -365,7 +391,14 @@ fn tick() {
             focus: !test && FOCUS.load(Ordering::SeqCst),
             other_app: st.stretchly && !test,
         };
-        let action = st.scheduler.tick(&r, t);
+        let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
+        let mut action = st.scheduler.tick(&r, t);
+        if action == Action::None
+            && let Some(cam) = st.camera.as_mut()
+            && let Some(stalled) = cam.check_stall(now)
+        {
+            action = st.scheduler.set_gaze(now, stalled);
+        }
         // Focus matters only near a break, or while it holds one; reading it starts a process.
         let near = match st.scheduler.status(&r) {
             Status::Next { seconds, .. } => seconds <= r.notice + 30.0,
@@ -377,15 +410,81 @@ fn tick() {
             check_focus();
         }
         if let Some(b) = st.scheduler.running() {
-            let left = NSString::from_str(&breaks::minutes_seconds(b.left(now)));
-            for time in st.screens.iter().filter_map(|s| s.time.as_ref()) {
-                time.setStringValue(&left);
-            }
+            refresh_look_away_ui(st, b, now);
         }
-        Some(action)
+        Some((action, completed_look_away && action == Action::End && !t.away))
     });
-    if let Some(a) = action {
+    if let Some((a, completed_look_away)) = action {
         apply(a);
+        if completed_look_away {
+            done_chime();
+        }
+    }
+}
+
+fn refresh_look_away_ui(st: &mut State, b: Break, now: f64) {
+    let text = if b.is_look_away() {
+        breaks::countdown(b.left(now))
+    } else {
+        breaks::minutes_seconds(b.left(now))
+    };
+    let left = NSString::from_str(&text);
+    for time in st.screens.iter().filter_map(|s| s.time.as_ref()) {
+        time.setStringValue(&left);
+    }
+    if b.is_look_away() {
+        if b.counting {
+            st.paused_since = None;
+        } else {
+            st.paused_since.get_or_insert(now);
+        }
+        let show_escape = st.paused_since.is_some_and(|s| now - s >= 45.0) && !matches!(b.gaze, Some(GazeState::Degraded(_)));
+        let prompt = b.gaze.unwrap_or(GazeState::Starting).prompt();
+        let prompt_ns = NSString::from_str(prompt);
+        let fill_alpha = if b.counting { 1.0 } else { 0.35 };
+        for sc in &st.screens {
+            if let Some(p) = &sc.prompt {
+                p.setStringValue(&prompt_ns);
+            }
+            if let Some(btn) = &sc.switch_timed {
+                let was_hidden = btn.isHidden();
+                btn.setHidden(!show_escape);
+                if was_hidden != !show_escape {
+                    let hit = tokens::size::HIT;
+                    let sw = btn.frame().size.width;
+                    let dw = sc.skip_btn.frame().size.width;
+                    let spacing = tokens::space::S2;
+                    if show_escape {
+                        let start = ((sc.width - sw - dw - spacing) / 2.0).round();
+                        btn.setFrame(NSRect::new(NSPoint::new(start, sc.control_y), NSSize::new(sw, hit)));
+                        sc.skip_btn.setFrame(NSRect::new(NSPoint::new(start + sw + spacing, sc.control_y), NSSize::new(dw, hit)));
+                    } else {
+                        let start = ((sc.width - dw) / 2.0).round();
+                        sc.skip_btn.setFrame(NSRect::new(NSPoint::new(start, sc.control_y), NSSize::new(dw, hit)));
+                    }
+                }
+            }
+            sc.fill.setAlphaValue(fill_alpha);
+        }
+    }
+}
+
+fn on_gaze(now: f64, state: GazeState) {
+    let action = STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let st = slot.as_mut()?;
+        let was_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away());
+        let action = st.scheduler.set_gaze(now, state);
+        if let Some(b) = st.scheduler.running() {
+            refresh_look_away_ui(st, b, now);
+        }
+        Some((action, was_look_away && action == Action::End))
+    });
+    if let Some((a, completed)) = action {
+        apply(a);
+        if completed {
+            done_chime();
+        }
     }
 }
 
@@ -448,6 +547,17 @@ pub fn show_test_notice(long: bool) {
 
 pub fn show_test_break(long: bool) {
     act(|s, r, now, _| s.start_now(r, now, Some(long)));
+}
+
+/// `--break look-away`: a look-away break at once (without altering saved settings).
+pub fn show_test_look_away() {
+    act(|s, r, now, _| {
+        let mut lr = r.clone();
+        lr.enabled = true;
+        lr.mini_seconds = 20.0;
+        lr.notice = 3.0;
+        s.start_now_mode(&lr, now, Some(false), Some(BreakMode::LookAway))
+    });
 }
 
 /// A break is due: its warning is counting down (the menu-bar mark and menu say so).
@@ -575,8 +685,8 @@ impl Aura {
         unsafe { self.sweep.setColors(Some(&NSArray::from_slice(&colors))) };
     }
 
-    /// Fit the capsule (`w` by `h`) and step to `seconds` left; `fresh` starts the run from the top.
-    fn tick(&self, w: f64, h: f64, seconds: u32, fresh: bool) {
+    /// Fit the capsule (`w` by `h`) and step to `seconds` left out of `total`; `fresh` starts the run from the top.
+    fn tick(&self, w: f64, h: f64, seconds: u32, total: f64, fresh: bool) {
         let reduce = crate::motion::reduce();
         self.view.setHidden(reduce);
         if reduce {
@@ -594,7 +704,9 @@ impl Aura {
             self.sweep.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(d, d)));
             self.sweep.setPosition(CGPoint::new(w / 2.0, h / 2.0));
         });
-        let left = f64::from(seconds.clamp(1, 10));
+        let span = total.clamp(1.0, 10.0);
+        let left = f64::from(seconds).clamp(1.0, span);
+        let progress = if span <= 1.0 { 1.0 } else { (span - left) / (span - 1.0) };
         if fresh {
             self.sweep.removeAllAnimations();
             self.sweep.setSpeed(1.0);
@@ -611,13 +723,13 @@ impl Aura {
             turn.setRemovedOnCompletion(false);
             self.sweep.addAnimation_forKey(&turn, Some(ns_string!("livae.aura")));
         }
-        // A new speed from where the arc is now: the lap shortens 0.16 s each second, no jump.
+        // A new speed from where the arc is now: speeds up cleanly over `span` seconds (3 s or 10 s), no jump.
         let local = self.sweep.convertTime_fromLayer(CACurrentMediaTime(), None);
         self.sweep.setTimeOffset(local);
         self.sweep.setBeginTime(CACurrentMediaTime());
-        self.sweep.setSpeed((TURN / (TURN - (10.0 - left) * 0.16)) as f32);
-        // Brighter as it nears: the lead-in grows from 0.55 at 10 s to full white at 1 s (eased by the implicit fade).
-        self.light(0.55 + 0.45 * (10.0 - left) / 9.0);
+        self.sweep.setSpeed((TURN / (TURN - progress * 1.44)) as f32);
+        // Brighter as it nears: the lead-in grows from 0.55 to full white at 1 s.
+        self.light(0.55 + 0.45 * progress);
     }
 }
 
@@ -645,6 +757,20 @@ fn chime() {
         return;
     }
     CHIMED.with(|c| c.set(unix_now()));
+    if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
+        sound.play();
+    }
+}
+
+/// Gentle chime when a look-away break completes so the user knows they can look back.
+fn done_chime() {
+    if !config::get().breaks.sound {
+        return;
+    }
+    if crate::app::offscreen() {
+        eprintln!("livae: look-away break done chime (silent in a test copy)");
+        return;
+    }
     if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
         sound.play();
     }
@@ -688,7 +814,8 @@ fn notice(seconds: u32, long: bool) {
         n.panel.setFrame_display(NSRect::new(origin, NSSize::new(w + 2.0 * GLOW, NOTICE_H + 2.0 * GLOW)), true);
         n.cap.setFrame(NSRect::new(NSPoint::new(GLOW, GLOW), NSSize::new(w, NOTICE_H)));
         n._surface.setFrame(n.cap.bounds());
-        n.aura.tick(w, NOTICE_H, seconds, !shown);
+        let total = rules().notice.max(f64::from(seconds));
+        n.aura.tick(w, NOTICE_H, seconds, total, !shown);
         if !shown {
             n.panel.orderFrontRegardless();
             ui::test_backdrop(&n.panel);
@@ -788,7 +915,7 @@ fn bar(mtm: MainThreadMarker, frame: NSRect, color: &NSColor) -> Retained<NSView
     view
 }
 
-fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, postpone: Option<u32>, target: &Target) -> Screen {
+fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: Option<&Quote>, postpone: Option<u32>, target: &Target) -> Screen {
     let (w, h) = (frame.size.width, frame.size.height);
     let panel = BreakPanel::new(mtm, frame);
     // The desktop, strongly blurred (the system's dark HUD blur, as Stretchly's break had); the shade dims it.
@@ -800,27 +927,53 @@ fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, postpon
     let v: &NSView = &blur;
     v.addSubview(&shade(mtm, frame.size));
 
-    // The quote with the owner's line breaks, and its author.
-    let column = ui::fit(w - 2.0 * tokens::space::S12, tokens::space::S32 * 2.0, MEASURE);
-    let x = ((w - column) / 2.0).round();
-    let font = crate::font::sans(QUOTE, unsafe { NSFontWeightRegular });
-    let words = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-    words.setSelectable(false);
-    words.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-    words.setAttributedStringValue(&styled(&quote.text, &font, TEXT, (QUOTE * QUOTE_LEADING).round()));
-    let fit = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(column, 10_000.0));
-    let words_h = words.cell().map(|c| c.cellSizeForBounds(fit).height).unwrap_or(QUOTE * QUOTE_LEADING).ceil();
-    let (gap, author_h) = if quote.author.is_some() { (AUTHOR_GAP, text::BODY.leading) } else { (0.0, 0.0) };
-    let block = words_h + gap + author_h;
-    let top = (h * (1.0 - FROM_TOP) + block / 2.0).round().min(h - tokens::space::S12);
-    words.setFrame(NSRect::new(NSPoint::new(x, top - words_h), NSSize::new(column, words_h)));
-    v.addSubview(&words);
-    if let Some(name) = &quote.author {
-        let author = ui::label(mtm, text::BODY.size, SECONDARY);
-        author.setAlignment(NSTextAlignment::Center);
-        author.setStringValue(&NSString::from_str(name));
-        author.setFrame(NSRect::new(NSPoint::new(x, top - words_h - gap - author_h), NSSize::new(column, author_h)));
-        v.addSubview(&author);
+    let mut look_away_time: Option<Retained<NSTextField>> = None;
+    let mut prompt_field: Option<Retained<NSTextField>> = None;
+
+    if b.is_look_away() {
+        // Look-away mode: NO quotes. Calm large tabular seconds and a single quiet gaze prompt.
+        let count = ui::label(mtm, 48.0, TEXT);
+        count.setFont(Some(&crate::font::digits(48.0, unsafe { NSFontWeightRegular })));
+        count.setAlignment(NSTextAlignment::Center);
+        count.setStringValue(&NSString::from_str(&breaks::countdown(b.seconds)));
+        let count_h = 58.0;
+        let prompt = ui::label(mtm, text::BODY.size, SECONDARY);
+        prompt.setAlignment(NSTextAlignment::Center);
+        prompt.setStringValue(&NSString::from_str(b.gaze.unwrap_or(GazeState::Starting).prompt()));
+        let prompt_h = text::BODY.leading;
+        let block = count_h + tokens::space::S3 + prompt_h;
+        let top = (h * (1.0 - FROM_TOP) + block / 2.0).round().min(h - tokens::space::S12);
+        let col = ui::fit(w - 2.0 * tokens::space::S12, tokens::space::S32 * 2.0, MEASURE);
+        let cx = ((w - col) / 2.0).round();
+        count.setFrame(NSRect::new(NSPoint::new(cx, top - count_h), NSSize::new(col, count_h)));
+        prompt.setFrame(NSRect::new(NSPoint::new(cx, top - count_h - tokens::space::S3 - prompt_h), NSSize::new(col, prompt_h)));
+        v.addSubview(&count);
+        v.addSubview(&prompt);
+        look_away_time = Some(count);
+        prompt_field = Some(prompt);
+    } else if let Some(quote) = quote {
+        // The quote with the owner's line breaks, and its author.
+        let column = ui::fit(w - 2.0 * tokens::space::S12, tokens::space::S32 * 2.0, MEASURE);
+        let x = ((w - column) / 2.0).round();
+        let font = crate::font::sans(QUOTE, unsafe { NSFontWeightRegular });
+        let words = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
+        words.setSelectable(false);
+        words.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        words.setAttributedStringValue(&styled(&quote.text, &font, TEXT, (QUOTE * QUOTE_LEADING).round()));
+        let fit = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(column, 10_000.0));
+        let words_h = words.cell().map(|c| c.cellSizeForBounds(fit).height).unwrap_or(QUOTE * QUOTE_LEADING).ceil();
+        let (gap, author_h) = if quote.author.is_some() { (AUTHOR_GAP, text::BODY.leading) } else { (0.0, 0.0) };
+        let block = words_h + gap + author_h;
+        let top = (h * (1.0 - FROM_TOP) + block / 2.0).round().min(h - tokens::space::S12);
+        words.setFrame(NSRect::new(NSPoint::new(x, top - words_h), NSSize::new(column, words_h)));
+        v.addSubview(&words);
+        if let Some(name) = &quote.author {
+            let author = ui::label(mtm, text::BODY.size, SECONDARY);
+            author.setAlignment(NSTextAlignment::Center);
+            author.setStringValue(&NSString::from_str(name));
+            author.setFrame(NSRect::new(NSPoint::new(x, top - words_h - gap - author_h), NSSize::new(column, author_h)));
+            v.addSubview(&author);
+        }
     }
 
     // The time line; long breaks add minutes and seconds under it, then the controls. When controls show,
@@ -828,21 +981,29 @@ fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, postpon
     // "Skip break" is always there, strict breaks too: the way out when a break lands at the worst moment. It replaces
     // Delay and the counted Skip (one control, 03.11.2026).
     let delay = quiet_button(mtm, "Skip break", sel!(delay:), target);
-    let buttons: Vec<Retained<NSButton>> = postpone
+    let switch_timed = b.is_look_away().then(|| {
+        let btn = quiet_button(mtm, "Switch to timed", sel!(switchTimed:), target);
+        btn.setHidden(true);
+        btn
+    });
+    let visible_buttons: Vec<Retained<NSButton>> = postpone
         .map(|m| quiet_button(mtm, &format!("Postpone {m} min"), sel!(postpone:), target))
         .into_iter()
-        .chain([delay])
+        .chain([delay.clone()])
         .collect();
     let row_h = text::LABEL.leading;
-    let below = if b.long { TIME_GAP + row_h } else { 0.0 } + if buttons.is_empty() { 0.0 } else { CONTROL_GAP + row_h };
-    let line_y = if buttons.is_empty() { LINE_Y } else { LINE_Y.max(below + tokens::space::S8) };
+    let below = if b.long { TIME_GAP + row_h } else { 0.0 } + if visible_buttons.is_empty() { 0.0 } else { CONTROL_GAP + row_h };
+    let line_y = if visible_buttons.is_empty() { LINE_Y } else { LINE_Y.max(below + tokens::space::S8) };
     let track = bar(mtm, NSRect::new(NSPoint::new(((w - LINE_W) / 2.0).round(), line_y), NSSize::new(LINE_W, LINE_H)), &ui::white(0.12));
     let fill = bar(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(LINE_W, LINE_H)), &ui::rgb(TEXT));
+    if b.is_look_away() && !b.counting {
+        fill.setAlphaValue(0.35);
+    }
     track.addSubview(&fill);
     v.addSubview(&track);
 
     let mut row_top = line_y;
-    let time = b.long.then(|| {
+    let long_time = b.long.then(|| {
         let t = ui::label(mtm, text::LABEL.size, SECONDARY);
         t.setFont(Some(&crate::font::digits(text::LABEL.size, unsafe { NSFontWeightRegular })));
         t.setAlignment(NSTextAlignment::Center);
@@ -854,17 +1015,23 @@ fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, postpon
     });
 
     let row_y = row_top - CONTROL_GAP - row_h;
-    let widths: Vec<f64> = buttons.iter().map(|b| b.frame().size.width + 2.0 * tokens::space::S3).collect();
+    let hit = tokens::size::HIT;
+    let control_y = row_y + (row_h - hit) / 2.0;
+    let widths: Vec<f64> = visible_buttons.iter().map(|b| b.frame().size.width + 2.0 * tokens::space::S3).collect();
     let spacing = tokens::space::S2;
     let mut bx = ((w - widths.iter().sum::<f64>() - spacing * widths.len().saturating_sub(1) as f64) / 2.0).round();
-    for (button, bw) in buttons.iter().zip(widths) {
-        let hit = tokens::size::HIT;
-        button.setFrame(NSRect::new(NSPoint::new(bx, row_y + (row_h - hit) / 2.0), NSSize::new(bw, hit)));
+    for (button, bw) in visible_buttons.iter().zip(widths) {
+        button.setFrame(NSRect::new(NSPoint::new(bx, control_y), NSSize::new(bw, hit)));
         v.addSubview(button);
         bx += bw + spacing;
     }
+    if let Some(btn) = &switch_timed {
+        let sw = btn.frame().size.width + 2.0 * tokens::space::S3;
+        btn.setFrame(NSRect::new(NSPoint::new(0.0, control_y), NSSize::new(sw, hit)));
+        v.addSubview(btn);
+    }
 
-    Screen { panel, _blur: blur, fill, time }
+    Screen { panel, _blur: blur, fill, time: look_away_time.or(long_time), prompt: prompt_field, switch_timed, skip_btn: delay, width: w, control_y }
 }
 
 /// Draws the time line at 30 fps while a break is on screen.
@@ -874,15 +1041,41 @@ fn start_progress() -> Retained<NSTimer> {
             let slot = c.borrow();
             let Some(st) = slot.as_ref() else { return };
             let Some(b) = st.scheduler.running() else { return };
-            let width = LINE_W * (b.left(unix_now()) / b.seconds.max(1.0)).clamp(0.0, 1.0);
+            let left = b.left(unix_now());
+            let width = LINE_W * (left / b.seconds.max(1.0)).clamp(0.0, 1.0);
+            let label = b.is_look_away().then(|| NSString::from_str(&breaks::countdown(left)));
             for s in &st.screens {
                 s.fill.setFrameSize(NSSize::new(width, LINE_H));
+                if let (Some(t), Some(ns)) = (&s.time, &label)
+                    && t.stringValue() != *ns
+                {
+                    t.setStringValue(ns);
+                }
             }
         })
     });
     let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &step) };
     unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     timer
+}
+
+/// Infer whether additional displays sit to the left or right of the primary display.
+fn monitor_layout(main: Option<NSRect>, frames: &[NSRect]) -> MonitorLayout {
+    let Some(m) = main else { return MonitorLayout::default() };
+    let mut layout = MonitorLayout::default();
+    let mid = m.origin.x + m.size.width * 0.5;
+    for f in frames {
+        if *f == m {
+            continue;
+        }
+        let fx = f.origin.x + f.size.width * 0.5;
+        if fx < mid - 10.0 {
+            layout.extra_left = true;
+        } else if fx > mid + 10.0 {
+            layout.extra_right = true;
+        }
+    }
+    layout
 }
 
 fn show(b: Break) {
@@ -892,7 +1085,7 @@ fn show(b: Break) {
     if unix_now() - CHIMED.with(Cell::get) > 30.0 {
         chime();
     }
-    let quote = next_quote();
+    let quote = b.show_quotes().then(next_quote);
     let r = rules();
     let Some((postpone, target)) = STATE.with(|c| {
         c.borrow().as_ref().map(|st| {
@@ -909,7 +1102,7 @@ fn show(b: Break) {
     } else {
         NSScreen::screens(mtm).iter().map(|s| s.frame()).collect()
     };
-    let screens: Vec<Screen> = frames.iter().map(|&f| build(mtm, f, &b, &quote, postpone, &target)).collect();
+    let screens: Vec<Screen> = frames.iter().map(|&f| build(mtm, f, &b, quote.as_ref(), postpone, &target)).collect();
     for (s, frame) in screens.iter().zip(&frames) {
         s.panel.setAlphaValue(0.0);
         // The main screen's break takes the keyboard (Esc, and typing pauses with the break); an offscreen
@@ -923,10 +1116,19 @@ fn show(b: Break) {
     }
     fade(screens.iter().map(|s| s.panel.clone()).collect(), 0.0, 1.0, FADE_IN_MS, || {});
     let progress = start_progress();
+    let camera = b.is_look_away().then(|| {
+        let layout = monitor_layout(main, &frames);
+        crate::camera::Session::start(config::support_dir(), layout, |state| {
+            on_gaze(breaks::clock().0, state);
+        })
+    });
     STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.screens = screens;
             st.progress = Some(progress);
+            st.camera = camera;
+            st.paused_since = b.is_look_away().then(|| breaks::clock().0);
+            st.look_away_active = b.is_look_away();
         }
     });
 }
@@ -936,6 +1138,12 @@ fn take_screens() -> Vec<Screen> {
         c.borrow_mut()
             .as_mut()
             .map(|st| {
+                // Stop the camera FIRST so the macOS green LED turns off immediately (before fade-out).
+                if let Some(mut cam) = st.camera.take() {
+                    cam.stop();
+                }
+                st.paused_since = None;
+                st.look_away_active = false;
                 if let Some(t) = st.progress.take() {
                     t.invalidate();
                 }
