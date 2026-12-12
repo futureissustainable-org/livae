@@ -12,13 +12,13 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use livae_core::breaks::{self, GazeReason, GazeState};
 use livae_core::gaze::{self, GazeEngine, LookAwayFilter, MonitorLayout};
 use windows::core::{s, w, HRESULT, Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, E_ACCESSDENIED, HMODULE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MFMediaType_Video,
     MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -28,7 +28,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(166);
@@ -171,10 +171,8 @@ type FnMfCreateMediaType = unsafe extern "system" fn(*mut *mut c_void) -> HRESUL
 type FnMfEnumDeviceSources = unsafe extern "system" fn(*mut c_void, *mut *mut *mut c_void, *mut u32) -> HRESULT;
 type FnMfCreateSourceReader = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 
+#[derive(Clone, Copy)]
 struct MfApi {
-    mfplat: HMODULE,
-    mf: HMODULE,
-    mfreadwrite: HMODULE,
     startup: FnMfStartup,
     shutdown: FnMfShutdown,
     create_attributes: FnMfCreateAttributes,
@@ -189,48 +187,24 @@ unsafe fn load_sym<T: Copy>(module: HMODULE, name: PCSTR) -> Option<T> {
 }
 
 impl MfApi {
-    fn load() -> Result<Self, GazeReason> {
-        unsafe {
-            let load_dll = |name: PCWSTR| LoadLibraryW(name).map_err(|_| GazeReason::Unavailable);
+    /// Load Media Foundation DLLs strictly from System32 once per process (no CWD/PATH fallback, no unsafe unload).
+    fn get() -> Result<Self, GazeReason> {
+        static API: OnceLock<Option<MfApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let load_dll = |name: PCWSTR| LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok();
             let mfplat = load_dll(w!("mfplat.dll"))?;
-            let mf = match load_dll(w!("mf.dll")) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = FreeLibrary(mfplat);
-                    return Err(e);
-                }
-            };
-            let mfreadwrite = match load_dll(w!("mfreadwrite.dll")) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = FreeLibrary(mf);
-                    let _ = FreeLibrary(mfplat);
-                    return Err(e);
-                }
-            };
-            let resolve = || -> Option<Self> {
-                Some(Self {
-                    mfplat,
-                    mf,
-                    mfreadwrite,
-                    startup: load_sym(mfplat, s!("MFStartup"))?,
-                    shutdown: load_sym(mfplat, s!("MFShutdown"))?,
-                    create_attributes: load_sym(mfplat, s!("MFCreateAttributes"))?,
-                    create_media_type: load_sym(mfplat, s!("MFCreateMediaType"))?,
-                    enum_device_sources: load_sym(mf, s!("MFEnumDeviceSources"))?,
-                    create_source_reader: load_sym(mfreadwrite, s!("MFCreateSourceReaderFromMediaSource"))?,
-                })
-            };
-            match resolve() {
-                Some(api) => Ok(api),
-                None => {
-                    let _ = FreeLibrary(mfreadwrite);
-                    let _ = FreeLibrary(mf);
-                    let _ = FreeLibrary(mfplat);
-                    Err(GazeReason::Unavailable)
-                }
-            }
-        }
+            let mf = load_dll(w!("mf.dll"))?;
+            let mfreadwrite = load_dll(w!("mfreadwrite.dll"))?;
+            Some(Self {
+                startup: load_sym(mfplat, s!("MFStartup"))?,
+                shutdown: load_sym(mfplat, s!("MFShutdown"))?,
+                create_attributes: load_sym(mfplat, s!("MFCreateAttributes"))?,
+                create_media_type: load_sym(mfplat, s!("MFCreateMediaType"))?,
+                enum_device_sources: load_sym(mf, s!("MFEnumDeviceSources"))?,
+                create_source_reader: load_sym(mfreadwrite, s!("MFCreateSourceReaderFromMediaSource"))?,
+            })
+        })
+        .ok_or(GazeReason::Unavailable)
     }
 
     fn create_attributes(&self, initial_size: u32) -> Result<IMFAttributes, GazeReason> {
@@ -256,16 +230,6 @@ impl MfApi {
     }
 }
 
-impl Drop for MfApi {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = FreeLibrary(self.mfreadwrite);
-            let _ = FreeLibrary(self.mf);
-            let _ = FreeLibrary(self.mfplat);
-        }
-    }
-}
-
 struct MfGuard {
     api: MfApi,
     com_ok: bool,
@@ -282,7 +246,6 @@ impl Drop for MfGuard {
                 CoUninitialize();
             }
         }
-        // `self.api` drops right after this body, freeing the DLL handles after MFShutdown.
     }
 }
 
@@ -299,7 +262,7 @@ fn run_mf_loop(
     frame_seen: &Arc<AtomicBool>,
     on_state: &Arc<dyn Fn(GazeState) + Send + Sync>,
 ) -> Result<(), GazeReason> {
-    let api = MfApi::load()?;
+    let api = MfApi::get()?;
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_ok = com_hr.is_ok();
     let mf_hr = unsafe { (api.startup)(MF_VERSION, MFSTARTUP_NOSOCKET) };

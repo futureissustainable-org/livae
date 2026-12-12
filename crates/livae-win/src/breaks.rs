@@ -214,7 +214,9 @@ pub fn tick() {
         };
         let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
         let mut action = st.scheduler.tick(&r, t);
+        let already_degraded = st.scheduler.running().is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_))));
         if action == Action::None
+            && !already_degraded
             && let Some(cam) = st.camera.as_mut()
             && let Some(stalled) = cam.check_stall(now)
         {
