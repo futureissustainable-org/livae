@@ -403,7 +403,7 @@ fn tick() {
         launcher::settings_changed(&before, &after);
         clipboard::settings_changed(&before, &after);
         sound::settings_changed(&before, &after);
-        if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway {
+        if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
             livae_core::gaze::ensure_models_async(config::data_dir(), || {});
         }
     }
@@ -438,7 +438,7 @@ fn command(cmd: u32) {
                     livae_core::settings::BreakMode::LookAway
                 };
             });
-            if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway {
+            if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
                 livae_core::gaze::ensure_models_async(config::data_dir(), || {});
             }
         }

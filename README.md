@@ -120,6 +120,7 @@ rules: `DESIGN.md`.
   `THIRD_PARTY_RUSTCAST_LICENSE.md`).
 - Icons from [Lucide](https://lucide.dev) (ISC, see `THIRD_PARTY_LUCIDE_LICENSE.md`).
 - Liquid Glass on Windows drawn with [liquid-rust](https://github.com/al1h3n/liquid-rust) (MIT or Apache-2.0).
+- Optional local look-away breaks run on [rten](https://github.com/robertknight/rten) (MIT or Apache-2.0) with ONNX exports of Google's MediaPipe Face Landmarker models (Apache-2.0, downloaded on demand).
 - Livae Sans, the app's typeface (SIL Open Font License, `assets/fonts/OFL.txt`), is a modified version of Host Grotesk,
   Geist, Schibsted Grotesk, Inter Tight, Archivo and Funnel Sans, all under the same licence.
 

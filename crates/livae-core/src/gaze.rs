@@ -7,7 +7,7 @@
 //!
 //! Executed in pure Rust through `rten` (MIT/Apache-2.0, CPU SIMD, zero C++ runtime dependencies).
 //! Models load only when a look-away break starts and are dropped when the break ends (0 idle RAM).
-//! Camera frames are processed in pre-allocated buffers in memory and never written to disk.
+//! Camera frames are processed in reusable in-memory input buffers and never written to disk.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rten::{Model, Value};
 use rten_tensor::prelude::*;
-use rten_tensor::Tensor;
+use rten_tensor::TensorView;
 use sha2::{Digest, Sha256};
 
 use crate::breaks::{GazeReason, GazeState};
@@ -30,26 +30,24 @@ pub struct ModelSpec {
     pub sha256: &'static str,
 }
 
-const MODEL_BASE: &str = "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/main";
-
-/// Pinned Apache-2.0 ONNX exports of Google's `face_landmarker.task` (float16 v1).
+/// Pinned Apache-2.0 ONNX exports of Google's `face_landmarker.task` (float16 v1, immutable commit pin).
 pub const MODELS: [ModelSpec; 3] = [
     ModelSpec {
         file: "face_detector.onnx",
-        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/main/face_detector.onnx",
-        size: 419_179,
+        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/5c3cc92b90fee044d05504404ed52983b3fd8eab/face_detector.onnx",
+        size: 418_475,
         sha256: "c0a93c2f5bbe0fafeb24c0ae3443f9f941f0e3e9019e0ac69453a2e638cb3242",
     },
     ModelSpec {
         file: "face_landmarks_detector.onnx",
-        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/main/face_landmarks_detector.onnx",
-        size: 4_921_394,
+        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/5c3cc92b90fee044d05504404ed52983b3fd8eab/face_landmarks_detector.onnx",
+        size: 4_921_016,
         sha256: "3cdfb2d9d9b3cfea1420e399e4a580b020083f91440ca68d3682bd0f2626a2e3",
     },
     ModelSpec {
         file: "face_blendshapes.onnx",
-        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/main/face_blendshapes.onnx",
-        size: 1_884_132,
+        url: "https://huggingface.co/t9749/mediapipe-face-landmarker-onnx/resolve/5c3cc92b90fee044d05504404ed52983b3fd8eab/face_blendshapes.onnx",
+        size: 1_883_829,
         sha256: "3f2e7be8748d33766f8078f7165ab1da72aad0c90956ad56b0046eca96134715",
     },
 ];
@@ -64,18 +62,21 @@ pub fn models_ready(support_dir: &Path) -> bool {
     MODELS.iter().all(|m| std::fs::metadata(dir.join(m.file)).is_ok_and(|meta| meta.len() == m.size))
 }
 
-/// Full integrity check against the pinned SHA-256 digests.
+/// Full integrity check against the pinned sizes and SHA-256 digests.
 pub fn verify_models(support_dir: &Path) -> bool {
     let dir = model_dir(support_dir);
-    MODELS.iter().all(|m| verify_file(&dir.join(m.file), m.size, m.sha256))
+    MODELS.iter().all(|m| verify_file(&dir.join(m.file), m.size, m.sha256).is_ok())
 }
 
-fn verify_file(path: &Path, expected_size: u64, expected_sha: &str) -> bool {
-    let Ok(bytes) = std::fs::read(path) else { return false };
+fn verify_file(path: &Path, expected_size: u64, expected_sha: &str) -> Result<(), &'static str> {
+    let bytes = std::fs::read(path).map_err(|_| "could not read downloaded file")?;
     if bytes.len() as u64 != expected_size {
-        return false;
+        return Err("unexpected file size");
     }
-    sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha)
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha) {
+        return Err("SHA-256 mismatch");
+    }
+    Ok(())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -136,34 +137,63 @@ pub fn ensure_models_async(support_dir: PathBuf, on_done: impl FnOnce() + Send +
     });
 }
 
+fn quiet_curl() -> Command {
+    #[cfg(windows)]
+    let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32")
+        .join("curl.exe");
+    #[cfg(not(windows))]
+    let program = PathBuf::from("/usr/bin/curl");
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Download any missing/corrupt model files synchronously via the system `curl`, verifying exact size and SHA-256.
 pub fn download_models_sync(support_dir: &Path) -> Result<(), String> {
     let dir = model_dir(support_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create model folder: {e}"))?;
-    let curl = if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" };
     for spec in MODELS {
         let dest = dir.join(spec.file);
-        if verify_file(&dest, spec.size, spec.sha256) {
+        if verify_file(&dest, spec.size, spec.sha256).is_ok() {
             continue;
         }
         let _ = std::fs::remove_file(&dest);
-        let url = if spec.url.starts_with(MODEL_BASE) { spec.url } else { return Err("unexpected model URL".into()) };
         let tmp = dir.join(format!("{}.part", spec.file));
-        let status = Command::new(curl)
-            .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "90", "--output"])
+        let status = quiet_curl()
+            .args([
+                "-q",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-redirs",
+                "5",
+                "--max-time",
+                "90",
+                "--max-filesize",
+                "8388608",
+                "--output",
+            ])
             .arg(&tmp)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .arg(spec.url)
             .status()
             .map_err(|e| format!("curl failed to start: {e}"))?;
         if !status.success() {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("could not download {}", spec.file));
         }
-        if !verify_file(&tmp, spec.size, spec.sha256) {
+        if let Err(why) = verify_file(&tmp, spec.size, spec.sha256) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{} failed SHA-256 verification", spec.file));
+            return Err(format!("{} failed verification ({why})", spec.file));
         }
         std::fs::rename(&tmp, &dest).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
@@ -412,8 +442,8 @@ impl GazeEngine {
         let (pad_x, pad_y) = letterbox_rgb_to_nhwc_neg1_1(rgb, w, h, DET_SIZE, &mut self.det_buf);
         let input_id = *self.detector.input_ids().first()?;
         let output_ids = self.detector.output_ids().to_vec();
-        let tensor = Tensor::from_data(&[1, DET_SIZE, DET_SIZE, 3], self.det_buf.clone());
-        let outs = self.detector.run(vec![(input_id, tensor.view().into())], &output_ids, None).ok()?;
+        let tensor = TensorView::from_data(&[1, DET_SIZE, DET_SIZE, 3], self.det_buf.as_slice());
+        let outs = self.detector.run(vec![(input_id, tensor.into())], &output_ids, None).ok()?;
         let (mut regs, mut scores) = (None, None);
         for o in &outs {
             if let Value::FloatTensor(t) = o {
@@ -461,19 +491,13 @@ impl GazeEngine {
             }
         }
         let merged = weighted_nms(raw, 0.3);
-        let prev = self.tracked_roi;
         let best = merged.into_iter().max_by(|a, b| {
             let rank = |d: &Detection| {
                 let cx = 0.5 * (d.xmin + d.xmax);
                 let cy = 0.5 * (d.ymin + d.ymax);
                 let center_dist = ((cx - 0.5).powi(2) + (cy - 0.5).powi(2)).sqrt();
                 let center_w = (1.2 - center_dist).max(0.2);
-                let cont = prev.map_or(1.0, |p| {
-                    let dx = cx * w as f32 - p.cx;
-                    let dy = cy * h as f32 - p.cy;
-                    if dx.hypot(dy) < p.size { 1.5 } else { 1.0 }
-                });
-                d.area() * center_w * cont
+                d.area() * center_w
             };
             rank(a).total_cmp(&rank(b))
         })?;
@@ -494,8 +518,8 @@ impl GazeEngine {
         crop_rotated_rgb_to_nhwc_0_1(rgb, w, h, roi, LM_SIZE, &mut self.lm_buf);
         let input_id = *self.landmarker.input_ids().first()?;
         let output_ids = self.landmarker.output_ids().to_vec();
-        let tensor = Tensor::from_data(&[1, LM_SIZE, LM_SIZE, 3], self.lm_buf.clone());
-        let outs = self.landmarker.run(vec![(input_id, tensor.view().into())], &output_ids, None).ok()?;
+        let tensor = TensorView::from_data(&[1, LM_SIZE, LM_SIZE, 3], self.lm_buf.as_slice());
+        let outs = self.landmarker.run(vec![(input_id, tensor.into())], &output_ids, None).ok()?;
 
         let mut lm_flat: Option<Vec<f32>> = None;
         let mut presence_logit: Option<f32> = None;
@@ -513,7 +537,7 @@ impl GazeEngine {
             }
         }
         let flat = lm_flat?;
-        let presence = sigmoid(presence_logit.unwrap_or(10.0).clamp(-80.0, 80.0));
+        let presence = presence_logit.map_or(0.0, |v| sigmoid(v.clamp(-80.0, 80.0)));
         let cos = roi.rotation.cos();
         let sin = roi.rotation.sin();
         let scale = roi.size / LM_SIZE as f32;
@@ -542,8 +566,8 @@ impl GazeEngine {
         }
         let input_id = *self.blendshapes.input_ids().first()?;
         let output_ids = self.blendshapes.output_ids().to_vec();
-        let tensor = Tensor::from_data(&[1, BLENDSHAPE_INDICES.len(), 2], self.bs_buf.clone());
-        let outs = self.blendshapes.run(vec![(input_id, tensor.view().into())], &output_ids, None).ok()?;
+        let tensor = TensorView::from_data(&[1, BLENDSHAPE_INDICES.len(), 2], self.bs_buf.as_slice());
+        let outs = self.blendshapes.run(vec![(input_id, tensor.into())], &output_ids, None).ok()?;
         let Some(Value::FloatTensor(t)) = outs.first() else { return None };
         if t.len() < 52 {
             return None;
@@ -591,14 +615,10 @@ pub fn head_pose_from_crop_landmarks(lm: &[[f32; 3]]) -> (f32, f32, f32) {
     // Forehead top (10) to chin (152) for the vertical down axis (+y).
     let down_raw = norm3(sub3(lm[152], lm[10]));
     // Outward face normal pointing toward the camera (-z when straight ahead): down x right.
-    let mut fwd = norm3(cross3(down_raw, right_axis));
+    let fwd = norm3(cross3(down_raw, right_axis));
     // Guard against degenerate cross product.
     if dot3(fwd, fwd) < 0.5 {
         return (0.0, 0.0, 0.0);
-    }
-    // Ensure canonical frontal orientation (negative Z points toward the camera).
-    if fwd[2] > 0.99 {
-        fwd = [-fwd[0], -fwd[1], -fwd[2]];
     }
     // User turning to their own right rotates the face normal toward -x in an unmirrored camera image.
     let yaw = (-fwd[0]).atan2(-fwd[2]).to_degrees();
@@ -841,12 +861,15 @@ pub struct MonitorLayout {
 pub struct LookAwayFilter {
     layout: MonitorLayout,
     started_at: f64,
+    ready_at: Option<f64>,
     last_frame_at: Option<f64>,
     state: GazeState,
     /// Candidate next state and when it first became continuously active.
     pending: Option<(GazeState, f64)>,
     /// When continuous eyelid closure began (filters normal 150-300 ms blinks).
     eyes_closed_since: Option<f64>,
+    /// When an apparent open-eye glitch began during closed-eye rest (absorbs 1-frame noise).
+    eyes_open_since: Option<f64>,
     /// When dark/uniform no-face frames began (separates dark/covered lens from walking away).
     dark_since: Option<f64>,
 }
@@ -854,25 +877,31 @@ pub struct LookAwayFilter {
 impl LookAwayFilter {
     /// Warmup grace for webcam auto-exposure after opening.
     pub const WARMUP_SECS: f64 = 0.7;
+    /// Grace while model loads and camera initializes before declaring `Stalled`.
+    pub const STARTUP_GRACE_SECS: f64 = 4.0;
     /// Debounce before resuming countdown (AtScreen -> LookingAway).
     pub const ENTER_AWAY_SECS: f64 = 0.40;
     /// Debounce before pausing countdown (LookingAway -> AtScreen/GlancingDown).
     pub const EXIT_AWAY_SECS: f64 = 0.35;
     /// Continuous eye closure needed to count as resting (ignores blinks).
     pub const CLOSED_EYES_SECS: f64 = 0.70;
+    /// Continuous open-eye duration required to break an active eyes-closed stretch (absorbs 1-frame misreads).
+    pub const OPEN_EYES_GRACE_SECS: f64 = 0.25;
     /// Sustained dark/flat frames before declaring `Degraded(TooDark)`.
     pub const DARK_DEGRADE_SECS: f64 = 1.50;
-    /// Frame silence after startup before declaring `Degraded(Stalled)`.
-    pub const STALL_DEGRADE_SECS: f64 = 1.80;
+    /// Frame silence once streaming before declaring `Degraded(Stalled)`.
+    pub const STALL_DEGRADE_SECS: f64 = 2.00;
 
     pub fn new(started_at: f64, layout: MonitorLayout) -> Self {
         Self {
             layout,
             started_at,
+            ready_at: None,
             last_frame_at: None,
             state: GazeState::Starting,
             pending: None,
             eyes_closed_since: None,
+            eyes_open_since: None,
             dark_since: None,
         }
     }
@@ -889,22 +918,38 @@ impl LookAwayFilter {
     }
 
     /// Periodic liveness check (called even when frames stop arriving).
-    pub fn check_stall(&mut self, now: f64) -> GazeState {
+    /// Allows `STARTUP_GRACE_SECS` while the camera/model starts up, then `STALL_DEGRADE_SECS` after ready/frames.
+    pub fn check_stall_with_ready(&mut self, now: f64, ready: bool) -> GazeState {
         if matches!(self.state, GazeState::Degraded(_)) {
             return self.state;
         }
-        let ref_t = self.last_frame_at.unwrap_or(self.started_at);
-        if now - self.started_at >= Self::WARMUP_SECS && now - ref_t >= Self::STALL_DEGRADE_SECS {
+        if !ready && self.last_frame_at.is_none() {
+            if now - self.started_at >= Self::STARTUP_GRACE_SECS {
+                self.state = GazeState::Degraded(GazeReason::Stalled);
+                self.pending = None;
+            }
+            return self.state;
+        }
+        let ready_since = *self.ready_at.get_or_insert(now);
+        let ref_t = self.last_frame_at.unwrap_or(ready_since);
+        if now - ref_t >= Self::STALL_DEGRADE_SECS {
             self.state = GazeState::Degraded(GazeReason::Stalled);
             self.pending = None;
         }
         self.state
     }
 
+    pub fn check_stall(&mut self, now: f64) -> GazeState {
+        self.check_stall_with_ready(now, true)
+    }
+
     /// Classify one camera observation at `now` (monotonic or wall-clock seconds).
     pub fn update(&mut self, now: f64, obs: FrameObservation) -> GazeState {
         self.last_frame_at = Some(now);
-        if matches!(self.state, GazeState::Degraded(GazeReason::Denied | GazeReason::Unavailable | GazeReason::ModelMissing)) {
+        if matches!(
+            self.state,
+            GazeState::Degraded(GazeReason::Denied | GazeReason::Unavailable | GazeReason::ModelMissing | GazeReason::ManualTimed)
+        ) {
             return self.state;
         }
         if now - self.started_at < Self::WARMUP_SECS {
@@ -914,6 +959,7 @@ impl LookAwayFilter {
         let dark_or_covered = obs.luma_mean < 15.0 || obs.luma_std < 3.0;
         if !obs.face_present && dark_or_covered {
             self.eyes_closed_since = None;
+            self.eyes_open_since = None;
             let since = *self.dark_since.get_or_insert(now);
             if now - since >= Self::DARK_DEGRADE_SECS {
                 self.state = GazeState::Degraded(GazeReason::TooDark);
@@ -964,25 +1010,43 @@ impl LookAwayFilter {
     fn classify_raw(&mut self, now: f64, obs: FrameObservation) -> GazeState {
         if !obs.face_present {
             self.eyes_closed_since = None;
+            self.eyes_open_since = None;
             // Healthy live frame with no face: user turned > 80 deg away or stepped away from desk.
             return GazeState::LookingAway;
-        }
-
-        // Sustained eye closure (>= 700 ms) counts as genuine accommodative rest.
-        if obs.eyes_closed {
-            let since = *self.eyes_closed_since.get_or_insert(now);
-            if now - since >= Self::CLOSED_EYES_SECS {
-                return GazeState::LookingAway;
-            }
-        } else {
-            self.eyes_closed_since = None;
         }
 
         // Weight eye-in-head signal by reliability (automatically leans on head pose under glasses glare / dim light).
         let eye_w = if obs.luma_mean < 35.0 { obs.eye_confidence * 0.4 } else { obs.eye_confidence };
         let total_yaw = obs.head_yaw_deg + eye_w * obs.eye_yaw_deg;
         // Top-bezel webcam prior: viewing screen center sits around -8 deg pitch.
+        let head_rel_pitch = obs.head_pitch_deg - (-8.0);
         let rel_pitch = (obs.head_pitch_deg + eye_w * obs.eye_pitch_deg) - (-8.0);
+
+        // Check steep downward head pitch BEFORE closed-eye rest: looking down at a phone/keyboard lowers
+        // the upper eyelids and drops EAR, so lowered lids while pitched down must stay paused (`GlancingDown`).
+        if head_rel_pitch < -22.0 {
+            self.eyes_closed_since = None;
+            self.eyes_open_since = None;
+            return GazeState::GlancingDown;
+        }
+
+        // Sustained eye closure (>= 700 ms) counts as genuine accommodative rest.
+        // A brief open-eye glitch (< 300 ms, e.g. 1 misread frame) does not reset the closed-eye stretch.
+        if obs.eyes_closed {
+            self.eyes_open_since = None;
+            let since = *self.eyes_closed_since.get_or_insert(now);
+            if now - since >= Self::CLOSED_EYES_SECS {
+                return GazeState::LookingAway;
+            }
+        } else if let Some(closed_since) = self.eyes_closed_since {
+            let open_since = *self.eyes_open_since.get_or_insert(now);
+            if now - open_since >= Self::OPEN_EYES_GRACE_SECS {
+                self.eyes_closed_since = None;
+                self.eyes_open_since = None;
+            } else if now - closed_since >= Self::CLOSED_EYES_SECS {
+                return GazeState::LookingAway;
+            }
+        }
 
         let was_away = self.state == GazeState::LookingAway;
         let hyst = if was_away { -5.0 } else { 0.0 };
@@ -996,7 +1060,7 @@ impl LookAwayFilter {
             return GazeState::LookingAway;
         }
 
-        // Open-eye steep downward gaze (phone, keyboard, lap): keep paused with a gentle nudge.
+        // Open-eye downward gaze (eyes pitched down toward keyboard/phone): keep paused.
         if rel_pitch < -22.0 && !obs.eyes_closed {
             return GazeState::GlancingDown;
         }
@@ -1116,18 +1180,57 @@ mod tests {
         assert_eq!(f.update(101.3, blink), GazeState::LookingAtScreen);
         assert_eq!(f.update(101.5, obs_at(0.0, -8.0)), GazeState::LookingAtScreen);
 
-        // Glancing down at phone (-35 deg, eyes open) pauses as GlancingDown, never LookingAway.
-        assert_eq!(f.update(102.0, obs_at(0.0, -35.0)), GazeState::LookingAtScreen);
-        assert_eq!(f.update(102.3, obs_at(0.0, -35.0)), GazeState::GlancingDown);
+        // Glancing down at phone (-35 deg) pauses as GlancingDown even if lowered upper lids look closed.
+        let mut down_lids = obs_at(0.0, -35.0);
+        down_lids.eyes_closed = true;
+        assert_eq!(f.update(102.0, down_lids), GazeState::LookingAtScreen);
+        assert_eq!(f.update(102.3, down_lids), GazeState::GlancingDown);
+        assert_eq!(f.update(103.5, down_lids), GazeState::GlancingDown);
 
-        // Sustained eyes closed (>= 0.70 s closure + 0.40 s debounce) -> LookingAway.
-        assert_eq!(f.update(103.0, blink), GazeState::GlancingDown);
-        assert_eq!(f.update(103.8, blink), GazeState::GlancingDown); // closure met, starts away debounce
-        assert_eq!(f.update(104.3, blink), GazeState::LookingAway);
+        // Sustained eyes closed at neutral head pose (>= 0.70 s closure + 0.40 s debounce) -> LookingAway.
+        assert_eq!(f.update(104.0, blink), GazeState::GlancingDown);
+        assert_eq!(f.update(104.8, blink), GazeState::GlancingDown); // closure met, starts away debounce
+        assert_eq!(f.update(105.3, blink), GazeState::LookingAway);
 
-        // Return to screen pauses after 0.35 s debounce.
-        assert_eq!(f.update(105.0, obs_at(0.0, -8.0)), GazeState::LookingAway);
-        assert_eq!(f.update(105.4, obs_at(0.0, -8.0)), GazeState::LookingAtScreen);
+        // A single misread open frame (166 ms) during closed-eye rest must NOT pause or reset closure.
+        assert_eq!(f.update(105.5, obs_at(0.0, -8.0)), GazeState::LookingAway);
+        assert_eq!(f.update(105.66, blink), GazeState::LookingAway);
+        assert_eq!(f.update(105.83, blink), GazeState::LookingAway);
+
+        // Opening eyes continuously returns to screen after open-grace (0.25 s) + exit debounce (0.35 s).
+        assert_eq!(f.update(106.0, obs_at(0.0, -8.0)), GazeState::LookingAway);
+        assert_eq!(f.update(106.3, obs_at(0.0, -8.0)), GazeState::LookingAway); // open-grace cleared, starts exit debounce
+        assert_eq!(f.update(106.7, obs_at(0.0, -8.0)), GazeState::LookingAtScreen);
+    }
+
+    #[test]
+    fn filter_startup_grace_prevents_false_stall_during_camera_open() {
+        let mut f = LookAwayFilter::new(10.0, MonitorLayout::default());
+        assert_eq!(f.check_stall_with_ready(12.5, false), GazeState::Starting);
+        assert_eq!(f.check_stall_with_ready(14.1, false), GazeState::Degraded(GazeReason::Stalled));
+
+        // Camera becoming ready at +2.6 s must latch ready_at and allow 2.0 s for the first frame.
+        let mut f_late = LookAwayFilter::new(10.0, MonitorLayout::default());
+        assert_eq!(f_late.check_stall_with_ready(12.5, false), GazeState::Starting);
+        assert_eq!(f_late.check_stall_with_ready(12.6, true), GazeState::Starting);
+        assert_eq!(f_late.check_stall_with_ready(14.5, true), GazeState::Starting);
+        assert_eq!(f_late.check_stall_with_ready(14.7, true), GazeState::Degraded(GazeReason::Stalled));
+
+        let mut f2 = LookAwayFilter::new(10.0, MonitorLayout::default());
+        assert_eq!(f2.update(11.0, obs_at(0.0, -8.0)), GazeState::LookingAtScreen);
+        assert_eq!(f2.check_stall_with_ready(12.5, true), GazeState::LookingAtScreen);
+        assert_eq!(f2.check_stall_with_ready(13.1, true), GazeState::Degraded(GazeReason::Stalled));
+    }
+
+    #[test]
+    fn verify_file_distinguishes_size_and_sha_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("m.onnx");
+        std::fs::write(&p, b"hello").unwrap();
+        let good_sha = sha256_hex(b"hello");
+        assert!(verify_file(&p, 5, &good_sha).is_ok());
+        assert_eq!(verify_file(&p, 6, &good_sha), Err("unexpected file size"));
+        assert_eq!(verify_file(&p, 5, "0000"), Err("SHA-256 mismatch"));
     }
 
     #[test]
@@ -1186,12 +1289,33 @@ mod tests {
         let w: usize = std::env::var("LIVAE_GAZE_W").unwrap().parse().unwrap();
         let h: usize = std::env::var("LIVAE_GAZE_H").unwrap().parse().unwrap();
         let rgb = std::fs::read(&frame_path).expect("read raw rgb");
-        let mut engine = GazeEngine::load_from_dir(&models).expect("load models");
+
+        // Verify the exact pinned sizes, SHA-256 digests, and `GazeEngine::load` end-to-end.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest_dir = model_dir(tmp.path());
+        std::fs::create_dir_all(&dest_dir).expect("mkdir");
+        for spec in MODELS {
+            std::fs::copy(models.join(spec.file), dest_dir.join(spec.file)).expect("copy model");
+        }
+        assert!(models_ready(tmp.path()), "models_ready must pass on real models");
+        assert!(verify_models(tmp.path()), "verify_models must pass on real models");
+
+        let mut engine = GazeEngine::load(tmp.path()).expect("load verified models");
         // First call acquires via BlazeFace; second call tracks via previous landmarks ROI.
         let o1 = engine.analyze_rgb(&rgb, w, h);
         let o2 = engine.analyze_rgb(&rgb, w, h);
         eprintln!("frame1: {o1:?}\nframe2: {o2:?}");
         assert!(o1.face_present && o1.presence_score > 0.7, "expected real face on acquisition: {o1:?}");
         assert!(o2.face_present && o2.presence_score > 0.7, "expected real face on tracking: {o2:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn real_model_download_smoke() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        download_models_sync(tmp.path()).expect("download pinned ONNX models");
+        assert!(models_ready(tmp.path()));
+        assert!(verify_models(tmp.path()));
+        let _engine = GazeEngine::load(tmp.path()).expect("load downloaded models");
     }
 }

@@ -71,6 +71,7 @@ pub fn allow(done: fn()) {
 struct WorkerState {
     stop: Arc<AtomicBool>,
     frame_seen: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     engine: GazeEngine,
     filter: LookAwayFilter,
     rgb: Vec<u8>,
@@ -139,10 +140,16 @@ define_class!(
 
             let obs = w.engine.analyze_rgb(&w.rgb, width, height);
             let state = w.filter.update(breaks::clock().0, obs);
-            if state != w.last_sent {
+            let recovered = w.stalled.swap(false, Ordering::SeqCst);
+            if state != w.last_sent || recovered {
                 w.last_sent = state;
                 let cb = w.on_state.clone();
-                DispatchQueue::main().exec_async(move || cb(state));
+                let stop_cb = w.stop.clone();
+                DispatchQueue::main().exec_async(move || {
+                    if !stop_cb.load(Ordering::Relaxed) {
+                        cb(state);
+                    }
+                });
             }
         }
     }
@@ -181,15 +188,29 @@ fn stop_running_bg(r: Running) {
 /// Active camera tracking handle for one look-away break. Dropping stops the camera LED immediately.
 pub struct Session {
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     running: Arc<Mutex<Option<Running>>>,
     stall_filter: LookAwayFilter,
     last_frame_seen: Arc<AtomicBool>,
+}
+
+fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + Sync>, state: GazeState) {
+    let cb = on_state.clone();
+    let stop_cb = stop.clone();
+    DispatchQueue::main().exec_async(move || {
+        if !stop_cb.load(Ordering::Relaxed) {
+            cb(state);
+        }
+    });
 }
 
 impl Session {
     pub fn start(support_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
         let now = breaks::clock().0;
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicBool::new(false));
         let running = Arc::new(Mutex::new(None));
         let last_frame_seen = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
@@ -205,27 +226,16 @@ impl Session {
                 Some("starting") => GazeState::Starting,
                 _ => GazeState::LookingAtScreen,
             };
-            let cb = on_state.clone();
-            DispatchQueue::main().exec_async(move || cb(state));
-            return Self { stop, running, stall_filter, last_frame_seen };
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
         }
 
-        match access() {
-            CameraAccess::Authorized => {}
-            CameraAccess::NotDetermined => {
-                // Request access asynchronously for next time, but never trap the current break.
-                allow(|| crate::settings::refresh());
-                let state = stall_filter.on_error(GazeReason::Denied);
-                let cb = on_state.clone();
-                DispatchQueue::main().exec_async(move || cb(state));
-                return Self { stop, running, stall_filter, last_frame_seen };
-            }
-            CameraAccess::Denied => {
-                let state = stall_filter.on_error(GazeReason::Denied);
-                let cb = on_state.clone();
-                DispatchQueue::main().exec_async(move || cb(state));
-                return Self { stop, running, stall_filter, last_frame_seen };
-            }
+        // Never pop a macOS TCC modal mid-break behind the screensaver overlay: permission is requested
+        // when enabling Look away in Settings (or via Settings -> Breaks -> Camera -> Allow...).
+        if access() != CameraAccess::Authorized {
+            let state = stall_filter.on_error(GazeReason::Denied);
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
         }
 
         if !gaze::models_ready(&support_dir) {
@@ -233,12 +243,13 @@ impl Session {
                 DispatchQueue::main().exec_async(|| crate::settings::refresh());
             });
             let state = stall_filter.on_error(GazeReason::ModelMissing);
-            let cb = on_state.clone();
-            DispatchQueue::main().exec_async(move || cb(state));
-            return Self { stop, running, stall_filter, last_frame_seen };
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
         }
 
         let stop_bg = stop.clone();
+        let ready_bg = ready.clone();
+        let stalled_bg = stalled.clone();
         let running_bg = running.clone();
         let seen_bg = last_frame_seen.clone();
         let cb_bg = on_state.clone();
@@ -247,8 +258,7 @@ impl Session {
                 Ok(e) => e,
                 Err(reason) => {
                     if !stop_bg.load(Ordering::Relaxed) {
-                        let cb = cb_bg.clone();
-                        DispatchQueue::main().exec_async(move || cb(GazeState::Degraded(reason)));
+                        post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason));
                     }
                     return;
                 }
@@ -256,13 +266,14 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            match open_av_session(engine, layout, now, stop_bg.clone(), seen_bg, cb_bg.clone()) {
+            match open_av_session(engine, layout, breaks::clock().0, stop_bg.clone(), seen_bg, stalled_bg, cb_bg.clone()) {
                 Ok(r) => {
                     let mut cancelled = None;
                     if let Ok(mut slot) = running_bg.lock() {
                         if stop_bg.load(Ordering::SeqCst) {
                             cancelled = Some(r);
                         } else {
+                            ready_bg.store(true, Ordering::SeqCst);
                             *slot = Some(r);
                         }
                     } else {
@@ -275,14 +286,13 @@ impl Session {
                 }
                 Err(reason) => {
                     if !stop_bg.load(Ordering::Relaxed) {
-                        let cb = cb_bg.clone();
-                        DispatchQueue::main().exec_async(move || cb(GazeState::Degraded(reason)));
+                        post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason));
                     }
                 }
             }
         });
 
-        Self { stop, running, stall_filter, last_frame_seen }
+        Self { stop, ready, stalled, running, stall_filter, last_frame_seen }
     }
 
     /// Called once a second by `breaks::tick` to detect a wedged/disconnected camera.
@@ -295,8 +305,13 @@ impl Session {
             self.stall_filter = LookAwayFilter::new(now - LookAwayFilter::WARMUP_SECS, MonitorLayout::default());
             return None;
         }
-        let s = self.stall_filter.check_stall(now);
-        matches!(s, GazeState::Degraded(GazeReason::Stalled)).then_some(s)
+        let s = self.stall_filter.check_stall_with_ready(now, self.ready.load(Ordering::Relaxed));
+        if matches!(s, GazeState::Degraded(GazeReason::Stalled)) {
+            self.stalled.store(true, Ordering::SeqCst);
+            Some(s)
+        } else {
+            None
+        }
     }
 
     pub fn stop(&mut self) {
@@ -320,6 +335,7 @@ fn open_av_session(
     now: f64,
     stop: Arc<AtomicBool>,
     frame_seen: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     on_state: Arc<dyn Fn(GazeState) + Send + Sync>,
 ) -> Result<Running, GazeReason> {
     let video = unsafe { AVMediaTypeVideo }.ok_or(GazeReason::Unavailable)?;
@@ -355,6 +371,7 @@ fn open_av_session(
     let worker = WorkerState {
         stop,
         frame_seen,
+        stalled,
         engine,
         filter: LookAwayFilter::new(now, layout),
         rgb: Vec::new(),

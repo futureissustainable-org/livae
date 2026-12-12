@@ -1,10 +1,15 @@
-//! Windows webcam capture for `BreakMode::LookAway`, via Media Foundation (`IMFSourceReader`).
+//! Windows webcam capture for `BreakMode::LookAway`, via dynamically loaded Media Foundation (`IMFSourceReader`).
+//!
+//! `mfplat.dll`, `mf.dll`, and `mfreadwrite.dll` are loaded on demand with `LoadLibraryW` only when a
+//! look-away break starts, so `livae.exe` has zero hard Media Foundation DLL imports and launches normally
+//! on Windows N/KN editions without the Media Feature Pack.
 //!
 //! Strictly active only while a look-away break is on screen: started in `breaks::show` and stopped
-//! immediately on `breaks::hide` / `close_now` / lock / sleep / quit so the webcam LED turns off right away.
+//! immediately on `breaks::hide` / `close_now` / manual timed switch / lock / sleep / quit.
 //! Frames are converted in-memory into a reusable RGB buffer at 6 Hz, analyzed locally in `livae_core::gaze`,
 //! and never retained or written to disk.
 
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,17 +17,18 @@ use std::time::{Duration, Instant};
 
 use livae_core::breaks::{self, GazeReason, GazeState};
 use livae_core::gaze::{self, GazeEngine, LookAwayFilter, MonitorLayout};
-use windows::core::{w, Interface};
-use windows::Win32::Foundation::E_ACCESSDENIED;
+use windows::core::{s, w, HRESULT, Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, E_ACCESSDENIED, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaSource, IMFMediaType, IMFSourceReader, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown,
-    MFStartup, MFVideoFormat_RGB32, MFMediaType_Video, MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MFMediaType_Video,
+    MFVideoFormat_RGB32, MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(166);
@@ -45,9 +51,21 @@ pub fn camera_denied() -> bool {
     false
 }
 
+fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + Sync>, state: GazeState) {
+    let cb = on_state.clone();
+    let stop_cb = stop.clone();
+    crate::app::on_main(move || {
+        if !stop_cb.load(Ordering::Relaxed) {
+            cb(state);
+        }
+    });
+}
+
 /// Active camera tracking handle for one look-away break. Dropping stops capture and frees models.
 pub struct Session {
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     frame_seen: Arc<AtomicBool>,
     stall_filter: LookAwayFilter,
 }
@@ -56,6 +74,8 @@ impl Session {
     pub fn start(data_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
         let now = breaks::clock().0;
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicBool::new(false));
         let frame_seen = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
         let mut stall_filter = LookAwayFilter::new(now, layout);
@@ -70,35 +90,33 @@ impl Session {
                 Some("starting") => GazeState::Starting,
                 _ => GazeState::LookingAtScreen,
             };
-            let cb = on_state.clone();
-            crate::app::on_main(move || cb(state));
-            return Self { stop, frame_seen, stall_filter };
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, frame_seen, stall_filter };
         }
 
         if camera_denied() {
             let state = stall_filter.on_error(GazeReason::Denied);
-            let cb = on_state.clone();
-            crate::app::on_main(move || cb(state));
-            return Self { stop, frame_seen, stall_filter };
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, frame_seen, stall_filter };
         }
 
         if !gaze::models_ready(&data_dir) {
             gaze::ensure_models_async(data_dir, || {});
             let state = stall_filter.on_error(GazeReason::ModelMissing);
-            let cb = on_state.clone();
-            crate::app::on_main(move || cb(state));
-            return Self { stop, frame_seen, stall_filter };
+            post_state(&stop, &on_state, state);
+            return Self { stop, ready, stalled, frame_seen, stall_filter };
         }
 
         let stop_bg = stop.clone();
+        let ready_bg = ready.clone();
+        let stalled_bg = stalled.clone();
         let seen_bg = frame_seen.clone();
         std::thread::spawn(move || {
             let engine = match GazeEngine::load(&data_dir) {
                 Ok(e) => e,
                 Err(reason) => {
                     if !stop_bg.load(Ordering::Relaxed) {
-                        let cb = on_state.clone();
-                        crate::app::on_main(move || cb(GazeState::Degraded(reason)));
+                        post_state(&stop_bg, &on_state, GazeState::Degraded(reason));
                     }
                     return;
                 }
@@ -106,15 +124,14 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            if let Err(reason) = run_mf_loop(engine, layout, now, &stop_bg, &seen_bg, &on_state)
+            if let Err(reason) = run_mf_loop(engine, layout, &stop_bg, &ready_bg, &stalled_bg, &seen_bg, &on_state)
                 && !stop_bg.load(Ordering::Relaxed)
             {
-                let cb = on_state.clone();
-                crate::app::on_main(move || cb(GazeState::Degraded(reason)));
+                post_state(&stop_bg, &on_state, GazeState::Degraded(reason));
             }
         });
 
-        Self { stop, frame_seen, stall_filter }
+        Self { stop, ready, stalled, frame_seen, stall_filter }
     }
 
     pub fn check_stall(&mut self, now: f64) -> Option<GazeState> {
@@ -125,8 +142,13 @@ impl Session {
             self.stall_filter = LookAwayFilter::new(now - LookAwayFilter::WARMUP_SECS, MonitorLayout::default());
             return None;
         }
-        let s = self.stall_filter.check_stall(now);
-        matches!(s, GazeState::Degraded(GazeReason::Stalled)).then_some(s)
+        let s = self.stall_filter.check_stall_with_ready(now, self.ready.load(Ordering::Relaxed));
+        if matches!(s, GazeState::Degraded(GazeReason::Stalled)) {
+            self.stalled.store(true, Ordering::SeqCst);
+            Some(s)
+        } else {
+            None
+        }
     }
 
     pub fn stop(&mut self) {
@@ -140,7 +162,112 @@ impl Drop for Session {
     }
 }
 
+// ---- Dynamic Media Foundation loader (zero PE hard-imports of mf*.dll) -----------------------------------------
+
+type FnMfStartup = unsafe extern "system" fn(u32, u32) -> HRESULT;
+type FnMfShutdown = unsafe extern "system" fn() -> HRESULT;
+type FnMfCreateAttributes = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
+type FnMfCreateMediaType = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type FnMfEnumDeviceSources = unsafe extern "system" fn(*mut c_void, *mut *mut *mut c_void, *mut u32) -> HRESULT;
+type FnMfCreateSourceReader = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
+
+struct MfApi {
+    mfplat: HMODULE,
+    mf: HMODULE,
+    mfreadwrite: HMODULE,
+    startup: FnMfStartup,
+    shutdown: FnMfShutdown,
+    create_attributes: FnMfCreateAttributes,
+    create_media_type: FnMfCreateMediaType,
+    enum_device_sources: FnMfEnumDeviceSources,
+    create_source_reader: FnMfCreateSourceReader,
+}
+
+unsafe fn load_sym<T: Copy>(module: HMODULE, name: PCSTR) -> Option<T> {
+    let addr = unsafe { GetProcAddress(module, name) }?;
+    Some(unsafe { std::mem::transmute_copy(&addr) })
+}
+
+impl MfApi {
+    fn load() -> Result<Self, GazeReason> {
+        unsafe {
+            let load_dll = |name: PCWSTR| LoadLibraryW(name).map_err(|_| GazeReason::Unavailable);
+            let mfplat = load_dll(w!("mfplat.dll"))?;
+            let mf = match load_dll(w!("mf.dll")) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = FreeLibrary(mfplat);
+                    return Err(e);
+                }
+            };
+            let mfreadwrite = match load_dll(w!("mfreadwrite.dll")) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = FreeLibrary(mf);
+                    let _ = FreeLibrary(mfplat);
+                    return Err(e);
+                }
+            };
+            let resolve = || -> Option<Self> {
+                Some(Self {
+                    mfplat,
+                    mf,
+                    mfreadwrite,
+                    startup: load_sym(mfplat, s!("MFStartup"))?,
+                    shutdown: load_sym(mfplat, s!("MFShutdown"))?,
+                    create_attributes: load_sym(mfplat, s!("MFCreateAttributes"))?,
+                    create_media_type: load_sym(mfplat, s!("MFCreateMediaType"))?,
+                    enum_device_sources: load_sym(mf, s!("MFEnumDeviceSources"))?,
+                    create_source_reader: load_sym(mfreadwrite, s!("MFCreateSourceReaderFromMediaSource"))?,
+                })
+            };
+            match resolve() {
+                Some(api) => Ok(api),
+                None => {
+                    let _ = FreeLibrary(mfreadwrite);
+                    let _ = FreeLibrary(mf);
+                    let _ = FreeLibrary(mfplat);
+                    Err(GazeReason::Unavailable)
+                }
+            }
+        }
+    }
+
+    fn create_attributes(&self, initial_size: u32) -> Result<IMFAttributes, GazeReason> {
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            let hr = (self.create_attributes)(&mut raw, initial_size);
+            if hr.is_err() || raw.is_null() {
+                return Err(GazeReason::Unavailable);
+            }
+            Ok(IMFAttributes::from_raw(raw))
+        }
+    }
+
+    fn create_media_type(&self) -> Result<IMFMediaType, GazeReason> {
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            let hr = (self.create_media_type)(&mut raw);
+            if hr.is_err() || raw.is_null() {
+                return Err(GazeReason::Unavailable);
+            }
+            Ok(IMFMediaType::from_raw(raw))
+        }
+    }
+}
+
+impl Drop for MfApi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.mfreadwrite);
+            let _ = FreeLibrary(self.mf);
+            let _ = FreeLibrary(self.mfplat);
+        }
+    }
+}
+
 struct MfGuard {
+    api: MfApi,
     com_ok: bool,
     mf_ok: bool,
 }
@@ -149,38 +276,47 @@ impl Drop for MfGuard {
     fn drop(&mut self) {
         unsafe {
             if self.mf_ok {
-                let _ = MFShutdown();
+                let _ = (self.api.shutdown)();
             }
             if self.com_ok {
                 CoUninitialize();
             }
         }
+        // `self.api` drops right after this body, freeing the DLL handles after MFShutdown.
     }
+}
+
+fn hr_to_reason(hr: HRESULT) -> GazeReason {
+    if hr == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable }
 }
 
 fn run_mf_loop(
     mut engine: GazeEngine,
     layout: MonitorLayout,
-    started_at: f64,
-    stop: &AtomicBool,
-    frame_seen: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    ready: &Arc<AtomicBool>,
+    stalled: &Arc<AtomicBool>,
+    frame_seen: &Arc<AtomicBool>,
     on_state: &Arc<dyn Fn(GazeState) + Send + Sync>,
 ) -> Result<(), GazeReason> {
+    let api = MfApi::load()?;
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let com_ok = com_hr.is_ok();
-    let mf_res = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) };
-    if mf_res.is_err() {
+    let mf_hr = unsafe { (api.startup)(MF_VERSION, MFSTARTUP_NOSOCKET) };
+    if mf_hr.is_err() {
         if com_ok {
             unsafe { CoUninitialize() };
         }
         return Err(GazeReason::Unavailable);
     }
-    let _guard = MfGuard { com_ok, mf_ok: true };
+    let guard = MfGuard { api, com_ok, mf_ok: true };
 
-    let reader = open_first_camera_reader()?;
-    let (w, h, stride) = configure_rgb32(&reader)?;
+    // Declared after `guard` so `reader` drops BEFORE `MFShutdown()` and `FreeLibrary()`.
+    let reader = open_first_camera_reader(&guard.api)?;
+    let (mut w, mut h, mut stride) = configure_rgb32(&guard.api, &reader)?;
+    ready.store(true, Ordering::SeqCst);
 
-    let mut filter = LookAwayFilter::new(started_at, layout);
+    let mut filter = LookAwayFilter::new(breaks::clock().0, layout);
     let mut rgb = vec![0u8; w * h * 3];
     let mut last_processed: Option<Instant> = None;
     let mut last_sent = GazeState::Starting;
@@ -199,10 +335,20 @@ fn run_mf_loop(
             )
         };
         if let Err(e) = res {
-            return Err(if e.code() == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable });
+            return Err(hr_to_reason(e.code()));
         }
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if (flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            return Err(GazeReason::Unavailable);
+        }
+        if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+            let (nw, nh, nstride) = current_format(&reader)?;
+            w = nw;
+            h = nh;
+            stride = nstride;
+            rgb.resize(w * h * 3, 0);
         }
         let Some(sample) = sample else {
             std::thread::sleep(Duration::from_millis(10));
@@ -246,74 +392,88 @@ fn run_mf_loop(
         frame_seen.store(true, Ordering::Relaxed);
         let obs = engine.analyze_rgb(&rgb, w, h);
         let state = filter.update(breaks::clock().0, obs);
-        if state != last_sent {
+        let recovered = stalled.swap(false, Ordering::SeqCst);
+        if state != last_sent || recovered {
             last_sent = state;
-            let cb = on_state.clone();
-            crate::app::on_main(move || cb(state));
+            post_state(stop, on_state, state);
         }
     }
     Ok(())
 }
 
-fn open_first_camera_reader() -> Result<IMFSourceReader, GazeReason> {
+fn open_first_camera_reader(api: &MfApi) -> Result<IMFSourceReader, GazeReason> {
     unsafe {
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 1).map_err(|_| GazeReason::Unavailable)?;
-        let attrs = attrs.ok_or(GazeReason::Unavailable)?;
+        let attrs = api.create_attributes(1)?;
         attrs
             .SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
             .map_err(|_| GazeReason::Unavailable)?;
 
-        let mut devices_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut devices_ptr: *mut *mut c_void = std::ptr::null_mut();
         let mut count = 0u32;
-        MFEnumDeviceSources(&attrs, &mut devices_ptr, &mut count).map_err(|e| {
-            if e.code() == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable }
-        })?;
+        let hr = (api.enum_device_sources)(attrs.as_raw(), &mut devices_ptr, &mut count);
+        if hr.is_err() {
+            return Err(hr_to_reason(hr));
+        }
         if count == 0 || devices_ptr.is_null() {
             if !devices_ptr.is_null() {
                 CoTaskMemFree(Some(devices_ptr as _));
             }
             return Err(GazeReason::Unavailable);
         }
-        let slice = std::slice::from_raw_parts_mut(devices_ptr, count as usize);
-        let first = slice[0].take();
-        for item in slice.iter_mut() {
-            let _ = item.take();
+        let slice = std::slice::from_raw_parts(devices_ptr, count as usize);
+        let mut first: Option<IMFActivate> = None;
+        for (i, &raw) in slice.iter().enumerate() {
+            if !raw.is_null() {
+                let act = IMFActivate::from_raw(raw);
+                if i == 0 {
+                    first = Some(act);
+                }
+                // Non-zero items drop here, releasing their COM refcount cleanly.
+            }
         }
         CoTaskMemFree(Some(devices_ptr as _));
 
         let activate = first.ok_or(GazeReason::Unavailable)?;
-        let source: IMFMediaSource = activate.ActivateObject().map_err(|e| {
-            if e.code() == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable }
-        })?;
+        let source: IMFMediaSource = activate.ActivateObject().map_err(|e| hr_to_reason(e.code()))?;
 
-        let mut reader_attrs = None;
-        MFCreateAttributes(&mut reader_attrs, 1).map_err(|_| GazeReason::Unavailable)?;
+        let reader_attrs = api.create_attributes(1).ok();
         if let Some(ra) = reader_attrs.as_ref() {
             let _ = ra.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
         }
-        MFCreateSourceReaderFromMediaSource(&source, reader_attrs.as_ref()).map_err(|e| {
-            if e.code() == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable }
-        })
+        let mut reader_raw = std::ptr::null_mut();
+        let hr = (api.create_source_reader)(
+            source.as_raw(),
+            reader_attrs.as_ref().map_or(std::ptr::null_mut(), |a| a.as_raw()),
+            &mut reader_raw,
+        );
+        if hr.is_err() || reader_raw.is_null() {
+            return Err(hr_to_reason(hr));
+        }
+        Ok(IMFSourceReader::from_raw(reader_raw))
     }
 }
 
-fn configure_rgb32(reader: &IMFSourceReader) -> Result<(usize, usize, i32), GazeReason> {
+fn configure_rgb32(api: &MfApi, reader: &IMFSourceReader) -> Result<(usize, usize, i32), GazeReason> {
     unsafe {
         // Ask Media Foundation's video processor to deliver RGB32 at 640x480 if supported, else native size.
-        let mt: IMFMediaType = MFCreateMediaType().map_err(|_| GazeReason::Unavailable)?;
+        let mt = api.create_media_type()?;
         let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
         let _ = mt.SetUINT64(&MF_MT_FRAME_SIZE, (640u64 << 32) | 480u64);
         if reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt).is_err() {
-            // Fallback: keep camera's native frame size, ask only for RGB32 conversion.
-            let mt2: IMFMediaType = MFCreateMediaType().map_err(|_| GazeReason::Unavailable)?;
+            let mt2 = api.create_media_type()?;
             let _ = mt2.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
             let _ = mt2.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
             reader
                 .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt2)
                 .map_err(|_| GazeReason::Unavailable)?;
         }
+        current_format(reader)
+    }
+}
+
+fn current_format(reader: &IMFSourceReader) -> Result<(usize, usize, i32), GazeReason> {
+    unsafe {
         let actual = reader
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
             .map_err(|_| GazeReason::Unavailable)?;
@@ -327,7 +487,6 @@ fn configure_rgb32(reader: &IMFSourceReader) -> Result<(usize, usize, i32), Gaze
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
             .unwrap_or((w * 4) as i32);
-        let _ = actual.cast::<IMFMediaType>();
         Ok((w, h, stride))
     }
 }

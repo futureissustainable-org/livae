@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use livae_core::breaks::{self, Action, Break, Deck, GazeReason, GazeState, NaiveDateTime, Quote, Rules, Scheduler};
+use livae_core::breaks::{self, Action, Break, Deck, GazeState, NaiveDateTime, Quote, Rules, Scheduler};
 use livae_core::gaze::MonitorLayout;
 use livae_core::settings::BreakMode;
 use windows::core::{s, w, Interface, BOOL};
@@ -262,6 +262,28 @@ fn on_gaze(now: f64, state: GazeState) {
         if completed {
             done_chime();
         }
+    }
+}
+
+fn switch_to_timed() {
+    let now = breaks::clock().0;
+    let action = with(|st| {
+        // Stop camera immediately so the webcam LED turns off and no further gaze events arrive.
+        if let Some(mut cam) = st.camera.take() {
+            cam.stop();
+        }
+        let action = st.scheduler.force_timed(now);
+        if let Some(b) = st.scheduler.running() {
+            st.shown = Some(b);
+            st.paused_since = None;
+            for i in 0..st.screens.len() {
+                st.draw(i);
+            }
+        }
+        action
+    });
+    if let Some(a) = action {
+        apply(a);
     }
 }
 
@@ -659,23 +681,13 @@ fn next_quote(st: &mut State) -> Quote {
 }
 
 fn monitor_layout(displays: &[Display]) -> MonitorLayout {
-    let Some(main) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) else {
-        return MonitorLayout::default();
-    };
-    let mid = (main.rect.left + main.rect.right) / 2;
-    let mut layout = MonitorLayout::default();
-    for d in displays {
-        if d.rect == main.rect {
-            continue;
-        }
-        let cx = (d.rect.left + d.rect.right) / 2;
-        if cx < mid - 10 {
-            layout.extra_left = true;
-        } else if cx > mid + 10 {
-            layout.extra_right = true;
-        }
+    // Windows does not identify which monitor holds an external webcam; on any multi-monitor setup,
+    // widen both horizontal sides so looking at any connected display stays paused.
+    if displays.len() > 1 {
+        MonitorLayout { extra_left: true, extra_right: true }
+    } else {
+        MonitorLayout::default()
     }
-    layout
 }
 
 fn show(b: Break) {
@@ -874,7 +886,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             let hit = with(|st| st.control_boxes(w, h, long).into_iter().find(|(_, _, bx, by, bw)| x >= *bx && x < bx + bw && y >= *by && y < by + HIT).map(|c| c.0)).flatten();
             match hit {
                 Some(Control::Postpone) => act(|s, r, _, _| s.postpone(r)),
-                Some(Control::SwitchTimed) => on_gaze(unix_now(), GazeState::Degraded(GazeReason::Unavailable)),
+                Some(Control::SwitchTimed) => switch_to_timed(),
                 Some(Control::Delay) => act(|s, _, _, _| s.skip_break()),
                 None => {}
             }

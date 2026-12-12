@@ -74,8 +74,6 @@ struct State {
     camera: Option<crate::camera::Session>,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
     paused_since: Option<f64>,
-    /// Whether the currently shown break is look-away (for the completion chime).
-    look_away_active: bool,
     _target: Retained<Target>,
     _timer: Retained<NSTimer>,
 }
@@ -196,7 +194,22 @@ define_class!(
         #[unsafe(method(switchTimed:))]
         fn switch_timed(&self, _s: Option<&AnyObject>) {
             let now = breaks::clock().0;
-            on_gaze(now, GazeState::Degraded(breaks::GazeReason::Unavailable));
+            let action = STATE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let st = slot.as_mut()?;
+                // Stop camera immediately so the webcam LED turns off and no further gaze events arrive.
+                if let Some(mut cam) = st.camera.take() {
+                    cam.stop();
+                }
+                let action = st.scheduler.force_timed(now);
+                if let Some(b) = st.scheduler.running() {
+                    refresh_look_away_ui(st, b, now);
+                }
+                Some(action)
+            });
+            if let Some(a) = action {
+                apply(a);
+            }
         }
     }
 );
@@ -291,7 +304,6 @@ pub fn install(mtm: MainThreadMarker) {
             progress: None,
             camera: None,
             paused_since: None,
-            look_away_active: false,
             _target: target,
             _timer: timer,
         })
@@ -814,7 +826,7 @@ fn notice(seconds: u32, long: bool) {
         n.panel.setFrame_display(NSRect::new(origin, NSSize::new(w + 2.0 * GLOW, NOTICE_H + 2.0 * GLOW)), true);
         n.cap.setFrame(NSRect::new(NSPoint::new(GLOW, GLOW), NSSize::new(w, NOTICE_H)));
         n._surface.setFrame(n.cap.bounds());
-        let total = rules().notice.max(f64::from(seconds));
+        let total = if rules().mode == BreakMode::LookAway { 3.0 } else { 10.0 };
         n.aura.tick(w, NOTICE_H, seconds, total, !shown);
         if !shown {
             n.panel.orderFrontRegardless();
@@ -1059,13 +1071,42 @@ fn start_progress() -> Retained<NSTimer> {
     timer
 }
 
-/// Infer whether additional displays sit to the left or right of the primary display.
-fn monitor_layout(main: Option<NSRect>, frames: &[NSRect]) -> MonitorLayout {
-    let Some(m) = main else { return MonitorLayout::default() };
+unsafe extern "C" {
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+}
+
+/// Infer whether additional displays sit to the left or right of the camera's display.
+/// Anchors on the built-in laptop display when present; on multi-monitor desktops with no built-in
+/// display (external webcam position unknown), widens both sides so neither monitor counts as away.
+fn monitor_layout(mtm: MainThreadMarker) -> MonitorLayout {
+    if crate::app::offscreen() {
+        return MonitorLayout::default();
+    }
+    let screens = NSScreen::screens(mtm);
+    if screens.len() <= 1 {
+        return MonitorLayout::default();
+    }
+    let key = ns_string!("NSScreenNumber");
+    let mut builtin: Option<NSRect> = None;
+    let mut frames = Vec::with_capacity(screens.len());
+    for s in screens.iter() {
+        let f = s.frame();
+        frames.push(f);
+        if builtin.is_none()
+            && let Some(num) = s.deviceDescription().objectForKey(key)
+            && let Ok(n) = num.downcast::<NSNumber>()
+            && unsafe { CGDisplayIsBuiltin(n.unsignedIntValue()) } != 0
+        {
+            builtin = Some(f);
+        }
+    }
+    let Some(anchor) = builtin else {
+        return MonitorLayout { extra_left: true, extra_right: true };
+    };
     let mut layout = MonitorLayout::default();
-    let mid = m.origin.x + m.size.width * 0.5;
-    for f in frames {
-        if *f == m {
+    let mid = anchor.origin.x + anchor.size.width * 0.5;
+    for f in &frames {
+        if *f == anchor {
             continue;
         }
         let fx = f.origin.x + f.size.width * 0.5;
@@ -1117,7 +1158,7 @@ fn show(b: Break) {
     fade(screens.iter().map(|s| s.panel.clone()).collect(), 0.0, 1.0, FADE_IN_MS, || {});
     let progress = start_progress();
     let camera = b.is_look_away().then(|| {
-        let layout = monitor_layout(main, &frames);
+        let layout = monitor_layout(mtm);
         crate::camera::Session::start(config::support_dir(), layout, |state| {
             on_gaze(breaks::clock().0, state);
         })
@@ -1128,7 +1169,6 @@ fn show(b: Break) {
             st.progress = Some(progress);
             st.camera = camera;
             st.paused_since = b.is_look_away().then(|| breaks::clock().0);
-            st.look_away_active = b.is_look_away();
         }
     });
 }
@@ -1143,7 +1183,6 @@ fn take_screens() -> Vec<Screen> {
                     cam.stop();
                 }
                 st.paused_since = None;
-                st.look_away_active = false;
                 if let Some(t) = st.progress.take() {
                     t.invalidate();
                 }

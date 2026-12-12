@@ -252,10 +252,13 @@ define_class!(
             if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
                 let on = sw.state() == NSControlStateValueOn;
                 config::update(|s| s.breaks.enabled = on);
-                if on && config::get().breaks.mode == BreakMode::LookAway {
+                if on && config::get().breaks.mode == BreakMode::LookAway && !crate::app::test_mode() {
                     gaze::ensure_models_async(config::support_dir(), || {
                         dispatch2::DispatchQueue::main().exec_async(refresh);
                     });
+                    if crate::camera::access() == crate::camera::CameraAccess::NotDetermined {
+                        crate::camera::allow(refresh);
+                    }
                 }
                 refresh();
             }
@@ -267,10 +270,13 @@ define_class!(
                 let i = p.indexOfSelectedItem().clamp(0, BreakMode::ALL.len() as isize - 1) as usize;
                 let mode = BreakMode::ALL[i];
                 config::update(|s| s.breaks.mode = mode);
-                if mode == BreakMode::LookAway {
+                if mode == BreakMode::LookAway && !crate::app::test_mode() {
                     gaze::ensure_models_async(config::support_dir(), || {
                         dispatch2::DispatchQueue::main().exec_async(refresh);
                     });
+                    if crate::camera::access() == crate::camera::CameraAccess::NotDetermined {
+                        crate::camera::allow(refresh);
+                    }
                 }
                 refresh();
             }

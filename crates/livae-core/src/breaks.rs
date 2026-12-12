@@ -18,6 +18,7 @@ pub enum GazeReason {
     TooDark,
     Stalled,
     ModelMissing,
+    ManualTimed,
 }
 
 impl GazeReason {
@@ -28,6 +29,7 @@ impl GazeReason {
             GazeReason::TooDark => "Too dark to track: running timed break",
             GazeReason::Stalled => "Camera stopped responding: running timed break",
             GazeReason::ModelMissing => "Vision model missing: running timed break",
+            GazeReason::ManualTimed => "Switched to timed break",
         }
     }
 }
@@ -164,11 +166,6 @@ impl Break {
 
     pub fn is_look_away(&self) -> bool {
         self.mode == BreakMode::LookAway
-    }
-
-    /// Whether Esc may end this break (non-strict breaks, or look-away breaks whose camera degraded).
-    pub fn can_escape(&self) -> bool {
-        !self.strict || matches!(self.gaze, Some(GazeState::Degraded(_)))
     }
 
     pub fn left(&self, now: f64) -> f64 {
@@ -391,22 +388,25 @@ impl Scheduler {
     /// Apply a live gaze classification from the camera worker during a `LookAway` break.
     /// Pauses the countdown while looking at the screen or glancing down, resumes while looking away
     /// or degraded to timed fallback, and returns `Action::End` immediately once 0 s is reached.
+    /// Once switched manually to timed fallback (`ManualTimed`), later camera updates are ignored.
     pub fn set_gaze(&mut self, now: f64, state: GazeState) -> Action {
         let Some(mut b) = self.running else { return Action::None };
         if b.mode != BreakMode::LookAway {
             return Action::None;
         }
         b.advance(now);
-        b.gaze = Some(state);
-        b.counting = state.counts();
+        if b.gaze != Some(GazeState::Degraded(GazeReason::ManualTimed)) {
+            b.gaze = Some(state);
+            b.counting = state.counts();
+        }
         let done = b.remaining <= 0.0;
         self.running = Some(b);
         if done { self.finish() } else { Action::None }
     }
 
-    /// Switch a paused look-away break to a timed fallback manually.
+    /// Switch a look-away break to a timed fallback manually (sticky for the rest of this break).
     pub fn force_timed(&mut self, now: f64) -> Action {
-        self.set_gaze(now, GazeState::Degraded(GazeReason::Unavailable))
+        self.set_gaze(now, GazeState::Degraded(GazeReason::ManualTimed))
     }
 
     pub fn skips_left(&self, day: NaiveDate) -> u32 {
@@ -430,6 +430,8 @@ impl Scheduler {
             return Action::None;
         }
         if self.running.is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_)))) {
+            self.worked = 0.0;
+            self.postponed = false;
             return self.close();
         }
         let day = local.date();
@@ -499,11 +501,14 @@ impl Scheduler {
     }
 
     fn next_is_long(&self, r: &Rules) -> bool {
+        if r.mode == BreakMode::LookAway {
+            return false;
+        }
         self.postponed || (r.long_enabled && self.minis + 1 >= r.long_every.max(1))
     }
 
     fn target(&self, r: &Rules) -> f64 {
-        if self.postponed { r.long_postpone } else { r.every }
+        if self.postponed && r.mode != BreakMode::LookAway { r.long_postpone } else { r.every }
     }
 
     fn begin(&mut self, r: &Rules, now: f64, long: bool) -> Action {
@@ -511,8 +516,9 @@ impl Scheduler {
     }
 
     fn begin_with_mode(&mut self, r: &Rules, now: f64, long: bool, mode: BreakMode) -> Action {
-        let seconds = if long { r.long_seconds } else { r.mini_seconds };
         let look_away = mode == BreakMode::LookAway;
+        let long = if look_away { false } else { long };
+        let seconds = if long { r.long_seconds } else { r.mini_seconds };
         let b = Break {
             long,
             started: now,
@@ -1029,8 +1035,11 @@ mod tests {
         assert_eq!(sim.s.skip(sim.local), Action::End);
         assert_eq!(sim.s.skips_left(sim.local.date()), skips_before);
         assert!(sim.s.running().is_none());
+        // Subsequent ticks must NOT immediately reopen the break (timer restarted cleanly).
+        assert!(sim.run(10).is_empty());
+        assert!(sim.s.running().is_none());
 
-        // Even with 0 daily skips remaining, degraded Esc escape still ends the break cleanly.
+        // Even with 0 daily skips remaining, degraded Esc escape still ends the break cleanly and stays closed.
         let mut r2 = Rules { mode: BreakMode::Standard, every: 60.0, mini_seconds: 5.0, mini_strict: false, notice: 3.0, ..Rules::default() };
         let mut sim2 = Sim::new(r2.clone());
         sim2.step(0.0);
@@ -1046,5 +1055,52 @@ mod tests {
         assert_eq!(sim2.s.set_gaze(sim2.now, GazeState::Degraded(GazeReason::Unavailable)), Action::None);
         assert!(sim2.s.can_skip(sim2.local));
         assert_eq!(sim2.s.skip(sim2.local), Action::End);
+        assert!(sim2.run(10).is_empty());
+    }
+
+    #[test]
+    fn look_away_force_timed_sticks_and_postponed_long_never_makes_long_look_away() {
+        let r = Rules { mode: BreakMode::LookAway, every: 60.0, mini_seconds: 10.0, mini_strict: true, notice: 3.0, ..Rules::default() };
+        let mut sim = Sim::new(r);
+        sim.step(0.0);
+        sim.run(60);
+        assert_eq!(sim.s.force_timed(sim.now), Action::None);
+        let b = sim.s.running().unwrap();
+        assert!(b.counting);
+        assert_eq!(b.gaze, Some(GazeState::Degraded(GazeReason::ManualTimed)));
+        assert_eq!(b.gaze.unwrap().prompt(), "Switched to timed break");
+        // Late camera events must not revert manual timed mode back to paused.
+        assert!(sim.run(1).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::GlancingDown), Action::None);
+        assert!(sim.run(1).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAtScreen), Action::None);
+        let b2 = sim.s.running().unwrap();
+        assert!(b2.counting);
+        assert_eq!(b2.gaze, Some(GazeState::Degraded(GazeReason::ManualTimed)));
+        let done = sim.run(8);
+        assert_eq!(done, vec![(8, Action::End)]);
+
+        // A postponed Standard long break followed by switching to LookAway must start a 20 s look-away break, never 300 s.
+        let std_long = Rules {
+            mode: BreakMode::Standard,
+            every: 60.0,
+            mini_seconds: 20.0,
+            long_enabled: true,
+            long_every: 1,
+            long_seconds: 300.0,
+            long_postpone: 30.0,
+            notice: 3.0,
+            ..Rules::default()
+        };
+        let mut sim3 = Sim::new(std_long);
+        sim3.step(0.0);
+        sim3.run(60);
+        assert!(sim3.s.running().unwrap().long);
+        assert_eq!(sim3.s.postpone(&sim3.r), Action::End);
+        sim3.r.mode = BreakMode::LookAway;
+        sim3.r.long_enabled = false;
+        let acts = sim3.run(60);
+        let started = acts.iter().find_map(|(_, a)| match a { Action::Start(b) => Some(*b), _ => None }).unwrap();
+        assert!(!started.long && started.mode == BreakMode::LookAway && (started.seconds - 20.0).abs() < 1e-6);
     }
 }
