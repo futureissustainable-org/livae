@@ -70,6 +70,10 @@ pub struct Session {
     stall_filter: LookAwayFilter,
 }
 
+fn mock_camera() -> bool {
+    crate::config::test_mode() && std::env::var_os("LIVAE_TEST_CAMERA").is_none()
+}
+
 impl Session {
     pub fn start(data_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
         let now = breaks::clock().0;
@@ -80,8 +84,8 @@ impl Session {
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
         let mut stall_filter = LookAwayFilter::new(now, layout);
 
-        // A `--test` copy never opens the real webcam; `LIVAE_TEST_GAZE` picks any deterministic UI state.
-        if crate::config::test_mode() {
+        // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
+        if mock_camera() {
             let state = match std::env::var("LIVAE_TEST_GAZE").ok().as_deref() {
                 Some("away") => GazeState::LookingAway,
                 Some("down") => GazeState::GlancingDown,
@@ -135,7 +139,7 @@ impl Session {
     }
 
     pub fn check_stall(&mut self, now: f64) -> Option<GazeState> {
-        if crate::config::test_mode() {
+        if mock_camera() {
             return None;
         }
         if self.frame_seen.swap(false, Ordering::Relaxed) {

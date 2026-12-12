@@ -205,6 +205,10 @@ fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + 
     });
 }
 
+fn mock_camera() -> bool {
+    crate::app::test_mode() && std::env::var_os("LIVAE_TEST_CAMERA").is_none()
+}
+
 impl Session {
     pub fn start(support_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
         let now = breaks::clock().0;
@@ -216,8 +220,8 @@ impl Session {
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
         let mut stall_filter = LookAwayFilter::new(now, layout);
 
-        // A `--test` copy never opens the real webcam; `LIVAE_TEST_GAZE` lets automated UI checks pick any state.
-        if crate::app::test_mode() {
+        // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
+        if mock_camera() {
             let state = match std::env::var("LIVAE_TEST_GAZE").ok().as_deref() {
                 Some("away") => GazeState::LookingAway,
                 Some("down") => GazeState::GlancingDown,
@@ -297,7 +301,7 @@ impl Session {
 
     /// Called once a second by `breaks::tick` to detect a wedged/disconnected camera.
     pub fn check_stall(&mut self, now: f64) -> Option<GazeState> {
-        if crate::app::test_mode() {
+        if mock_camera() {
             return None;
         }
         if self.last_frame_seen.swap(false, Ordering::Relaxed) {
