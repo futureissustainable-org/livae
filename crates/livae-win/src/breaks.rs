@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use livae_core::breaks::{self, Action, Break, Deck, NaiveDateTime, Quote, Rules, Scheduler};
+use livae_core::breaks::{self, Action, Break, Deck, GazeReason, GazeState, NaiveDateTime, Quote, Rules, Scheduler};
+use livae_core::gaze::MonitorLayout;
+use livae_core::rangefinder::{self, RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
+use livae_core::settings::BreakMode;
 use windows::core::{s, w, Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
@@ -67,6 +70,8 @@ enum Fade {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
     Postpone,
+    /// Shown after 45 s paused without progress in look-away mode.
+    SwitchTimed,
     /// "Skip break" (it replaced Delay and the counted Skip, 03.11.2026).
     Delay,
 }
@@ -75,6 +80,7 @@ enum Control {
 struct Screen {
     surface: Surface,
     scale: f32,
+    primary: bool,
     /// The monitor as it was when the break began: the break fades in from it and back out to it.
     before: Option<Pixels>,
     words: Option<IDWriteTextLayout>,
@@ -96,6 +102,16 @@ struct State {
     fade: Fade,
     /// The break on screen, kept for its fade-out after the scheduler has ended it.
     shown: Option<Break>,
+    /// Active webcam tracking session, present ONLY while a look-away break is on screen.
+    camera: Option<crate::camera::Session>,
+    /// 60 fps Rangefinder smoothing state and horizontally mirrored BGRA silhouette (look-away only).
+    rf: RangefinderSmoother,
+    rf_bgra: Vec<u8>,
+    rf_gen: u64,
+    /// Monotonic generation counter (never reset) so face reacquisition never collides with evicted keys.
+    rf_seq: u64,
+    /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
+    paused_since: Option<f64>,
     /// The window in front before the break; it gets the keyboard back as the break fades out.
     prev: HWND,
 }
@@ -141,6 +157,12 @@ pub fn install() {
         postpone: None,
         fade: Fade::Shown,
         shown: None,
+        camera: None,
+        rf: RangefinderSmoother::new(),
+        rf_bgra: Vec::new(),
+        rf_gen: 0,
+        rf_seq: 0,
+        paused_since: None,
         prev: HWND::default(),
     };
     STATE.with(|c| *c.borrow_mut() = Some(st));
@@ -182,6 +204,17 @@ pub fn quiet() -> bool {
     busy || with(|st| st.focus).unwrap_or(false) || focus_assist()
 }
 
+impl State {
+    fn clear_rangefinder(&mut self) {
+        self.rf.clear();
+        self.rf_bgra.clear();
+        self.rf_gen = 0;
+        for sc in &mut self.screens {
+            sc.surface.clear_bitmaps("rf:");
+        }
+    }
+}
+
 /// Every second, from the app.
 pub fn tick() {
     let r = rules();
@@ -202,7 +235,116 @@ pub fn tick() {
             // A test copy may show breaks while the owner's Stretchly still runs.
             other_app: st.stretchly && !config::test_mode(),
         };
-        st.scheduler.tick(&r, t)
+        let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
+        let mut action = st.scheduler.tick(&r, t);
+        let already_degraded = st.scheduler.running().is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_))));
+        if action == Action::None
+            && !already_degraded
+            && let Some(cam) = st.camera.as_mut()
+            && let Some(stalled) = cam.check_stall(now)
+        {
+            action = st.scheduler.set_gaze(now, stalled);
+        }
+        if let Some(b) = st.scheduler.running() {
+            st.shown = Some(b);
+            if b.is_look_away() {
+                if matches!(b.gaze, Some(GazeState::Degraded(_))) {
+                    st.clear_rangefinder();
+                }
+                if b.counting {
+                    st.paused_since = None;
+                } else {
+                    st.paused_since.get_or_insert(now);
+                }
+            }
+        }
+        (action, completed_look_away && action == Action::End && !t.away)
+    });
+    if let Some((a, completed_look_away)) = action {
+        apply(a);
+        if completed_look_away {
+            done_chime();
+        }
+    }
+}
+
+fn on_visual(update: RangefinderUpdate) {
+    with(|st| {
+        let Some(b) = st.scheduler.running() else { return };
+        if !b.is_look_away() || matches!(b.gaze, Some(GazeState::Degraded(_))) {
+            return;
+        }
+        if update.invalidated {
+            for sc in &mut st.screens {
+                sc.surface.clear_bitmaps("rf:");
+            }
+        }
+        let valid = update.mesh.as_ref().is_some_and(rangefinder::is_valid_mesh);
+        if valid {
+            st.rf.push_mesh(update.mesh.as_ref());
+            rangefinder::luma_to_mirrored_bgra(&update.luma_u8, &mut st.rf_bgra);
+            st.rf_seq = st.rf_seq.wrapping_add(1).max(1);
+            st.rf_gen = st.rf_seq;
+        } else {
+            // Face lost or degenerate mesh: clear geometry and evict cached Direct2D bitmaps immediately.
+            st.rf.push_mesh(None);
+            st.rf_bgra.clear();
+            st.rf_gen = 0;
+            for sc in &mut st.screens {
+                sc.surface.clear_bitmaps("rf:");
+            }
+        }
+    });
+}
+
+fn on_gaze(now: f64, state: GazeState) {
+    let action = with(|st| {
+        let was_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away());
+        let action = st.scheduler.set_gaze(now, state);
+        if let Some(b) = st.scheduler.running() {
+            st.shown = Some(b);
+            let degraded = matches!(b.gaze, Some(GazeState::Degraded(_)));
+            if degraded {
+                st.clear_rangefinder();
+            } else {
+                st.rf.set_looking_away(b.counting);
+            }
+            if b.counting {
+                st.paused_since = None;
+            } else {
+                st.paused_since.get_or_insert(now);
+            }
+            for i in 0..st.screens.len() {
+                st.draw(i);
+            }
+        }
+        (action, was_look_away && action == Action::End)
+    });
+    if let Some((a, completed)) = action {
+        apply(a);
+        if completed {
+            done_chime();
+        }
+    }
+}
+
+fn switch_to_timed() {
+    let now = breaks::clock().0;
+    let action = with(|st| {
+        // Stop camera immediately so the webcam LED turns off and no further gaze events arrive.
+        if let Some(mut cam) = st.camera.take() {
+            cam.stop();
+        }
+        st.clear_rangefinder();
+        let action = st.scheduler.force_timed(now);
+        if let Some(b) = st.scheduler.running() {
+            st.shown = Some(b);
+            st.paused_since = None;
+            for i in 0..st.screens.len() {
+                st.draw(i);
+            }
+        }
+        action
     });
     if let Some(a) = action {
         apply(a);
@@ -272,6 +414,17 @@ pub fn show_test(long: bool) {
     act(|s, r, now, _| s.start_now(r, now, Some(long)));
 }
 
+/// `--break look-away`: a look-away break at once (without altering saved settings).
+pub fn show_test_look_away() {
+    act(|s, r, now, _| {
+        let mut lr = r.clone();
+        lr.enabled = true;
+        lr.mini_seconds = 20.0;
+        lr.notice = 3.0;
+        s.start_now_mode(&lr, now, Some(false), Some(BreakMode::LookAway))
+    });
+}
+
 /// "Next break in 12 min", "Paused until 06:00", "Stretchly is running", …
 pub fn status_line() -> String {
     let r = rules();
@@ -309,6 +462,21 @@ fn chime() {
     CHIMED.with(|c| c.set(Some(now)));
     if config::offscreen() {
         eprintln!("livae: break chime (silent in a test copy)");
+        return;
+    }
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    unsafe {
+        let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// Gentle chime when a look-away break finishes naturally so the user knows they can look back.
+fn done_chime() {
+    if !config::get().breaks.sound {
+        return;
+    }
+    if config::offscreen() {
+        eprintln!("livae: look-away break done chime (silent in a test copy)");
         return;
     }
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
@@ -436,6 +604,13 @@ impl State {
         if let Some(m) = self.postpone {
             c.push((Control::Postpone, format!("Postpone {m} min")));
         }
+        if let Some(b) = self.shown
+            && b.is_look_away()
+            && !matches!(b.gaze, Some(GazeState::Degraded(_)))
+            && self.paused_since.is_some_and(|s| unix_now() - s >= 45.0)
+        {
+            c.push((Control::SwitchTimed, "Switch to timed".to_string()));
+        }
         // "Skip break" is always there, strict breaks too: the way out when a break lands at the worst moment. It
         // replaces Delay and the counted Skip (one control, 03.11.2026).
         c.push((Control::Delay, "Skip break".to_string()));
@@ -495,6 +670,7 @@ impl State {
         let Some(b) = self.shown else { return };
         let Some(sc) = self.screens.get(i) else { return };
         let (w, h) = window_dips(sc.surface.hwnd, sc.scale);
+        let primary = sc.primary;
         let (line_y, time_y, _) = self.rows(h, b.long);
         let controls = self.control_boxes(w, h, b.long);
         let opacity = self.opacity();
@@ -504,28 +680,156 @@ impl State {
         let quiet = gfx().format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
         let label = gfx().format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
         let body = gfx().format(Font::Sans, 16.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+        let tele_fmt = gfx().format(Font::Sans, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
+        let degraded = matches!(b.gaze, Some(GazeState::Degraded(_)));
+        let show_rf = b.is_look_away() && primary && !degraded && !config::offscreen();
+        let big_digits = gfx().format(Font::Sans, if show_rf { 54.0 } else { 48.0 }, DWRITE_FONT_WEIGHT_NORMAL, false, true);
+        let rf_geom = show_rf.then(|| self.rf.step(w, h));
+        let (rf_yaw, rf_pitch, rf_present) = self.rf.telemetry();
+        let rf_bgra = &self.rf_bgra;
+        let rf_gen = self.rf_gen;
         let labels = &mut self.labels;
-        let Screen { surface, scale, before, words, words_h } = &mut self.screens[i];
+        let Screen { surface, scale, primary: _, before, words, words_h } = &mut self.screens[i];
         let words_h = *words_h;
         surface.draw(*scale, |c| {
-            c.backdrop();
-            // Black over the blur: 0.55 across the middle, where the quote is, deepening to 0.92 at the top and bottom
-            // edges, so the blurred desktop shows softly behind the words and the edges stay OLED black.
             let black = |a: f32| Rgba(0.0, 0.0, 0.0, a);
-            c.gradient(0.0, 0.0, c.w, c.h, &[(0.0, black(0.92)), (0.3, black(0.55)), (0.7, black(0.55)), (1.0, black(0.92))]);
-            let (x, width) = column(c.w);
-            let gap = if author.is_some() { AUTHOR_GAP + AUTHOR_H } else { 0.0 };
-            let top = (c.h * FROM_TOP - (words_h + gap) / 2.0).round().max(48.0);
-            if let Some(l) = words.as_ref() {
-                c.layout(l, x, top, TEXT);
+            if let Some(g) = rf_geom {
+                // Full-bleed OLED black + Rangefinder smoked-glass silhouette + full-white precision optics.
+                c.fill(0.0, 0.0, c.w, c.h, black(1.0));
+                if rf_gen != 0 && !rf_bgra.is_empty() && g.bg_dim > 0.004 {
+                    let dst_x = g.target_eye[0] - g.stage_eye[0] * g.stage_scale;
+                    let dst_y = g.target_eye[1] - g.stage_eye[1] * g.stage_scale;
+                    let dst_w = g.cam_size[0] * g.stage_scale;
+                    let dst_h = g.cam_size[1] * g.stage_scale;
+                    c.draw_bgra_cached("rf:", rf_gen, rf_bgra, LUMA_W as u32, LUMA_H as u32, dst_x, dst_y, dst_w, dst_h, g.bg_dim);
+                    // Fine horizontal micro-scanlines over the silhouette (single D2D brush)
+                    let sy = (g.bbox[1] - 40.0).max(0.0).floor();
+                    let sy_end = (g.bbox[3] + 80.0).min(c.h * 0.85);
+                    c.scanlines(sy, sy_end, 3.0, black(0.09 * g.bg_dim));
+                    // Smooth bottom fade behind the countdown typography
+                    c.gradient(0.0, c.h * 0.55, c.w, c.h * 0.45, &[(0.0, black(0.0)), (0.68, black(1.0)), (1.0, black(1.0))]);
+                }
+
+                if g.ov_alpha > 0.002 {
+                    let su = g.scale_ui;
+                    let w_col = |a: f32| Rgba(0.96, 0.97, 0.985, (a * g.ov_alpha).clamp(0.0, 1.0));
+
+                    // 1. Tracked 4-corner face-plane framing brackets
+                    let [fx0, fy0, fx1, fy1] = g.bbox;
+                    let leg = 22.0 * su;
+                    let bw = 1.15 * su;
+                    let br = w_col(0.28);
+                    c.line(fx0, fy0, fx0 + leg, fy0, bw, br);
+                    c.line(fx0, fy0, fx0, fy0 + leg, bw, br);
+                    c.line(fx1, fy0, fx1 - leg, fy0, bw, br);
+                    c.line(fx1, fy0, fx1, fy0 + leg, bw, br);
+                    c.line(fx0, fy1, fx0 + leg, fy1, bw, br);
+                    c.line(fx0, fy1, fx0, fy1 - leg, bw, br);
+                    c.line(fx1, fy1, fx1 - leg, fy1, bw, br);
+                    c.line(fx1, fy1, fx1, fy1 - leg, bw, br);
+
+                    // 2. Sparse 29 structural facial anchor micro-dots
+                    let dot_r = 1.45 * su;
+                    let dot_c = w_col(0.44);
+                    for a in g.anchors {
+                        c.round(a[0] - dot_r, a[1] - dot_r, dot_r * 2.0, dot_r * 2.0, dot_r, dot_c);
+                    }
+
+                    // 3. Outer rangefinder eye-horizon ticks + center glabella crosshair
+                    let ex = g.eye_r[0] - g.eye_l[0];
+                    let ey = g.eye_r[1] - g.eye_l[1];
+                    let ipd = ex.hypot(ey).max(1.0);
+                    let (eux, euy) = (ex / ipd, ey / ipd);
+                    let (evx, evy) = (-euy, eux);
+                    let mid = [0.5 * (g.eye_l[0] + g.eye_r[0]), 0.5 * (g.eye_l[1] + g.eye_r[1])];
+                    let tick_c = w_col(0.72);
+                    c.line(g.eye_l[0] - eux * 70.0 * su, g.eye_l[1] - euy * 70.0 * su, g.eye_l[0] - eux * 34.0 * su, g.eye_l[1] - euy * 34.0 * su, 1.2 * su, tick_c);
+                    c.line(g.eye_r[0] + eux * 34.0 * su, g.eye_r[1] + euy * 34.0 * su, g.eye_r[0] + eux * 70.0 * su, g.eye_r[1] + euy * 70.0 * su, 1.2 * su, tick_c);
+                    let cross_c = w_col(0.48);
+                    c.line(mid[0] - eux * 10.0 * su, mid[1] - euy * 10.0 * su, mid[0] + eux * 10.0 * su, mid[1] + euy * 10.0 * su, 1.1 * su, cross_c);
+                    c.line(mid[0] - evx * 10.0 * su, mid[1] - evy * 10.0 * su, mid[0] + evx * 10.0 * su, mid[1] + evy * 10.0 * su, 1.1 * su, cross_c);
+
+                    // 4. Pinpoint pure-white pupil pips
+                    let pip_r = 2.2 * su;
+                    let pip_c = w_col(0.96);
+                    c.round(g.eye_l[0] - pip_r, g.eye_l[1] - pip_r, pip_r * 2.0, pip_r * 2.0, pip_r, pip_c);
+                    c.round(g.eye_r[0] - pip_r, g.eye_r[1] - pip_r, pip_r * 2.0, pip_r * 2.0, pip_r, pip_c);
+
+                    // 5. 3D nose-tip orientation triad
+                    let nt_c = w_col(0.44);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_x[0], g.nose[1] + g.triad_x[1], 1.15 * su, nt_c);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_y[0], g.nose[1] + g.triad_y[1], 1.15 * su, nt_c);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_z[0], g.nose[1] + g.triad_z[1], 1.3 * su, w_col(0.88));
+                    let nr = 1.9 * su;
+                    c.round(g.nose[0] - nr, g.nose[1] - nr, nr * 2.0, nr * 2.0, nr, w_col(0.92));
+                }
+            } else {
+                c.backdrop();
+                // Black over the blur: 0.55 across the middle, where the quote is, deepening to 0.92 at the top and bottom
+                // edges, so the blurred desktop shows softly behind the words and the edges stay OLED black.
+                c.gradient(0.0, 0.0, c.w, c.h, &[(0.0, black(0.92)), (0.3, black(0.55)), (0.7, black(0.55)), (1.0, black(0.92))]);
             }
-            if let Some(name) = &author {
-                let tw = labels.width(name, &body);
-                labels.draw(c, name, &body, x + ((width - tw) / 2.0).round(), top + words_h + AUTHOR_GAP, tw + 2.0, AUTHOR_H, SECONDARY);
+
+            let (x, width) = column(c.w);
+            if b.is_look_away() {
+                // Look-away mode: NO quotes. Calm big tabular countdown and one quiet gaze prompt.
+                let count = breaks::countdown(left);
+                let prompt = match b.gaze.unwrap_or(GazeState::Starting) {
+                    GazeState::Degraded(GazeReason::ModelMissing)
+                        if matches!(livae_core::gaze::download_status(&config::data_dir()), livae_core::gaze::DownloadStatus::Downloading) =>
+                    {
+                        "Downloading gaze model: running timed break"
+                    }
+                    other => other.prompt(),
+                };
+                let (count_h, prompt_gap, prompt_h) = (if show_rf { 64.0 } else { 58.0 }, 10.0, 24.0);
+                let top = if show_rf {
+                    ((c.h * 0.78).min(line_y - 42.0) - prompt_h - prompt_gap - count_h).round().max(48.0)
+                } else {
+                    (c.h * FROM_TOP - (count_h + prompt_gap + prompt_h) / 2.0).round().max(48.0)
+                };
+                let cw = labels.width(&count, &big_digits);
+                labels.draw(c, &count, &big_digits, ((c.w - cw) / 2.0).round(), top, cw + 4.0, count_h, TEXT);
+                let pw = labels.width(prompt, &body).min(width);
+                labels.draw(c, prompt, &body, ((c.w - pw) / 2.0).round(), top + count_h + prompt_gap, pw + 4.0, prompt_h, SECONDARY);
+
+                if show_rf {
+                    let tele_c = Rgba(SECONDARY.0, SECONDARY.1, SECONDARY.2, 0.46);
+                    let ty = c.h - 42.0;
+                    let left_txt = "LOCAL 3D · 0 FRAMES SAVED";
+                    let lw = labels.width(left_txt, &tele_fmt);
+                    labels.draw(c, left_txt, &tele_fmt, 36.0, ty, lw + 4.0, 16.0, tele_c);
+
+                    let status = if b.counting {
+                        "RESTING"
+                    } else if rf_present {
+                        "EYES ON SCREEN"
+                    } else {
+                        "SEARCHING"
+                    };
+                    let right_txt = if rf_present {
+                        format!("YAW {rf_yaw:+.1}° · PITCH {rf_pitch:+.1}° · {status}")
+                    } else {
+                        status.to_string()
+                    };
+                    let rw = gfx().width(&right_txt, &tele_fmt);
+                    c.text(&right_txt, &tele_fmt, (c.w - 36.0 - rw).round(), ty, rw + 4.0, 16.0, tele_c);
+                }
+            } else {
+                let gap = if author.is_some() { AUTHOR_GAP + AUTHOR_H } else { 0.0 };
+                let top = (c.h * FROM_TOP - (words_h + gap) / 2.0).round().max(48.0);
+                if let Some(l) = words.as_ref() {
+                    c.layout(l, x, top, TEXT);
+                }
+                if let Some(name) = &author {
+                    let tw = labels.width(name, &body);
+                    labels.draw(c, name, &body, x + ((width - tw) / 2.0).round(), top + words_h + AUTHOR_GAP, tw + 2.0, AUTHOR_H, SECONDARY);
+                }
             }
             let lx = ((c.w - LINE_W) / 2.0).round();
             c.round(lx, line_y, LINE_W, LINE_H, LINE_H / 2.0, glass::white(0.12));
-            c.round(lx, line_y, LINE_W * fraction, LINE_H, LINE_H / 2.0, TEXT);
+            let fill_color = if b.is_look_away() && !b.counting { glass::white(0.35) } else { TEXT };
+            c.round(lx, line_y, LINE_W * fraction, LINE_H, LINE_H / 2.0, fill_color);
             if b.long {
                 let t = breaks::minutes_seconds(left);
                 let tw = labels.width(&t, &quiet);
@@ -555,12 +859,22 @@ fn next_quote(st: &mut State) -> Quote {
     quotes.swap_remove(i.min(quotes.len().saturating_sub(1)))
 }
 
+fn monitor_layout(displays: &[Display]) -> MonitorLayout {
+    // Windows does not identify which monitor holds an external webcam; on any multi-monitor setup,
+    // widen both horizontal sides so looking at any connected display stays paused.
+    if displays.len() > 1 {
+        MonitorLayout { extra_left: true, extra_right: true }
+    } else {
+        MonitorLayout::default()
+    }
+}
+
 fn show(b: Break) {
     close_now();
     chime();
     let r = rules();
     let ready = with(|st| {
-        st.quote = next_quote(st);
+        st.quote = if b.show_quotes() { next_quote(st) } else { Quote { text: String::new(), author: None } };
         st.postpone = st.scheduler.can_postpone(&r).then(|| (r.long_postpone / 60.0).round() as u32);
         let fg = unsafe { GetForegroundWindow() };
         st.prev = if fg.is_invalid() || app::is_ours(fg) { HWND::default() } else { fg };
@@ -570,7 +884,9 @@ fn show(b: Break) {
 
     // Copy every monitor before any break window is on it.
     let offscreen = config::offscreen();
-    let shots: Vec<(Display, Option<Pixels>)> = displays()
+    let all_displays = displays();
+    let layout = monitor_layout(&all_displays);
+    let shots: Vec<(Display, Option<Pixels>)> = all_displays
         .into_iter()
         .map(|d| {
             let r = d.rect;
@@ -586,7 +902,11 @@ fn show(b: Break) {
         surface.backdrop = before.as_ref().map(|p| glass::blurred(p, d.rect.left, d.rect.top, d.scale, 1.0));
         let w_dip = (d.rect.right - d.rect.left) as f32 / d.scale;
         let (_, width) = column(w_dip);
-        let (words, words_h) = quote_layout(&text, width).map_or((None, 0.0), |(l, h)| (Some(l), h));
+        let (words, words_h) = if b.show_quotes() {
+            quote_layout(&text, width).map_or((None, 0.0), |(l, h)| (Some(l), h))
+        } else {
+            (None, 0.0)
+        };
         surface.cloak_until_drawn();
         unsafe {
             let _ = SetWindowPos(
@@ -602,14 +922,36 @@ fn show(b: Break) {
         if d.primary {
             primary = Some(surface.hwnd);
         }
-        screens.push(Screen { surface, scale: d.scale, before, words, words_h });
+        screens.push(Screen { surface, scale: d.scale, primary: d.primary, before, words, words_h });
     }
     let first = screens.first().map(|s| s.surface.hwnd);
+    if !screens.iter().any(|s| s.primary)
+        && let Some(s) = screens.first_mut()
+    {
+        s.primary = true;
+    }
     let fade = if crate::motion::animations() { Fade::In(Instant::now()) } else { Fade::Shown };
+    let camera = b.is_look_away().then(|| {
+        crate::camera::Session::start(
+            config::data_dir(),
+            layout,
+            |state| {
+                on_gaze(breaks::clock().0, state);
+            },
+            |update| {
+                on_visual(update);
+            },
+        )
+    });
     with(|st| {
         st.screens = screens;
         st.shown = Some(b);
         st.fade = fade;
+        st.camera = camera;
+        st.rf = RangefinderSmoother::new();
+        st.rf_bgra.clear();
+        st.rf_gen = 0;
+        st.paused_since = b.is_look_away().then(unix_now);
         for i in 0..st.screens.len() {
             st.draw(i);
         }
@@ -619,8 +961,9 @@ fn show(b: Break) {
         glass::bring_to_front(h);
     }
     if let Some(h) = first {
+        let ms = if fade != Fade::Shown || b.is_look_away() { 16 } else { 33 };
         unsafe {
-            let _ = SetTimer(Some(h), FRAME_TIMER, if fade == Fade::Shown { 33 } else { 16 }, None);
+            let _ = SetTimer(Some(h), FRAME_TIMER, ms, None);
         }
     }
 }
@@ -629,12 +972,21 @@ fn show(b: Break) {
 fn hide() {
     let fade = crate::motion::animations();
     let restore = with(|st| {
+        // Stop camera immediately so the webcam LED turns off before the fade-out even finishes.
+        if let Some(mut cam) = st.camera.take() {
+            cam.stop();
+        }
+        st.clear_rangefinder();
+        st.paused_since = None;
         if st.screens.is_empty() {
             return None;
         }
         let first = st.screens[0].surface.hwnd;
         if fade {
             st.fade = Fade::Out(Instant::now());
+            for i in 0..st.screens.len() {
+                st.draw(i);
+            }
             unsafe {
                 let _ = SetTimer(Some(first), FRAME_TIMER, 16, None);
             }
@@ -657,6 +1009,11 @@ fn hide() {
 /// Close at once, without the fade.
 fn close_now() {
     let screens = with(|st| {
+        if let Some(mut cam) = st.camera.take() {
+            cam.stop();
+        }
+        st.clear_rangefinder();
+        st.paused_since = None;
         st.shown = None;
         std::mem::take(&mut st.screens)
     });
@@ -678,8 +1035,11 @@ fn frame() {
         match st.fade {
             Fade::In(t) if t.elapsed() >= crate::motion::duration(FADE_IN_MS as u64) => {
                 st.fade = Fade::Shown;
-                unsafe {
-                    let _ = SetTimer(Some(first), FRAME_TIMER, 33, None);
+                let keep_60 = st.shown.is_some_and(|b| b.is_look_away() && !matches!(b.gaze, Some(GazeState::Degraded(_))));
+                if !keep_60 {
+                    unsafe {
+                        let _ = SetTimer(Some(first), FRAME_TIMER, 33, None);
+                    }
                 }
             }
             Fade::Out(t) if t.elapsed() >= crate::motion::duration(FADE_OUT_MS as u64) => return true,
@@ -729,6 +1089,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             let hit = with(|st| st.control_boxes(w, h, long).into_iter().find(|(_, _, bx, by, bw)| x >= *bx && x < bx + bw && y >= *by && y < by + HIT).map(|c| c.0)).flatten();
             match hit {
                 Some(Control::Postpone) => act(|s, r, _, _| s.postpone(r)),
+                Some(Control::SwitchTimed) => switch_to_timed(),
                 Some(Control::Delay) => act(|s, _, _, _| s.skip_break()),
                 None => {}
             }
@@ -747,8 +1108,13 @@ pub fn dump() -> String {
         let _ = writeln!(s, "panel break");
         match st.scheduler.running() {
             Some(b) => {
-                let _ = writeln!(s, "kind {}", if b.long { "long" } else { "mini" });
+                let _ = writeln!(s, "kind {}", if b.is_look_away() { "look-away" } else if b.long { "long" } else { "mini" });
+                let _ = writeln!(s, "mode {:?}", b.mode);
                 let _ = writeln!(s, "strict {}", if b.strict { "yes" } else { "no" });
+                let _ = writeln!(s, "counting {}", if b.counting { "yes" } else { "no" });
+                if let Some(g) = b.gaze {
+                    let _ = writeln!(s, "gaze {:?} {:?}", g, g.prompt());
+                }
                 let _ = writeln!(s, "seconds {}", b.seconds);
                 let _ = writeln!(s, "line {:.2}", (b.left(now) / b.seconds.max(1.0)).clamp(0.0, 1.0));
                 if b.long {

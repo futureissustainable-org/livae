@@ -8,6 +8,8 @@ mod app;
 #[cfg(windows)]
 mod breaks;
 #[cfg(windows)]
+mod camera;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod config;

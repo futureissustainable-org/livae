@@ -37,6 +37,7 @@ cat > "$APP.new/Contents/Info.plist" <<PLIST
   <key>ATSApplicationFontsPath</key><string>Fonts</string>
   <key>NSAudioCaptureUsageDescription</key><string>Livae plays what apps send to your output through your equaliser.</string>
   <key>NSMicrophoneUsageDescription</key><string>This output also has a microphone. Livae keeps it off and records nothing; macOS asks before Livae can play your equaliser through it.</string>
+  <key>NSCameraUsageDescription</key><string>Livae checks whether you are looking away during a look-away break. Processing stays on this Mac and no frames are saved.</string>
 </dict></plist>
 PLIST
 if [ $PACKAGE = 1 ]; then
