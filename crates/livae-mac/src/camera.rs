@@ -2,7 +2,7 @@
 //!
 //! Strictly active only while a look-away break is on screen: started in `breaks::show` and torn down
 //! immediately on `breaks::hide` / `close_now` / lock / sleep / quit so the green camera indicator LED turns
-//! off at once. Frames are copied into a reusable RGB buffer at 6 Hz, analyzed locally in `livae_core::gaze`,
+//! off at once. Frames are copied into a reusable RGB buffer at ~15 Hz, analyzed locally in `livae_core::gaze`,
 //! and never retained or written to disk.
 
 use std::path::PathBuf;
@@ -80,6 +80,8 @@ struct WorkerState {
     last_sent: GazeState,
     on_state: Arc<dyn Fn(GazeState) + Send + Sync>,
     on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
+    pending_visual: Arc<Mutex<Option<RangefinderUpdate>>>,
+    visual_queued: Arc<AtomicBool>,
 }
 
 define_class!(
@@ -156,13 +158,24 @@ define_class!(
 
             let luma_u8 = rangefinder::build_rangefinder_luma(&w.rgb, width, height, mesh.as_ref());
             let update = RangefinderUpdate { mesh, luma_u8 };
-            let vcb = w.on_visual.clone();
-            let stop_v = w.stop.clone();
-            DispatchQueue::main().exec_async(move || {
-                if !stop_v.load(Ordering::Relaxed) {
-                    vcb(update);
-                }
-            });
+            if let Ok(mut slot) = w.pending_visual.lock() {
+                *slot = Some(update);
+            }
+            if !w.visual_queued.swap(true, Ordering::AcqRel) {
+                let vcb = w.on_visual.clone();
+                let stop_v = w.stop.clone();
+                let slot_v = w.pending_visual.clone();
+                let queued_v = w.visual_queued.clone();
+                DispatchQueue::main().exec_async(move || {
+                    queued_v.store(false, Ordering::Release);
+                    let latest = slot_v.lock().ok().and_then(|mut s| s.take());
+                    if !stop_v.load(Ordering::Relaxed)
+                        && let Some(u) = latest
+                    {
+                        vcb(u);
+                    }
+                });
+            }
         }
     }
 );
@@ -203,6 +216,7 @@ pub struct Session {
     ready: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     running: Arc<Mutex<Option<Running>>>,
+    pending_visual: Arc<Mutex<Option<RangefinderUpdate>>>,
     stall_filter: LookAwayFilter,
     last_frame_seen: Arc<AtomicBool>,
 }
@@ -233,6 +247,8 @@ impl Session {
         let ready = Arc::new(AtomicBool::new(false));
         let stalled = Arc::new(AtomicBool::new(false));
         let running = Arc::new(Mutex::new(None));
+        let pending_visual = Arc::new(Mutex::new(None));
+        let visual_queued = Arc::new(AtomicBool::new(false));
         let last_frame_seen = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
         let on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync> = Arc::new(on_visual);
@@ -249,7 +265,7 @@ impl Session {
                 _ => GazeState::LookingAtScreen,
             };
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
+            return Self { stop, ready, stalled, running, pending_visual, stall_filter, last_frame_seen };
         }
 
         // Never pop a macOS TCC modal mid-break behind the screensaver overlay: permission is requested
@@ -257,7 +273,7 @@ impl Session {
         if access() != CameraAccess::Authorized {
             let state = stall_filter.on_error(GazeReason::Denied);
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
+            return Self { stop, ready, stalled, running, pending_visual, stall_filter, last_frame_seen };
         }
 
         if !gaze::models_ready(&support_dir) {
@@ -266,7 +282,7 @@ impl Session {
             });
             let state = stall_filter.on_error(GazeReason::ModelMissing);
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, running, stall_filter, last_frame_seen };
+            return Self { stop, ready, stalled, running, pending_visual, stall_filter, last_frame_seen };
         }
 
         let stop_bg = stop.clone();
@@ -276,6 +292,8 @@ impl Session {
         let seen_bg = last_frame_seen.clone();
         let cb_bg = on_state.clone();
         let vcb_bg = on_visual.clone();
+        let pv_bg = pending_visual.clone();
+        let vq_bg = visual_queued.clone();
         std::thread::spawn(move || {
             let engine = match GazeEngine::load(&support_dir) {
                 Ok(e) => e,
@@ -289,7 +307,7 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            match open_av_session(engine, layout, breaks::clock().0, stop_bg.clone(), seen_bg, stalled_bg, cb_bg.clone(), vcb_bg) {
+            match open_av_session(engine, layout, breaks::clock().0, stop_bg.clone(), seen_bg, stalled_bg, cb_bg.clone(), vcb_bg, pv_bg, vq_bg) {
                 Ok(r) => {
                     let mut cancelled = None;
                     if let Ok(mut slot) = running_bg.lock() {
@@ -315,7 +333,7 @@ impl Session {
             }
         });
 
-        Self { stop, ready, stalled, running, stall_filter, last_frame_seen }
+        Self { stop, ready, stalled, running, pending_visual, stall_filter, last_frame_seen }
     }
 
     /// Called once a second by `breaks::tick` to detect a wedged/disconnected camera.
@@ -339,6 +357,9 @@ impl Session {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.pending_visual.lock() {
+            *slot = None;
+        }
         let taken = self.running.lock().ok().and_then(|mut slot| slot.take());
         if let Some(r) = taken {
             stop_running_bg(r);
@@ -362,6 +383,8 @@ fn open_av_session(
     stalled: Arc<AtomicBool>,
     on_state: Arc<dyn Fn(GazeState) + Send + Sync>,
     on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
+    pending_visual: Arc<Mutex<Option<RangefinderUpdate>>>,
+    visual_queued: Arc<AtomicBool>,
 ) -> Result<Running, GazeReason> {
     let video = unsafe { AVMediaTypeVideo }.ok_or(GazeReason::Unavailable)?;
     let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(video) }.ok_or(GazeReason::Unavailable)?;
@@ -404,6 +427,8 @@ fn open_av_session(
         last_sent: GazeState::Starting,
         on_state,
         on_visual,
+        pending_visual,
+        visual_queued,
     };
     let delegate = CameraDelegate::new(worker);
     let proto = ProtocolObject::from_ref(&*delegate);

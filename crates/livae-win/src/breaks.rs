@@ -107,6 +107,7 @@ struct State {
     /// 60 fps Rangefinder smoothing state and horizontally mirrored BGRA silhouette (look-away only).
     rf: RangefinderSmoother,
     rf_bgra: Vec<u8>,
+    rf_gen: u64,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
     paused_since: Option<f64>,
     /// The window in front before the break; it gets the keyboard back as the break fades out.
@@ -157,6 +158,7 @@ pub fn install() {
         camera: None,
         rf: RangefinderSmoother::new(),
         rf_bgra: Vec::new(),
+        rf_gen: 0,
         paused_since: None,
         prev: HWND::default(),
     };
@@ -199,6 +201,17 @@ pub fn quiet() -> bool {
     busy || with(|st| st.focus).unwrap_or(false) || focus_assist()
 }
 
+impl State {
+    fn clear_rangefinder(&mut self) {
+        self.rf.clear();
+        self.rf_bgra.clear();
+        self.rf_gen = 0;
+        for sc in &mut self.screens {
+            sc.surface.clear_bitmaps("rf:");
+        }
+    }
+}
+
 /// Every second, from the app.
 pub fn tick() {
     let r = rules();
@@ -232,6 +245,9 @@ pub fn tick() {
         if let Some(b) = st.scheduler.running() {
             st.shown = Some(b);
             if b.is_look_away() {
+                if matches!(b.gaze, Some(GazeState::Degraded(_))) {
+                    st.clear_rangefinder();
+                }
                 if b.counting {
                     st.paused_since = None;
                 } else {
@@ -256,7 +272,13 @@ fn on_visual(update: RangefinderUpdate) {
             return;
         }
         st.rf.push_mesh(update.mesh.as_ref());
-        rangefinder::luma_to_mirrored_bgra(&update.luma_u8, &mut st.rf_bgra);
+        if update.mesh.is_some() {
+            rangefinder::luma_to_mirrored_bgra(&update.luma_u8, &mut st.rf_bgra);
+            st.rf_gen = st.rf_gen.wrapping_add(1).max(1);
+        } else {
+            st.rf_bgra.clear();
+            st.rf_gen = 0;
+        }
     });
 }
 
@@ -268,9 +290,7 @@ fn on_gaze(now: f64, state: GazeState) {
             st.shown = Some(b);
             let degraded = matches!(b.gaze, Some(GazeState::Degraded(_)));
             if degraded {
-                st.rf_bgra.clear();
-                st.rf.push_mesh(None);
-                st.rf.set_looking_away(true);
+                st.clear_rangefinder();
             } else {
                 st.rf.set_looking_away(b.counting);
             }
@@ -300,9 +320,7 @@ fn switch_to_timed() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
-        st.rf_bgra.clear();
-        st.rf.push_mesh(None);
-        st.rf.set_looking_away(true);
+        st.clear_rangefinder();
         let action = st.scheduler.force_timed(now);
         if let Some(b) = st.scheduler.running() {
             st.shown = Some(b);
@@ -654,6 +672,7 @@ impl State {
         let rf_geom = show_rf.then(|| self.rf.step(w, h));
         let (rf_yaw, rf_pitch, rf_present) = self.rf.telemetry();
         let rf_bgra = &self.rf_bgra;
+        let rf_gen = self.rf_gen;
         let labels = &mut self.labels;
         let Screen { surface, scale, primary: _, before, words, words_h } = &mut self.screens[i];
         let words_h = *words_h;
@@ -662,20 +681,16 @@ impl State {
             if let Some(g) = rf_geom {
                 // Full-bleed OLED black + Rangefinder smoked-glass silhouette + full-white precision optics.
                 c.fill(0.0, 0.0, c.w, c.h, black(1.0));
-                if !rf_bgra.is_empty() && g.bg_dim > 0.004 {
+                if rf_gen != 0 && !rf_bgra.is_empty() && g.bg_dim > 0.004 {
                     let dst_x = g.target_eye[0] - g.stage_eye[0] * g.stage_scale;
                     let dst_y = g.target_eye[1] - g.stage_eye[1] * g.stage_scale;
                     let dst_w = g.cam_size[0] * g.stage_scale;
                     let dst_h = g.cam_size[1] * g.stage_scale;
-                    c.draw_bgra(rf_bgra, LUMA_W as u32, LUMA_H as u32, dst_x, dst_y, dst_w, dst_h, g.bg_dim);
-                    // Fine horizontal micro-scanlines over the silhouette
-                    let scan_c = black(0.09 * g.bg_dim);
-                    let mut sy = (g.bbox[1] - 40.0).max(0.0).floor();
+                    c.draw_bgra_cached("rf:", rf_gen, rf_bgra, LUMA_W as u32, LUMA_H as u32, dst_x, dst_y, dst_w, dst_h, g.bg_dim);
+                    // Fine horizontal micro-scanlines over the silhouette (single D2D brush)
+                    let sy = (g.bbox[1] - 40.0).max(0.0).floor();
                     let sy_end = (g.bbox[3] + 80.0).min(c.h * 0.85);
-                    while sy < sy_end {
-                        c.fill(0.0, sy, c.w, 1.0, scan_c);
-                        sy += 3.0;
-                    }
+                    c.scanlines(sy, sy_end, 3.0, black(0.09 * g.bg_dim));
                     // Smooth bottom fade behind the countdown typography
                     c.gradient(0.0, c.h * 0.55, c.w, c.h * 0.45, &[(0.0, black(0.0)), (0.68, black(1.0)), (1.0, black(1.0))]);
                 }
@@ -920,6 +935,7 @@ fn show(b: Break) {
         st.camera = camera;
         st.rf = RangefinderSmoother::new();
         st.rf_bgra.clear();
+        st.rf_gen = 0;
         st.paused_since = b.is_look_away().then(unix_now);
         for i in 0..st.screens.len() {
             st.draw(i);
@@ -945,8 +961,7 @@ fn hide() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
-        st.rf_bgra.clear();
-        st.rf.push_mesh(None);
+        st.clear_rangefinder();
         st.paused_since = None;
         if st.screens.is_empty() {
             return None;
@@ -954,6 +969,9 @@ fn hide() {
         let first = st.screens[0].surface.hwnd;
         if fade {
             st.fade = Fade::Out(Instant::now());
+            for i in 0..st.screens.len() {
+                st.draw(i);
+            }
             unsafe {
                 let _ = SetTimer(Some(first), FRAME_TIMER, 16, None);
             }
@@ -979,8 +997,7 @@ fn close_now() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
-        st.rf_bgra.clear();
-        st.rf = RangefinderSmoother::new();
+        st.clear_rangefinder();
         st.paused_since = None;
         st.shown = None;
         std::mem::take(&mut st.screens)

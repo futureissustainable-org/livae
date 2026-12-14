@@ -6,13 +6,13 @@
 //!
 //! Strictly active only while a look-away break is on screen: started in `breaks::show` and stopped
 //! immediately on `breaks::hide` / `close_now` / manual timed switch / lock / sleep / quit.
-//! Frames are converted in-memory into a reusable RGB buffer at 6 Hz, analyzed locally in `livae_core::gaze`,
+//! Frames are converted in-memory into a reusable RGB buffer at ~15 Hz, analyzed locally in `livae_core::gaze`,
 //! and never retained or written to disk.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use livae_core::breaks::{self, GazeReason, GazeState};
@@ -62,14 +62,31 @@ fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + 
     });
 }
 
-fn post_visual(stop: &Arc<AtomicBool>, on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>, update: RangefinderUpdate) {
-    let cb = on_visual.clone();
-    let stop_cb = stop.clone();
-    crate::app::on_main(move || {
-        if !stop_cb.load(Ordering::Relaxed) {
-            cb(update);
-        }
-    });
+fn post_visual(
+    stop: &Arc<AtomicBool>,
+    pending: &Arc<Mutex<Option<RangefinderUpdate>>>,
+    queued: &Arc<AtomicBool>,
+    on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
+    update: RangefinderUpdate,
+) {
+    if let Ok(mut slot) = pending.lock() {
+        *slot = Some(update);
+    }
+    if !queued.swap(true, Ordering::AcqRel) {
+        let cb = on_visual.clone();
+        let stop_cb = stop.clone();
+        let slot_cb = pending.clone();
+        let queued_cb = queued.clone();
+        crate::app::on_main(move || {
+            queued_cb.store(false, Ordering::Release);
+            let latest = slot_cb.lock().ok().and_then(|mut s| s.take());
+            if !stop_cb.load(Ordering::Relaxed)
+                && let Some(u) = latest
+            {
+                cb(u);
+            }
+        });
+    }
 }
 
 /// Active camera tracking handle for one look-away break. Dropping stops capture and frees models.
@@ -78,6 +95,7 @@ pub struct Session {
     ready: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     frame_seen: Arc<AtomicBool>,
+    pending_visual: Arc<Mutex<Option<RangefinderUpdate>>>,
     stall_filter: LookAwayFilter,
 }
 
@@ -97,6 +115,8 @@ impl Session {
         let ready = Arc::new(AtomicBool::new(false));
         let stalled = Arc::new(AtomicBool::new(false));
         let frame_seen = Arc::new(AtomicBool::new(false));
+        let pending_visual = Arc::new(Mutex::new(None));
+        let visual_queued = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
         let on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync> = Arc::new(on_visual);
         let mut stall_filter = LookAwayFilter::new(now, layout);
@@ -112,26 +132,28 @@ impl Session {
                 _ => GazeState::LookingAtScreen,
             };
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, frame_seen, stall_filter };
+            return Self { stop, ready, stalled, frame_seen, pending_visual, stall_filter };
         }
 
         if camera_denied() {
             let state = stall_filter.on_error(GazeReason::Denied);
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, frame_seen, stall_filter };
+            return Self { stop, ready, stalled, frame_seen, pending_visual, stall_filter };
         }
 
         if !gaze::models_ready(&data_dir) {
             gaze::ensure_models_async(data_dir, || {});
             let state = stall_filter.on_error(GazeReason::ModelMissing);
             post_state(&stop, &on_state, state);
-            return Self { stop, ready, stalled, frame_seen, stall_filter };
+            return Self { stop, ready, stalled, frame_seen, pending_visual, stall_filter };
         }
 
         let stop_bg = stop.clone();
         let ready_bg = ready.clone();
         let stalled_bg = stalled.clone();
         let seen_bg = frame_seen.clone();
+        let pv_bg = pending_visual.clone();
+        let vq_bg = visual_queued.clone();
         std::thread::spawn(move || {
             let engine = match GazeEngine::load(&data_dir) {
                 Ok(e) => e,
@@ -145,14 +167,14 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            if let Err(reason) = run_mf_loop(engine, layout, &stop_bg, &ready_bg, &stalled_bg, &seen_bg, &on_state, &on_visual)
+            if let Err(reason) = run_mf_loop(engine, layout, &stop_bg, &ready_bg, &stalled_bg, &seen_bg, &on_state, &on_visual, &pv_bg, &vq_bg)
                 && !stop_bg.load(Ordering::Relaxed)
             {
                 post_state(&stop_bg, &on_state, GazeState::Degraded(reason));
             }
         });
 
-        Self { stop, ready, stalled, frame_seen, stall_filter }
+        Self { stop, ready, stalled, frame_seen, pending_visual, stall_filter }
     }
 
     pub fn check_stall(&mut self, now: f64) -> Option<GazeState> {
@@ -174,6 +196,9 @@ impl Session {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.pending_visual.lock() {
+            *slot = None;
+        }
     }
 }
 
@@ -284,6 +309,8 @@ fn run_mf_loop(
     frame_seen: &Arc<AtomicBool>,
     on_state: &Arc<dyn Fn(GazeState) + Send + Sync>,
     on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
+    pending_visual: &Arc<Mutex<Option<RangefinderUpdate>>>,
+    visual_queued: &Arc<AtomicBool>,
 ) -> Result<(), GazeReason> {
     let api = MfApi::get()?;
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -384,7 +411,7 @@ fn run_mf_loop(
             post_state(stop, on_state, state);
         }
         let luma_u8 = rangefinder::build_rangefinder_luma(&rgb, w, h, mesh.as_ref());
-        post_visual(stop, on_visual, RangefinderUpdate { mesh, luma_u8 });
+        post_visual(stop, pending_visual, visual_queued, on_visual, RangefinderUpdate { mesh, luma_u8 });
     }
     Ok(())
 }

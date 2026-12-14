@@ -108,6 +108,22 @@ impl RangefinderSmoother {
         self.looking_away = away;
     }
 
+    pub fn clear(&mut self) {
+        self.looking_away = true;
+        self.away_t = 1.0;
+        self.face_present_t = 0.0;
+        self.has_mesh = false;
+        self.has_stage = false;
+        self.smooth_lm.fill([0.0; 3]);
+        self.target_lm.fill([0.0; 3]);
+        self.smooth_yaw = 0.0;
+        self.smooth_pitch = 0.0;
+        self.smooth_roll = 0.0;
+        self.target_yaw = 0.0;
+        self.target_pitch = 0.0;
+        self.target_roll = 0.0;
+    }
+
     pub fn push_mesh(&mut self, mesh: Option<&FaceMeshFrame>) {
         if let Some(m) = mesh
             && m.landmarks.len() >= 478
@@ -130,6 +146,15 @@ impl RangefinderSmoother {
             self.has_mesh = true;
         } else {
             self.has_mesh = false;
+            self.target_lm.fill([0.0; 3]);
+            self.smooth_lm.fill([0.0; 3]);
+            self.face_present_t = 0.0;
+            self.smooth_yaw = 0.0;
+            self.smooth_pitch = 0.0;
+            self.smooth_roll = 0.0;
+            self.target_yaw = 0.0;
+            self.target_pitch = 0.0;
+            self.target_roll = 0.0;
         }
     }
 
@@ -214,7 +239,8 @@ impl RangefinderSmoother {
             anchors[i] = cam_to_screen(self.smooth_lm[idx as usize]);
         }
 
-        let yr = (-self.smooth_yaw).to_radians();
+        // Positive `head_yaw_deg` is user turning right, which moves the nose toward `+x` in the mirrored view.
+        let yr = self.smooth_yaw.to_radians();
         let pr = self.smooth_pitch.to_radians();
         let rr = (-self.smooth_roll).to_radians();
         let triad_len = 24.0 * scale_ui;
@@ -259,8 +285,12 @@ impl RangefinderSmoother {
 }
 
 /// Build a downscaled, softly blurred, tightly face-masked monochrome portrait (`160x120`) in ~0.25 ms.
-/// Clips out bright background walls using the real 36-point `FACE_OVAL` polygon + hair dome + soft neck.
+/// Strictly requires a valid face mesh: when no face is locked, returns pure black (zero room pixels).
+/// Pixels outside the feathered face silhouette are exact zero.
 pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&FaceMeshFrame>) -> Vec<u8> {
+    let Some(m) = mesh.filter(|m| m.landmarks.len() >= 478) else {
+        return vec![0u8; LUMA_W * LUMA_H];
+    };
     if w < 16 || h < 16 || rgb.len() < w * h * 3 {
         return vec![0u8; LUMA_W * LUMA_H];
     }
@@ -297,77 +327,66 @@ pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&Face
     }
 
     let mut mask = vec![0.0f32; LUMA_W * LUMA_H];
-    if let Some(m) = mesh
-        && m.landmarks.len() >= 478
-    {
-        let sx = LUMA_W as f32 / m.frame_w.max(1) as f32;
-        let sy = LUMA_H as f32 / m.frame_h.max(1) as f32;
-        let chin = [m.landmarks[152][0] * sx, m.landmarks[152][1] * sy];
-        let forehead = [m.landmarks[10][0] * sx, m.landmarks[10][1] * sy];
-        let up = [forehead[0] - chin[0], forehead[1] - chin[1]];
-        let fh = up[0].hypot(up[1]).max(6.0);
-        let up_u = [up[0] / fh, up[1] / fh];
-        let right_u = [-up_u[1], up_u[0]];
-        let fw = (m.landmarks[454][0] - m.landmarks[234][0]).hypot(m.landmarks[454][1] - m.landmarks[234][1]) * sx;
+    let sx = LUMA_W as f32 / m.frame_w.max(1) as f32;
+    let sy = LUMA_H as f32 / m.frame_h.max(1) as f32;
+    let chin = [m.landmarks[152][0] * sx, m.landmarks[152][1] * sy];
+    let forehead = [m.landmarks[10][0] * sx, m.landmarks[10][1] * sy];
+    let up = [forehead[0] - chin[0], forehead[1] - chin[1]];
+    let fh = up[0].hypot(up[1]).max(6.0);
+    let up_u = [up[0] / fh, up[1] / fh];
+    let right_u = [-up_u[1], up_u[0]];
+    let fw = (m.landmarks[454][0] - m.landmarks[234][0]).hypot(m.landmarks[454][1] - m.landmarks[234][1]) * sx;
 
-        let mut poly = [[0.0f32; 2]; 36];
-        let mut center = [0.0f32; 2];
-        for (i, &idx) in FACE_OVAL.iter().enumerate() {
-            let p = m.landmarks[idx as usize];
-            poly[i] = [p[0] * sx, p[1] * sy];
-            center[0] += poly[i][0];
-            center[1] += poly[i][1];
-        }
-        center[0] /= 36.0;
-        center[1] /= 36.0;
+    let mut poly = [[0.0f32; 2]; 36];
+    let mut center = [0.0f32; 2];
+    for (i, &idx) in FACE_OVAL.iter().enumerate() {
+        let p = m.landmarks[idx as usize];
+        poly[i] = [p[0] * sx, p[1] * sy];
+        center[0] += poly[i][0];
+        center[1] += poly[i][1];
+    }
+    center[0] /= 36.0;
+    center[1] /= 36.0;
 
-        for p in &mut poly {
-            let vx = p[0] - center[0];
-            let vy = p[1] - center[1];
-            let along_up = vx * up_u[0] + vy * up_u[1];
-            let along_r = vx * right_u[0] + vy * right_u[1];
-            let (sr, su) = if along_up > 0.0 {
-                (1.08, 1.05 + 0.28 * (along_up / (fh * 0.52)))
-            } else {
-                (1.02, 1.03)
-            };
-            p[0] = center[0] + right_u[0] * (along_r * sr) + up_u[0] * (along_up * su);
-            p[1] = center[1] + right_u[1] * (along_r * sr) + up_u[1] * (along_up * su);
-        }
-
-        let neck_cx = chin[0] - up_u[0] * fh * 0.28;
-        let neck_cy = chin[1] - up_u[1] * fh * 0.28;
-        let rx_n = (fw * 0.48).max(4.0);
-        let ry_n = (fh * 0.50).max(4.0);
-
-        for py in 0..LUMA_H {
-            let fy = py as f32 + 0.5;
-            let below = ((fy - (center[1] + fh * 0.12)) / (fh * 0.24)).clamp(0.0, 1.0);
-            for px in 0..LUMA_W {
-                let fx = px as f32 + 0.5;
-                let inside = point_in_poly(fx, fy, &poly);
-                let dx = (fx - neck_cx) / rx_n;
-                let dy = (fy - neck_cy) / ry_n;
-                let neck = (-0.5 * (dx * dx + dy * dy)).exp() * 0.52 * below;
-                mask[py * LUMA_W + px] = if inside { 1.0 } else { neck };
-            }
-        }
-        blur_separable(&mut mask, &mut tmp, LUMA_W, LUMA_H, 4);
-    } else {
-        for py in 0..LUMA_H {
-            let ny = (py as f32 / LUMA_H as f32 - 0.46) * 2.2;
-            for px in 0..LUMA_W {
-                let nx = (px as f32 / LUMA_W as f32 - 0.5) * 2.4;
-                let r2 = nx * nx + ny * ny;
-                mask[py * LUMA_W + px] = (1.0 - r2).clamp(0.0, 1.0).powf(1.8) * 0.45;
-            }
-        }
+    for p in &mut poly {
+        let vx = p[0] - center[0];
+        let vy = p[1] - center[1];
+        let along_up = vx * up_u[0] + vy * up_u[1];
+        let along_r = vx * right_u[0] + vy * right_u[1];
+        let (sr, su) = if along_up > 0.0 {
+            (1.08, 1.05 + 0.28 * (along_up / (fh * 0.52)))
+        } else {
+            (1.02, 1.03)
+        };
+        p[0] = center[0] + right_u[0] * (along_r * sr) + up_u[0] * (along_up * su);
+        p[1] = center[1] + right_u[1] * (along_r * sr) + up_u[1] * (along_up * su);
     }
 
+    let neck_cx = chin[0] - up_u[0] * fh * 0.28;
+    let neck_cy = chin[1] - up_u[1] * fh * 0.28;
+    let rx_n = (fw * 0.48).max(4.0);
+    let ry_n = (fh * 0.50).max(4.0);
+
+    for py in 0..LUMA_H {
+        let fy = py as f32 + 0.5;
+        let below = ((fy - (center[1] + fh * 0.12)) / (fh * 0.24)).clamp(0.0, 1.0);
+        for px in 0..LUMA_W {
+            let fx = px as f32 + 0.5;
+            let inside = point_in_poly(fx, fy, &poly);
+            let dx = (fx - neck_cx) / rx_n;
+            let dy = (fy - neck_cy) / ry_n;
+            let neck = (-0.5 * (dx * dx + dy * dy)).exp() * 0.52 * below;
+            mask[py * LUMA_W + px] = if inside { 1.0 } else if neck > 0.03 { neck } else { 0.0 };
+        }
+    }
+    blur_separable(&mut mask, &mut tmp, LUMA_W, LUMA_H, 4);
+
     let mut out = vec![0u8; LUMA_W * LUMA_H];
-    for i in 0..out.len() {
-        let v = (luma[i] * (mask[i] * 0.96 + 0.03) * 0.52).clamp(0.0, 1.0);
-        out[i] = (v * 255.0) as u8;
+    for ((dst, &lum), &m_val) in out.iter_mut().zip(luma.iter()).zip(mask.iter()) {
+        if m_val > 0.008 {
+            let v = (lum * m_val * 0.52).clamp(0.0, 1.0);
+            *dst = (v * 255.0) as u8;
+        }
     }
     out
 }
@@ -487,15 +506,45 @@ mod tests {
     }
 
     #[test]
-    fn rangefinder_luma_masks_background_and_converts_to_bgra() {
-        let rgb = vec![200u8; 640 * 480 * 3];
+    fn rangefinder_luma_masks_background_strictly_and_blacks_out_without_face() {
+        let rgb = vec![220u8; 640 * 480 * 3];
+        // Missing face must return exact black (never expose the room).
+        let empty = build_rangefinder_luma(&rgb, 640, 480, None);
+        assert_eq!(empty.len(), LUMA_W * LUMA_H);
+        assert!(empty.iter().all(|&b| b == 0), "missing mesh must yield pure black");
+
+        // With a face mesh, far corners outside the face silhouette must be exact 0.
         let mesh = synthetic_mesh();
         let luma = build_rangefinder_luma(&rgb, 640, 480, Some(&mesh));
         assert_eq!(luma.len(), LUMA_W * LUMA_H);
-        // Far corners outside the face oval should stay dark
-        assert!(luma[0] < 16, "corner should be masked dark, got {}", luma[0]);
+        assert_eq!(luma[0], 0, "top-left corner must be exact zero");
+        assert_eq!(luma[LUMA_W - 1], 0, "top-right corner must be exact zero");
         let mut bgra = Vec::new();
         luma_to_mirrored_bgra(&luma, &mut bgra);
         assert_eq!(bgra.len(), LUMA_W * LUMA_H * 4);
+    }
+
+    #[test]
+    fn mirrored_nose_yaw_points_right_for_positive_user_right_yaw_and_clears_landmarks() {
+        let mut sm = RangefinderSmoother::new();
+        let mut mesh = synthetic_mesh();
+        mesh.head_yaw_deg = 0.0;
+        mesh.head_pitch_deg = 0.0;
+        mesh.head_roll_deg = 0.0;
+        sm.push_mesh(Some(&mesh));
+        let g0 = sm.step(1280.0, 800.0);
+
+        mesh.head_yaw_deg = 25.0; // user turns right -> mirrored nose moves toward +x (right)
+        sm.push_mesh(Some(&mesh));
+        let mut g_right = g0;
+        for _ in 0..30 {
+            g_right = sm.step(1280.0, 800.0);
+        }
+        assert!(g_right.triad_z[0] > g0.triad_z[0] + 5.0, "expected +x shift, got {} vs {}", g_right.triad_z[0], g0.triad_z[0]);
+
+        // Clearing or losing face must zero stored landmarks immediately.
+        sm.push_mesh(None);
+        assert!(sm.smooth_lm.iter().all(|p| *p == [0.0; 3]));
+        assert!(sm.target_lm.iter().all(|p| *p == [0.0; 3]));
     }
 }

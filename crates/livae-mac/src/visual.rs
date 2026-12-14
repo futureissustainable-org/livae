@@ -6,12 +6,16 @@
 //! and a 3D nose orientation triad). Fades smoothly to calm near-black as soon as the user looks
 //! away so the display never lures attention back during eye rest.
 //!
-//! Zero extra ML models and zero retained frames.
+//! Uses a completion-tracked 3-texture ring (`MTLCommandBuffer::addCompletedHandler`) so CPU texture
+//! uploads never race with in-flight GPU sampling. Zero extra ML models and zero retained frames.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use block2::RcBlock;
 use livae_core::rangefinder::{RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -194,7 +198,13 @@ pub struct MetalRenderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     layer: Retained<CAMetalLayer>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    luma_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    /// Three completion-tracked textures: CPU only writes to a slot whose GPU in-flight count is 0.
+    luma_ring: [Retained<ProtocolObject<dyn MTLTexture>>; 3],
+    in_flight: Arc<[AtomicUsize; 3]>,
+    active_tex: usize,
+    pending_luma: Vec<u8>,
+    luma_dirty: bool,
+    cleared: bool,
     smoother: RangefinderSmoother,
 }
 
@@ -210,23 +220,44 @@ impl MetalRenderer {
         let src_ns = NSString::from_str(METAL_SHADER_SRC);
         let library = device.newLibraryWithSource_options_error(&src_ns, None).ok()?;
         let pipeline = make_pipeline(&device, &library)?;
-        let luma_tex = make_luma_texture(&device)?;
+        let zeros = [0u8; LUMA_W * LUMA_H];
+        let t0 = make_luma_texture(&device)?;
+        let t1 = make_luma_texture(&device)?;
+        let t2 = make_luma_texture(&device)?;
+        upload_luma(&t0, &zeros);
+        upload_luma(&t1, &zeros);
+        upload_luma(&t2, &zeros);
 
-        Some(Self { queue, layer, pipeline, luma_tex, smoother: RangefinderSmoother::new() })
+        Some(Self {
+            queue,
+            layer,
+            pipeline,
+            luma_ring: [t0, t1, t2],
+            in_flight: Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]),
+            active_tex: 0,
+            pending_luma: vec![0u8; LUMA_W * LUMA_H],
+            luma_dirty: false,
+            cleared: true,
+            smoother: RangefinderSmoother::new(),
+        })
     }
 
     fn push_update(&mut self, upd: RangefinderUpdate) {
         if upd.luma_u8.len() == LUMA_W * LUMA_H {
-            upload_luma(&self.luma_tex, &upd.luma_u8);
+            self.pending_luma.copy_from_slice(&upd.luma_u8);
+        } else {
+            self.pending_luma.fill(0);
         }
+        self.luma_dirty = true;
+        self.cleared = false;
         self.smoother.push_mesh(upd.mesh.as_ref());
     }
 
     fn clear_visual(&mut self) {
-        let zeros = [0u8; LUMA_W * LUMA_H];
-        upload_luma(&self.luma_tex, &zeros);
-        self.smoother.push_mesh(None);
-        self.smoother.set_looking_away(true);
+        self.pending_luma.fill(0);
+        self.luma_dirty = true;
+        self.cleared = true;
+        self.smoother.clear();
     }
 
     fn draw(&mut self, drawable_w: f64, drawable_h: f64) {
@@ -234,6 +265,23 @@ impl MetalRenderer {
             return;
         }
         self.layer.setDrawableSize(CGSize::new(drawable_w, drawable_h));
+
+        // Upload pending CPU luma ONLY into a texture slot that no in-flight GPU command buffer references.
+        if self.luma_dirty && !self.cleared {
+            let candidate = [
+                (self.active_tex + 1) % 3,
+                (self.active_tex + 2) % 3,
+                self.active_tex,
+            ]
+            .into_iter()
+            .find(|&i| self.in_flight[i].load(Ordering::Acquire) == 0);
+            if let Some(slot) = candidate {
+                upload_luma(&self.luma_ring[slot], &self.pending_luma);
+                self.active_tex = slot;
+                self.luma_dirty = false;
+            }
+        }
+
         let (w, h) = (drawable_w as f32, drawable_h as f32);
         let g = self.smoother.step(w, h);
 
@@ -260,6 +308,9 @@ impl MetalRenderer {
             anchors,
         };
 
+        let cleared = self.cleared;
+        let tex_idx = self.active_tex;
+
         autoreleasepool(|_| {
             let Some(drawable) = self.layer.nextDrawable() else { return };
             let Some(cmd) = self.queue.commandBuffer() else { return };
@@ -272,14 +323,25 @@ impl MetalRenderer {
             att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
 
             let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
-            enc.setRenderPipelineState(&self.pipeline);
-            unsafe {
-                let u_ptr = NonNull::from(&uniforms).cast::<c_void>();
-                enc.setFragmentBytes_length_atIndex(u_ptr, std::mem::size_of::<RangefinderUniforms>(), 0);
-                enc.setFragmentTexture_atIndex(Some(&self.luma_tex), 0);
-                enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            if !cleared {
+                enc.setRenderPipelineState(&self.pipeline);
+                unsafe {
+                    let u_ptr = NonNull::from(&uniforms).cast::<c_void>();
+                    enc.setFragmentBytes_length_atIndex(u_ptr, std::mem::size_of::<RangefinderUniforms>(), 0);
+                    enc.setFragmentTexture_atIndex(Some(&self.luma_ring[tex_idx]), 0);
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
             }
             enc.endEncoding();
+
+            if !cleared {
+                self.in_flight[tex_idx].fetch_add(1, Ordering::AcqRel);
+                let tracker = self.in_flight.clone();
+                let done = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    tracker[tex_idx].fetch_sub(1, Ordering::Release);
+                });
+                unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
+            }
             cmd.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cmd.commit();
         });
@@ -387,6 +449,12 @@ impl MetalVisualView {
     }
 
     pub fn teardown(&self) {
+        if let Some(r) = self.ivars().borrow_mut().as_mut() {
+            r.clear_visual();
+        }
+        self.render_frame();
+        self.setHidden(true);
+        self.removeFromSuperview();
         *self.ivars().borrow_mut() = None;
     }
 }
@@ -403,5 +471,18 @@ mod tests {
             .newLibraryWithSource_options_error(&src, None)
             .expect("MSL shader source must compile cleanly");
         assert!(make_pipeline(&device, &lib).is_some());
+
+        // Verify completion-handler tracking fires and returns in-flight count to 0.
+        let queue = device.newCommandQueue().expect("command queue");
+        let cmd = queue.commandBuffer().expect("command buffer");
+        let tracker = Arc::new(AtomicUsize::new(1));
+        let t_cb = tracker.clone();
+        let done = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            t_cb.fetch_sub(1, Ordering::Release);
+        });
+        unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(tracker.load(Ordering::Acquire), 0);
     }
 }

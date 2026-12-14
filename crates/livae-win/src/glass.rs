@@ -583,6 +583,10 @@ impl Surface {
         self.region = want;
     }
 
+    pub fn clear_bitmaps(&mut self, prefix: &str) {
+        self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn draw(&mut self, scale: f32, f: impl FnOnce(&mut Canvas)) {
         if !self.visible() {
             return;
@@ -911,19 +915,41 @@ impl Canvas<'_> {
         }
     }
 
-    /// Upload and draw a small premultiplied BGRA buffer (e.g. the 160x120 Rangefinder silhouette) with linear filtering.
-    pub fn draw_bgra(&self, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
-        if bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
+    /// Draw horizontal 1-DIP scanlines spaced by `step` using a single Direct2D solid brush.
+    pub fn scanlines(&self, y_start: f32, y_end: f32, step: f32, c: Rgba) {
+        if step <= 0.0 || y_end <= y_start || c.3 <= 0.001 {
             return;
         }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        if let Ok(bmp) = unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props) } {
+        let Some(b) = self.brush(c) else { return };
+        let mut sy = y_start;
+        while sy < y_end {
+            unsafe { self.t.FillRectangle(&rect(0.0, sy, self.w, 1.0), &b) };
+            sy += step;
+        }
+    }
+
+    /// Cache a premultiplied BGRA bitmap per render target under `prefix:gen` (uploading only when `gen` changes)
+    /// and draw it with linear filtering. Drops cached entries when `gen == 0` or `bgra` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_cached(&mut self, prefix: &str, gen: u64, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
+        if gen == 0 || bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
+            self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+            return;
+        }
+        let key = format!("{prefix}{gen}");
+        if !self.bitmaps.contains_key(&key) {
+            self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props).ok() };
+            self.bitmaps.insert(key.clone(), bmp);
+        }
+        if let Some(Some(bmp)) = self.bitmaps.get(&key) {
             unsafe {
-                self.t.DrawBitmap(&bmp, Some(&rect(dst_x, dst_y, dst_w, dst_h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                self.t.DrawBitmap(bmp, Some(&rect(dst_x, dst_y, dst_w, dst_h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
         }
     }

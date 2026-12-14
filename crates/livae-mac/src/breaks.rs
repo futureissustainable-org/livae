@@ -211,6 +211,8 @@ define_class!(
                 for sc in &st.screens {
                     if let Some(vis) = &sc.visual {
                         vis.clear_visual();
+                        vis.render_frame();
+                        vis.setHidden(true);
                     }
                     if let Some(tl) = &sc.tele_left {
                         tl.setHidden(true);
@@ -487,7 +489,10 @@ fn refresh_look_away_ui(st: &mut State, b: Break, now: f64) {
             if let Some(vis) = &sc.visual {
                 if degraded {
                     vis.clear_visual();
+                    vis.render_frame();
+                    vis.setHidden(true);
                 } else {
+                    vis.setHidden(false);
                     vis.set_looking_away(away);
                 }
             }
@@ -1262,6 +1267,24 @@ fn monitor_layout(mtm: MainThreadMarker) -> MonitorLayout {
     layout
 }
 
+/// Choose which display hosts the Rangefinder visual: prefer the built-in camera display when present,
+/// otherwise fall back to `screens[0]` (macOS primary menu-bar display).
+fn visual_screen_index(mtm: MainThreadMarker) -> usize {
+    if crate::app::offscreen() {
+        return 0;
+    }
+    let key = ns_string!("NSScreenNumber");
+    for (i, s) in NSScreen::screens(mtm).iter().enumerate() {
+        if let Some(num) = s.deviceDescription().objectForKey(key)
+            && let Ok(n) = num.downcast::<NSNumber>()
+            && unsafe { CGDisplayIsBuiltin(n.unsignedIntValue()) } != 0
+        {
+            return i;
+        }
+    }
+    0
+}
+
 fn show(b: Break) {
     let mtm = MainThreadMarker::new().unwrap();
     close_now();
@@ -1286,7 +1309,7 @@ fn show(b: Break) {
     } else {
         NSScreen::screens(mtm).iter().map(|s| s.frame()).collect()
     };
-    let primary_idx = frames.iter().position(|f| Some(*f) == main).unwrap_or(0);
+    let primary_idx = visual_screen_index(mtm).min(frames.len().saturating_sub(1));
     let screens: Vec<Screen> = frames
         .iter()
         .enumerate()
@@ -1345,6 +1368,12 @@ fn take_screens() -> Vec<Screen> {
                 for s in &screens {
                     if let Some(vis) = &s.visual {
                         vis.teardown();
+                    }
+                    if let Some(tl) = &s.tele_left {
+                        tl.setHidden(true);
+                    }
+                    if let Some(tr) = &s.tele_right {
+                        tr.setHidden(true);
                     }
                 }
                 screens
