@@ -18,6 +18,7 @@ pub mod motion;
 pub mod needs;
 pub mod paint;
 pub mod quicklinks;
+pub mod rangefinder;
 pub mod row_menu;
 pub mod rows;
 pub mod search;

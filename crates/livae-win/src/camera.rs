@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use livae_core::breaks::{self, GazeReason, GazeState};
 use livae_core::gaze::{self, GazeEngine, LookAwayFilter, MonitorLayout};
+use livae_core::rangefinder::{self, RangefinderUpdate};
 use windows::core::{s, w, HRESULT, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
@@ -31,7 +32,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize,
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(166);
+const FRAME_INTERVAL: Duration = Duration::from_millis(66);
 
 /// Check Windows Privacy -> Camera -> "Let desktop apps access your camera".
 pub fn camera_denied() -> bool {
@@ -61,6 +62,16 @@ fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + 
     });
 }
 
+fn post_visual(stop: &Arc<AtomicBool>, on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>, update: RangefinderUpdate) {
+    let cb = on_visual.clone();
+    let stop_cb = stop.clone();
+    crate::app::on_main(move || {
+        if !stop_cb.load(Ordering::Relaxed) {
+            cb(update);
+        }
+    });
+}
+
 /// Active camera tracking handle for one look-away break. Dropping stops capture and frees models.
 pub struct Session {
     stop: Arc<AtomicBool>,
@@ -75,13 +86,19 @@ fn mock_camera() -> bool {
 }
 
 impl Session {
-    pub fn start(data_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
+    pub fn start(
+        data_dir: PathBuf,
+        layout: MonitorLayout,
+        on_state: impl Fn(GazeState) + Send + Sync + 'static,
+        on_visual: impl Fn(RangefinderUpdate) + Send + Sync + 'static,
+    ) -> Self {
         let now = breaks::clock().0;
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
         let stalled = Arc::new(AtomicBool::new(false));
         let frame_seen = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
+        let on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync> = Arc::new(on_visual);
         let mut stall_filter = LookAwayFilter::new(now, layout);
 
         // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
@@ -128,7 +145,7 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            if let Err(reason) = run_mf_loop(engine, layout, &stop_bg, &ready_bg, &stalled_bg, &seen_bg, &on_state)
+            if let Err(reason) = run_mf_loop(engine, layout, &stop_bg, &ready_bg, &stalled_bg, &seen_bg, &on_state, &on_visual)
                 && !stop_bg.load(Ordering::Relaxed)
             {
                 post_state(&stop_bg, &on_state, GazeState::Degraded(reason));
@@ -257,6 +274,7 @@ fn hr_to_reason(hr: HRESULT) -> GazeReason {
     if hr == E_ACCESSDENIED { GazeReason::Denied } else { GazeReason::Unavailable }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_mf_loop(
     mut engine: GazeEngine,
     layout: MonitorLayout,
@@ -265,6 +283,7 @@ fn run_mf_loop(
     stalled: &Arc<AtomicBool>,
     frame_seen: &Arc<AtomicBool>,
     on_state: &Arc<dyn Fn(GazeState) + Send + Sync>,
+    on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
 ) -> Result<(), GazeReason> {
     let api = MfApi::get()?;
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -357,13 +376,15 @@ fn run_mf_loop(
         }
 
         frame_seen.store(true, Ordering::Relaxed);
-        let obs = engine.analyze_rgb(&rgb, w, h);
+        let (obs, mesh) = engine.analyze_rgb_visual(&rgb, w, h);
         let state = filter.update(breaks::clock().0, obs);
         let recovered = stalled.swap(false, Ordering::SeqCst);
         if state != last_sent || recovered {
             last_sent = state;
             post_state(stop, on_state, state);
         }
+        let luma_u8 = rangefinder::build_rangefinder_luma(&rgb, w, h, mesh.as_ref());
+        post_visual(stop, on_visual, RangefinderUpdate { mesh, luma_u8 });
     }
     Ok(())
 }

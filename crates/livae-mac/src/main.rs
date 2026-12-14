@@ -53,6 +53,8 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod update;
 #[cfg(target_os = "macos")]
+mod visual;
+#[cfg(target_os = "macos")]
 mod welcome;
 #[cfg(target_os = "macos")]
 mod winmgr;

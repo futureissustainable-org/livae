@@ -312,6 +312,7 @@ impl Detection {
 
 struct LandmarksOut {
     presence: f32,
+    scale: f32,
     crop_lm: Vec<[f32; 3]>,
     frame_lm: Vec<[f32; 2]>,
 }
@@ -327,6 +328,22 @@ pub struct GazeEngine {
     det_buf: Vec<f32>,
     lm_buf: Vec<f32>,
     bs_buf: Vec<f32>,
+}
+
+/// Per-frame 3D facial geometry returned alongside `FrameObservation` for the live Rangefinder visual.
+/// Never persisted to disk or retained past the active break.
+#[derive(Clone, Debug)]
+pub struct FaceMeshFrame {
+    /// All 478 MediaPipe landmarks in camera pixel space `(x, y, z)`, with `z` scaled to pixel units.
+    pub landmarks: Vec<[f32; 3]>,
+    pub frame_w: usize,
+    pub frame_h: usize,
+    pub head_yaw_deg: f32,
+    pub head_pitch_deg: f32,
+    pub head_roll_deg: f32,
+    /// Left/right iris `(cx, cy, radius_px)` in camera pixel space.
+    pub iris_left: [f32; 3],
+    pub iris_right: [f32; 3],
 }
 
 impl GazeEngine {
@@ -360,9 +377,14 @@ impl GazeEngine {
 
     /// Analyze one packed RGB24 frame (`rgb.len() >= w * h * 3`). Never stores or copies the frame past return.
     pub fn analyze_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> FrameObservation {
+        self.analyze_rgb_visual(rgb, w, h).0
+    }
+
+    /// Analyze one RGB24 frame and also return live 478-point 3D facial geometry when a face is locked.
+    pub fn analyze_rgb_visual(&mut self, rgb: &[u8], w: usize, h: usize) -> (FrameObservation, Option<FaceMeshFrame>) {
         let mut obs = FrameObservation::default();
         if w < 16 || h < 16 || rgb.len() < w * h * 3 {
-            return obs;
+            return (obs, None);
         }
         let (luma_mean, luma_std) = frame_luma_stats(rgb, w, h);
         obs.luma_mean = luma_mean;
@@ -373,13 +395,13 @@ impl GazeEngine {
             Some(r) => r,
             None => match self.detect_primary_face(rgb, w, h) {
                 Some(r) => r,
-                None => return obs,
+                None => return (obs, None),
             },
         };
 
         let Some(lm) = self.run_landmarks(rgb, w, h, roi) else {
             self.tracked_roi = None;
-            return obs;
+            return (obs, None);
         };
         obs.presence_score = lm.presence;
         if lm.presence < 0.5 {
@@ -390,11 +412,15 @@ impl GazeEngine {
                 && lm2.presence >= 0.5
             {
                 obs.presence_score = lm2.presence;
-                return self.finish_observation(obs, &lm2.crop_lm, &lm2.frame_lm);
+                let obs = self.finish_observation(obs, &lm2.crop_lm, &lm2.frame_lm);
+                let mesh = build_face_mesh_frame(&lm2, &obs, w, h);
+                return (obs, Some(mesh));
             }
-            return obs;
+            return (obs, None);
         }
-        self.finish_observation(obs, &lm.crop_lm, &lm.frame_lm)
+        let obs = self.finish_observation(obs, &lm.crop_lm, &lm.frame_lm);
+        let mesh = build_face_mesh_frame(&lm, &obs, w, h);
+        (obs, Some(mesh))
     }
 
     fn finish_observation(&mut self, mut obs: FrameObservation, crop_lm: &[[f32; 3]], frame_lm: &[[f32; 2]]) -> FrameObservation {
@@ -553,7 +579,7 @@ impl GazeEngine {
             let fy = roi.cy + lx * sin + ly * cos;
             frame_lm.push([fx, fy]);
         }
-        Some(LandmarksOut { presence, crop_lm, frame_lm })
+        Some(LandmarksOut { presence, scale, crop_lm, frame_lm })
     }
 
     fn run_blendshapes(&mut self, frame_lm: &[[f32; 2]]) -> Option<[f32; 52]> {
@@ -577,6 +603,34 @@ impl GazeEngine {
             *dst = src;
         }
         Some(out)
+    }
+}
+
+fn build_face_mesh_frame(lm: &LandmarksOut, obs: &FrameObservation, frame_w: usize, frame_h: usize) -> FaceMeshFrame {
+    let mut landmarks = Vec::with_capacity(NUM_LANDMARKS);
+    for (f2, c3) in lm.frame_lm.iter().zip(lm.crop_lm.iter()) {
+        landmarks.push([f2[0], f2[1], c3[2] * lm.scale]);
+    }
+    let iris_info = |center: usize, ring: [usize; 4]| -> [f32; 3] {
+        let c = landmarks[center];
+        let mut sum_r = 0.0f32;
+        for idx in ring {
+            let p = landmarks[idx];
+            sum_r += (p[0] - c[0]).hypot(p[1] - c[1]);
+        }
+        [c[0], c[1], (sum_r * 0.25).max(2.0)]
+    };
+    let iris_left = iris_info(468, [469, 470, 471, 472]);
+    let iris_right = iris_info(473, [474, 475, 476, 477]);
+    FaceMeshFrame {
+        landmarks,
+        frame_w,
+        frame_h,
+        head_yaw_deg: obs.head_yaw_deg,
+        head_pitch_deg: obs.head_pitch_deg,
+        head_roll_deg: obs.head_roll_deg,
+        iris_left,
+        iris_right,
     }
 }
 

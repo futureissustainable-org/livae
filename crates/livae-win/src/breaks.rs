@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use livae_core::breaks::{self, Action, Break, Deck, GazeState, NaiveDateTime, Quote, Rules, Scheduler};
+use livae_core::breaks::{self, Action, Break, Deck, GazeReason, GazeState, NaiveDateTime, Quote, Rules, Scheduler};
 use livae_core::gaze::MonitorLayout;
+use livae_core::rangefinder::{self, RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
 use livae_core::settings::BreakMode;
 use windows::core::{s, w, Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -79,6 +80,7 @@ enum Control {
 struct Screen {
     surface: Surface,
     scale: f32,
+    primary: bool,
     /// The monitor as it was when the break began: the break fades in from it and back out to it.
     before: Option<Pixels>,
     words: Option<IDWriteTextLayout>,
@@ -102,6 +104,9 @@ struct State {
     shown: Option<Break>,
     /// Active webcam tracking session, present ONLY while a look-away break is on screen.
     camera: Option<crate::camera::Session>,
+    /// 60 fps Rangefinder smoothing state and horizontally mirrored BGRA silhouette (look-away only).
+    rf: RangefinderSmoother,
+    rf_bgra: Vec<u8>,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
     paused_since: Option<f64>,
     /// The window in front before the break; it gets the keyboard back as the break fades out.
@@ -150,6 +155,8 @@ pub fn install() {
         fade: Fade::Shown,
         shown: None,
         camera: None,
+        rf: RangefinderSmoother::new(),
+        rf_bgra: Vec::new(),
         paused_since: None,
         prev: HWND::default(),
     };
@@ -242,12 +249,31 @@ pub fn tick() {
     }
 }
 
+fn on_visual(update: RangefinderUpdate) {
+    with(|st| {
+        let Some(b) = st.scheduler.running() else { return };
+        if !b.is_look_away() || matches!(b.gaze, Some(GazeState::Degraded(_))) {
+            return;
+        }
+        st.rf.push_mesh(update.mesh.as_ref());
+        rangefinder::luma_to_mirrored_bgra(&update.luma_u8, &mut st.rf_bgra);
+    });
+}
+
 fn on_gaze(now: f64, state: GazeState) {
     let action = with(|st| {
         let was_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away());
         let action = st.scheduler.set_gaze(now, state);
         if let Some(b) = st.scheduler.running() {
             st.shown = Some(b);
+            let degraded = matches!(b.gaze, Some(GazeState::Degraded(_)));
+            if degraded {
+                st.rf_bgra.clear();
+                st.rf.push_mesh(None);
+                st.rf.set_looking_away(true);
+            } else {
+                st.rf.set_looking_away(b.counting);
+            }
             if b.counting {
                 st.paused_since = None;
             } else {
@@ -274,6 +300,9 @@ fn switch_to_timed() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
+        st.rf_bgra.clear();
+        st.rf.push_mesh(None);
+        st.rf.set_looking_away(true);
         let action = st.scheduler.force_timed(now);
         if let Some(b) = st.scheduler.running() {
             st.shown = Some(b);
@@ -608,6 +637,7 @@ impl State {
         let Some(b) = self.shown else { return };
         let Some(sc) = self.screens.get(i) else { return };
         let (w, h) = window_dips(sc.surface.hwnd, sc.scale);
+        let primary = sc.primary;
         let (line_y, time_y, _) = self.rows(h, b.long);
         let controls = self.control_boxes(w, h, b.long);
         let opacity = self.opacity();
@@ -617,27 +647,144 @@ impl State {
         let quiet = gfx().format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
         let label = gfx().format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
         let body = gfx().format(Font::Sans, 16.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let big_digits = gfx().format(Font::Sans, 48.0, DWRITE_FONT_WEIGHT_NORMAL, false, true);
+        let tele_fmt = gfx().format(Font::Sans, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
+        let degraded = matches!(b.gaze, Some(GazeState::Degraded(_)));
+        let show_rf = b.is_look_away() && primary && !degraded && !config::offscreen();
+        let big_digits = gfx().format(Font::Sans, if show_rf { 54.0 } else { 48.0 }, DWRITE_FONT_WEIGHT_NORMAL, false, true);
+        let rf_geom = show_rf.then(|| self.rf.step(w, h));
+        let (rf_yaw, rf_pitch, rf_present) = self.rf.telemetry();
+        let rf_bgra = &self.rf_bgra;
         let labels = &mut self.labels;
-        let Screen { surface, scale, before, words, words_h } = &mut self.screens[i];
+        let Screen { surface, scale, primary: _, before, words, words_h } = &mut self.screens[i];
         let words_h = *words_h;
         surface.draw(*scale, |c| {
-            c.backdrop();
-            // Black over the blur: 0.55 across the middle, where the quote is, deepening to 0.92 at the top and bottom
-            // edges, so the blurred desktop shows softly behind the words and the edges stay OLED black.
             let black = |a: f32| Rgba(0.0, 0.0, 0.0, a);
-            c.gradient(0.0, 0.0, c.w, c.h, &[(0.0, black(0.92)), (0.3, black(0.55)), (0.7, black(0.55)), (1.0, black(0.92))]);
+            if let Some(g) = rf_geom {
+                // Full-bleed OLED black + Rangefinder smoked-glass silhouette + full-white precision optics.
+                c.fill(0.0, 0.0, c.w, c.h, black(1.0));
+                if !rf_bgra.is_empty() && g.bg_dim > 0.004 {
+                    let dst_x = g.target_eye[0] - g.stage_eye[0] * g.stage_scale;
+                    let dst_y = g.target_eye[1] - g.stage_eye[1] * g.stage_scale;
+                    let dst_w = g.cam_size[0] * g.stage_scale;
+                    let dst_h = g.cam_size[1] * g.stage_scale;
+                    c.draw_bgra(rf_bgra, LUMA_W as u32, LUMA_H as u32, dst_x, dst_y, dst_w, dst_h, g.bg_dim);
+                    // Fine horizontal micro-scanlines over the silhouette
+                    let scan_c = black(0.09 * g.bg_dim);
+                    let mut sy = (g.bbox[1] - 40.0).max(0.0).floor();
+                    let sy_end = (g.bbox[3] + 80.0).min(c.h * 0.85);
+                    while sy < sy_end {
+                        c.fill(0.0, sy, c.w, 1.0, scan_c);
+                        sy += 3.0;
+                    }
+                    // Smooth bottom fade behind the countdown typography
+                    c.gradient(0.0, c.h * 0.55, c.w, c.h * 0.45, &[(0.0, black(0.0)), (0.68, black(1.0)), (1.0, black(1.0))]);
+                }
+
+                if g.ov_alpha > 0.002 {
+                    let su = g.scale_ui;
+                    let w_col = |a: f32| Rgba(0.96, 0.97, 0.985, (a * g.ov_alpha).clamp(0.0, 1.0));
+
+                    // 1. Tracked 4-corner face-plane framing brackets
+                    let [fx0, fy0, fx1, fy1] = g.bbox;
+                    let leg = 22.0 * su;
+                    let bw = 1.15 * su;
+                    let br = w_col(0.28);
+                    c.line(fx0, fy0, fx0 + leg, fy0, bw, br);
+                    c.line(fx0, fy0, fx0, fy0 + leg, bw, br);
+                    c.line(fx1, fy0, fx1 - leg, fy0, bw, br);
+                    c.line(fx1, fy0, fx1, fy0 + leg, bw, br);
+                    c.line(fx0, fy1, fx0 + leg, fy1, bw, br);
+                    c.line(fx0, fy1, fx0, fy1 - leg, bw, br);
+                    c.line(fx1, fy1, fx1 - leg, fy1, bw, br);
+                    c.line(fx1, fy1, fx1, fy1 - leg, bw, br);
+
+                    // 2. Sparse 29 structural facial anchor micro-dots
+                    let dot_r = 1.45 * su;
+                    let dot_c = w_col(0.44);
+                    for a in g.anchors {
+                        c.round(a[0] - dot_r, a[1] - dot_r, dot_r * 2.0, dot_r * 2.0, dot_r, dot_c);
+                    }
+
+                    // 3. Outer rangefinder eye-horizon ticks + center glabella crosshair
+                    let ex = g.eye_r[0] - g.eye_l[0];
+                    let ey = g.eye_r[1] - g.eye_l[1];
+                    let ipd = ex.hypot(ey).max(1.0);
+                    let (eux, euy) = (ex / ipd, ey / ipd);
+                    let (evx, evy) = (-euy, eux);
+                    let mid = [0.5 * (g.eye_l[0] + g.eye_r[0]), 0.5 * (g.eye_l[1] + g.eye_r[1])];
+                    let tick_c = w_col(0.72);
+                    c.line(g.eye_l[0] - eux * 70.0 * su, g.eye_l[1] - euy * 70.0 * su, g.eye_l[0] - eux * 34.0 * su, g.eye_l[1] - euy * 34.0 * su, 1.2 * su, tick_c);
+                    c.line(g.eye_r[0] + eux * 34.0 * su, g.eye_r[1] + euy * 34.0 * su, g.eye_r[0] + eux * 70.0 * su, g.eye_r[1] + euy * 70.0 * su, 1.2 * su, tick_c);
+                    let cross_c = w_col(0.48);
+                    c.line(mid[0] - eux * 10.0 * su, mid[1] - euy * 10.0 * su, mid[0] + eux * 10.0 * su, mid[1] + euy * 10.0 * su, 1.1 * su, cross_c);
+                    c.line(mid[0] - evx * 10.0 * su, mid[1] - evy * 10.0 * su, mid[0] + evx * 10.0 * su, mid[1] + evy * 10.0 * su, 1.1 * su, cross_c);
+
+                    // 4. Pinpoint pure-white pupil pips
+                    let pip_r = 2.2 * su;
+                    let pip_c = w_col(0.96);
+                    c.round(g.eye_l[0] - pip_r, g.eye_l[1] - pip_r, pip_r * 2.0, pip_r * 2.0, pip_r, pip_c);
+                    c.round(g.eye_r[0] - pip_r, g.eye_r[1] - pip_r, pip_r * 2.0, pip_r * 2.0, pip_r, pip_c);
+
+                    // 5. 3D nose-tip orientation triad
+                    let nt_c = w_col(0.44);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_x[0], g.nose[1] + g.triad_x[1], 1.15 * su, nt_c);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_y[0], g.nose[1] + g.triad_y[1], 1.15 * su, nt_c);
+                    c.line(g.nose[0], g.nose[1], g.nose[0] + g.triad_z[0], g.nose[1] + g.triad_z[1], 1.3 * su, w_col(0.88));
+                    let nr = 1.9 * su;
+                    c.round(g.nose[0] - nr, g.nose[1] - nr, nr * 2.0, nr * 2.0, nr, w_col(0.92));
+                }
+            } else {
+                c.backdrop();
+                // Black over the blur: 0.55 across the middle, where the quote is, deepening to 0.92 at the top and bottom
+                // edges, so the blurred desktop shows softly behind the words and the edges stay OLED black.
+                c.gradient(0.0, 0.0, c.w, c.h, &[(0.0, black(0.92)), (0.3, black(0.55)), (0.7, black(0.55)), (1.0, black(0.92))]);
+            }
+
             let (x, width) = column(c.w);
             if b.is_look_away() {
                 // Look-away mode: NO quotes. Calm big tabular countdown and one quiet gaze prompt.
                 let count = breaks::countdown(left);
-                let prompt = b.gaze.unwrap_or(GazeState::Starting).prompt();
-                let (count_h, prompt_gap, prompt_h) = (58.0, 12.0, 24.0);
-                let top = (c.h * FROM_TOP - (count_h + prompt_gap + prompt_h) / 2.0).round().max(48.0);
+                let prompt = match b.gaze.unwrap_or(GazeState::Starting) {
+                    GazeState::Degraded(GazeReason::ModelMissing)
+                        if matches!(livae_core::gaze::download_status(&config::data_dir()), livae_core::gaze::DownloadStatus::Downloading) =>
+                    {
+                        "Downloading gaze model: running timed break"
+                    }
+                    other => other.prompt(),
+                };
+                let (count_h, prompt_gap, prompt_h) = (if show_rf { 64.0 } else { 58.0 }, 10.0, 24.0);
+                let top = if show_rf {
+                    ((c.h * 0.78).min(line_y - 42.0) - prompt_h - prompt_gap - count_h).round().max(48.0)
+                } else {
+                    (c.h * FROM_TOP - (count_h + prompt_gap + prompt_h) / 2.0).round().max(48.0)
+                };
                 let cw = labels.width(&count, &big_digits);
                 labels.draw(c, &count, &big_digits, ((c.w - cw) / 2.0).round(), top, cw + 4.0, count_h, TEXT);
                 let pw = labels.width(prompt, &body).min(width);
                 labels.draw(c, prompt, &body, ((c.w - pw) / 2.0).round(), top + count_h + prompt_gap, pw + 4.0, prompt_h, SECONDARY);
+
+                if show_rf {
+                    let tele_c = Rgba(SECONDARY.0, SECONDARY.1, SECONDARY.2, 0.46);
+                    let ty = c.h - 42.0;
+                    let left_txt = "LOCAL 3D · 0 FRAMES SAVED";
+                    let lw = labels.width(left_txt, &tele_fmt);
+                    labels.draw(c, left_txt, &tele_fmt, 36.0, ty, lw + 4.0, 16.0, tele_c);
+
+                    let status = if b.counting {
+                        "RESTING"
+                    } else if rf_present {
+                        "EYES ON SCREEN"
+                    } else {
+                        "SEARCHING"
+                    };
+                    let right_txt = if rf_present {
+                        format!("YAW {rf_yaw:+.1}° · PITCH {rf_pitch:+.1}° · {status}")
+                    } else {
+                        status.to_string()
+                    };
+                    let rw = gfx().width(&right_txt, &tele_fmt);
+                    c.text(&right_txt, &tele_fmt, (c.w - 36.0 - rw).round(), ty, rw + 4.0, 16.0, tele_c);
+                }
             } else {
                 let gap = if author.is_some() { AUTHOR_GAP + AUTHOR_H } else { 0.0 };
                 let top = (c.h * FROM_TOP - (words_h + gap) / 2.0).round().max(48.0);
@@ -745,20 +892,34 @@ fn show(b: Break) {
         if d.primary {
             primary = Some(surface.hwnd);
         }
-        screens.push(Screen { surface, scale: d.scale, before, words, words_h });
+        screens.push(Screen { surface, scale: d.scale, primary: d.primary, before, words, words_h });
     }
     let first = screens.first().map(|s| s.surface.hwnd);
+    if !screens.iter().any(|s| s.primary)
+        && let Some(s) = screens.first_mut()
+    {
+        s.primary = true;
+    }
     let fade = if crate::motion::animations() { Fade::In(Instant::now()) } else { Fade::Shown };
     let camera = b.is_look_away().then(|| {
-        crate::camera::Session::start(config::data_dir(), layout, |state| {
-            on_gaze(breaks::clock().0, state);
-        })
+        crate::camera::Session::start(
+            config::data_dir(),
+            layout,
+            |state| {
+                on_gaze(breaks::clock().0, state);
+            },
+            |update| {
+                on_visual(update);
+            },
+        )
     });
     with(|st| {
         st.screens = screens;
         st.shown = Some(b);
         st.fade = fade;
         st.camera = camera;
+        st.rf = RangefinderSmoother::new();
+        st.rf_bgra.clear();
         st.paused_since = b.is_look_away().then(unix_now);
         for i in 0..st.screens.len() {
             st.draw(i);
@@ -769,8 +930,9 @@ fn show(b: Break) {
         glass::bring_to_front(h);
     }
     if let Some(h) = first {
+        let ms = if fade != Fade::Shown || b.is_look_away() { 16 } else { 33 };
         unsafe {
-            let _ = SetTimer(Some(h), FRAME_TIMER, if fade == Fade::Shown { 33 } else { 16 }, None);
+            let _ = SetTimer(Some(h), FRAME_TIMER, ms, None);
         }
     }
 }
@@ -783,6 +945,8 @@ fn hide() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
+        st.rf_bgra.clear();
+        st.rf.push_mesh(None);
         st.paused_since = None;
         if st.screens.is_empty() {
             return None;
@@ -815,6 +979,8 @@ fn close_now() {
         if let Some(mut cam) = st.camera.take() {
             cam.stop();
         }
+        st.rf_bgra.clear();
+        st.rf = RangefinderSmoother::new();
         st.paused_since = None;
         st.shown = None;
         std::mem::take(&mut st.screens)
@@ -837,8 +1003,11 @@ fn frame() {
         match st.fade {
             Fade::In(t) if t.elapsed() >= crate::motion::duration(FADE_IN_MS as u64) => {
                 st.fade = Fade::Shown;
-                unsafe {
-                    let _ = SetTimer(Some(first), FRAME_TIMER, 33, None);
+                let keep_60 = st.shown.is_some_and(|b| b.is_look_away() && !matches!(b.gaze, Some(GazeState::Degraded(_))));
+                if !keep_60 {
+                    unsafe {
+                        let _ = SetTimer(Some(first), FRAME_TIMER, 33, None);
+                    }
                 }
             }
             Fade::Out(t) if t.elapsed() >= crate::motion::duration(FADE_OUT_MS as u64) => return true,

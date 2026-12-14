@@ -14,6 +14,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use livae_core::breaks::{self, GazeReason, GazeState};
 use livae_core::gaze::{self, GazeEngine, LookAwayFilter, MonitorLayout};
+use livae_core::rangefinder::{self, RangefinderUpdate};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
@@ -30,8 +31,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL};
 
-/// Target inference cadence during an active break (~6 Hz).
-const FRAME_INTERVAL: Duration = Duration::from_millis(166);
+/// Target inference cadence during an active break (~15 Hz for fluid Rangefinder tracking).
+const FRAME_INTERVAL: Duration = Duration::from_millis(66);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CameraAccess {
@@ -78,6 +79,7 @@ struct WorkerState {
     last_processed: Option<Instant>,
     last_sent: GazeState,
     on_state: Arc<dyn Fn(GazeState) + Send + Sync>,
+    on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
 }
 
 define_class!(
@@ -138,7 +140,7 @@ define_class!(
             }
             w.frame_seen.store(true, Ordering::Relaxed);
 
-            let obs = w.engine.analyze_rgb(&w.rgb, width, height);
+            let (obs, mesh) = w.engine.analyze_rgb_visual(&w.rgb, width, height);
             let state = w.filter.update(breaks::clock().0, obs);
             let recovered = w.stalled.swap(false, Ordering::SeqCst);
             if state != w.last_sent || recovered {
@@ -151,6 +153,16 @@ define_class!(
                     }
                 });
             }
+
+            let luma_u8 = rangefinder::build_rangefinder_luma(&w.rgb, width, height, mesh.as_ref());
+            let update = RangefinderUpdate { mesh, luma_u8 };
+            let vcb = w.on_visual.clone();
+            let stop_v = w.stop.clone();
+            DispatchQueue::main().exec_async(move || {
+                if !stop_v.load(Ordering::Relaxed) {
+                    vcb(update);
+                }
+            });
         }
     }
 );
@@ -210,7 +222,12 @@ fn mock_camera() -> bool {
 }
 
 impl Session {
-    pub fn start(support_dir: PathBuf, layout: MonitorLayout, on_state: impl Fn(GazeState) + Send + Sync + 'static) -> Self {
+    pub fn start(
+        support_dir: PathBuf,
+        layout: MonitorLayout,
+        on_state: impl Fn(GazeState) + Send + Sync + 'static,
+        on_visual: impl Fn(RangefinderUpdate) + Send + Sync + 'static,
+    ) -> Self {
         let now = breaks::clock().0;
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
@@ -218,6 +235,7 @@ impl Session {
         let running = Arc::new(Mutex::new(None));
         let last_frame_seen = Arc::new(AtomicBool::new(false));
         let on_state: Arc<dyn Fn(GazeState) + Send + Sync> = Arc::new(on_state);
+        let on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync> = Arc::new(on_visual);
         let mut stall_filter = LookAwayFilter::new(now, layout);
 
         // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
@@ -257,6 +275,7 @@ impl Session {
         let running_bg = running.clone();
         let seen_bg = last_frame_seen.clone();
         let cb_bg = on_state.clone();
+        let vcb_bg = on_visual.clone();
         std::thread::spawn(move || {
             let engine = match GazeEngine::load(&support_dir) {
                 Ok(e) => e,
@@ -270,7 +289,7 @@ impl Session {
             if stop_bg.load(Ordering::Relaxed) {
                 return;
             }
-            match open_av_session(engine, layout, breaks::clock().0, stop_bg.clone(), seen_bg, stalled_bg, cb_bg.clone()) {
+            match open_av_session(engine, layout, breaks::clock().0, stop_bg.clone(), seen_bg, stalled_bg, cb_bg.clone(), vcb_bg) {
                 Ok(r) => {
                     let mut cancelled = None;
                     if let Ok(mut slot) = running_bg.lock() {
@@ -333,6 +352,7 @@ impl Drop for Session {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_av_session(
     engine: GazeEngine,
     layout: MonitorLayout,
@@ -341,6 +361,7 @@ fn open_av_session(
     frame_seen: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     on_state: Arc<dyn Fn(GazeState) + Send + Sync>,
+    on_visual: Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
 ) -> Result<Running, GazeReason> {
     let video = unsafe { AVMediaTypeVideo }.ok_or(GazeReason::Unavailable)?;
     let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(video) }.ok_or(GazeReason::Unavailable)?;
@@ -382,6 +403,7 @@ fn open_av_session(
         last_processed: None,
         last_sent: GazeState::Starting,
         on_state,
+        on_visual,
     };
     let delegate = CameraDelegate::new(worker);
     let proto = ProtocolObject::from_ref(&*delegate);

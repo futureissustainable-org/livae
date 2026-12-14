@@ -905,6 +905,29 @@ impl Canvas<'_> {
         }
     }
 
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        if let Some(b) = self.brush(c) {
+            unsafe { self.t.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &b, width, None) };
+        }
+    }
+
+    /// Upload and draw a small premultiplied BGRA buffer (e.g. the 160x120 Rangefinder silhouette) with linear filtering.
+    pub fn draw_bgra(&self, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
+        if bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
+            return;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        if let Ok(bmp) = unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props) } {
+            unsafe {
+                self.t.DrawBitmap(&bmp, Some(&rect(dst_x, dst_y, dst_w, dst_h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
+    }
+
     /// A vertical gradient over (x, y, w, h): (position 0..1 from the top, colour) stops.
     pub fn gradient(&self, x: f32, y: f32, w: f32, h: f32, stops: &[(f32, Rgba)]) {
         let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, c)| D2D1_GRADIENT_STOP { position, color: color(c) }).collect();
