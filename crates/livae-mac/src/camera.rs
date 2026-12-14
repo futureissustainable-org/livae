@@ -158,13 +158,14 @@ define_class!(
             }
 
             let luma_u8 = rangefinder::build_rangefinder_luma(&w.rgb, width, height, mesh.as_ref());
-            let update = RangefinderUpdate { mesh, luma_u8 };
+            let invalidated = mesh.is_none();
+            let update = RangefinderUpdate { mesh, luma_u8, invalidated };
             let stored = if let Ok(mut slot) = w.pending_visual.lock() {
                 if w.stop.load(Ordering::SeqCst) {
                     *slot = None;
                     false
                 } else {
-                    *slot = Some(update);
+                    rangefinder::coalesce_visual_update(&mut slot, update);
                     true
                 }
             } else {

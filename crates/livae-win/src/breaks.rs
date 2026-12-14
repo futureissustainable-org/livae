@@ -274,6 +274,11 @@ fn on_visual(update: RangefinderUpdate) {
         if !b.is_look_away() || matches!(b.gaze, Some(GazeState::Degraded(_))) {
             return;
         }
+        if update.invalidated {
+            for sc in &mut st.screens {
+                sc.surface.clear_bitmaps("rf:");
+            }
+        }
         let valid = update.mesh.as_ref().is_some_and(rangefinder::is_valid_mesh);
         if valid {
             st.rf.push_mesh(update.mesh.as_ref());

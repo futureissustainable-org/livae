@@ -74,7 +74,7 @@ fn post_visual(
             *slot = None;
             false
         } else {
-            *slot = Some(update);
+            rangefinder::coalesce_visual_update(&mut slot, update);
             true
         }
     } else {
@@ -420,7 +420,8 @@ fn run_mf_loop(
             post_state(stop, on_state, state);
         }
         let luma_u8 = rangefinder::build_rangefinder_luma(&rgb, w, h, mesh.as_ref());
-        post_visual(stop, pending_visual, visual_queued, on_visual, RangefinderUpdate { mesh, luma_u8 });
+        let invalidated = mesh.is_none();
+        post_visual(stop, pending_visual, visual_queued, on_visual, RangefinderUpdate { mesh, luma_u8, invalidated });
     }
     Ok(())
 }

@@ -245,6 +245,10 @@ impl MetalRenderer {
     }
 
     fn push_update(&mut self, upd: RangefinderUpdate) {
+        if upd.invalidated {
+            // An intervening face loss occurred before UI drain: never sample the pre-loss texture again.
+            self.has_valid_tex = false;
+        }
         let valid = upd.mesh.as_ref().is_some_and(is_valid_mesh) && upd.luma_u8.len() == LUMA_W * LUMA_H;
         if valid {
             self.pending_luma.copy_from_slice(&upd.luma_u8);
@@ -532,6 +536,7 @@ mod tests {
         r.push_update(RangefinderUpdate {
             mesh: Some(valid_mesh.clone()),
             luma_u8: vec![120u8; LUMA_W * LUMA_H],
+            invalidated: false,
         });
         r.try_upload_pending();
         assert!(!r.should_clear_only());
@@ -543,20 +548,38 @@ mod tests {
         r.push_update(RangefinderUpdate {
             mesh: None,
             luma_u8: vec![0u8; LUMA_W * LUMA_H],
+            invalidated: true,
         });
         r.try_upload_pending();
         assert!(r.should_clear_only(), "face loss must force clear-only pass even if all slots are busy");
 
         // Reacquisition while all 3 slots are still busy must stay clear-only (never sample pre-loss portrait).
         r.push_update(RangefinderUpdate {
-            mesh: Some(valid_mesh),
+            mesh: Some(valid_mesh.clone()),
             luma_u8: vec![160u8; LUMA_W * LUMA_H],
+            invalidated: false,
         });
         r.try_upload_pending();
         assert!(r.should_clear_only(), "must not sample stale texture before fresh upload succeeds");
 
         // Once a slot completes, fresh upload succeeds and rendering resumes.
         r.in_flight[0].store(0, Ordering::Release);
+        r.try_upload_pending();
+        assert!(!r.should_clear_only());
+
+        // Coalesced face-loss + reacquisition (invalidated = true, mesh = Some) while all 3 slots are busy
+        // must STILL force clear-only until a slot frees for the fresh portrait.
+        for c in r.in_flight.iter() {
+            c.store(1, Ordering::Release);
+        }
+        r.push_update(RangefinderUpdate {
+            mesh: Some(valid_mesh),
+            luma_u8: vec![180u8; LUMA_W * LUMA_H],
+            invalidated: true,
+        });
+        r.try_upload_pending();
+        assert!(r.should_clear_only(), "coalesced invalidation must block sampling pre-loss texture");
+        r.in_flight[1].store(0, Ordering::Release);
         r.try_upload_pending();
         assert!(!r.should_clear_only());
     }

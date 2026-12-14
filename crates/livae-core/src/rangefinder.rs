@@ -30,6 +30,19 @@ pub struct RangefinderUpdate {
     pub mesh: Option<FaceMeshFrame>,
     /// Pre-blurred, tightly face-masked monochrome silhouette (`LUMA_W * LUMA_H`, unmirrored camera space).
     pub luma_u8: Vec<u8>,
+    /// True when face tracking was lost on this update or an earlier coalesced update that was overwritten before
+    /// the UI drained it; forces renderers to invalidate any previously uploaded portrait texture.
+    pub invalidated: bool,
+}
+
+/// Coalesce a live visual update into one replaceable pending slot while preserving any prior face-loss
+/// invalidation so renderers never sample a pre-loss portrait if reacquisition arrives before UI drain.
+pub fn coalesce_visual_update(slot: &mut Option<RangefinderUpdate>, mut update: RangefinderUpdate) {
+    let prev_invalidated = slot
+        .as_ref()
+        .is_some_and(|prev| prev.invalidated || prev.mesh.is_none());
+    update.invalidated = update.invalidated || update.mesh.is_none() || prev_invalidated;
+    *slot = Some(update);
 }
 
 /// Resolved 60 fps screen-space geometry for one rendered Rangefinder frame.
@@ -318,22 +331,27 @@ pub fn is_valid_mesh(m: &FaceMeshFrame) -> bool {
         return false;
     }
     let mut area2 = 0.0f32;
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    let mut in_frame_verts = 0usize;
+    let w_f = LUMA_W as f32;
+    let h_f = LUMA_H as f32;
     for i in 0..FACE_OVAL.len() {
         let a = m.landmarks[FACE_OVAL[i] as usize];
         let b = m.landmarks[FACE_OVAL[(i + 1) % FACE_OVAL.len()] as usize];
         let (ax, ay) = (a[0] * sx, a[1] * sy);
         let (bx, by) = (b[0] * sx, b[1] * sy);
         area2 += ax * by - bx * ay;
-        min_x = min_x.min(ax);
-        max_x = max_x.max(ax);
-        min_y = min_y.min(ay);
-        max_y = max_y.max(ay);
+        cx += ax;
+        cy += ay;
+        if (0.0..w_f).contains(&ax) && (0.0..h_f).contains(&ay) {
+            in_frame_verts += 1;
+        }
     }
+    cx /= FACE_OVAL.len() as f32;
+    cy /= FACE_OVAL.len() as f32;
     let poly_area = 0.5 * area2.abs();
-    let in_frame = max_x > 0.0 && min_x < LUMA_W as f32 && max_y > 0.0 && min_y < LUMA_H as f32;
-    poly_area >= 40.0 && in_frame
+    let center_in_frame = (0.0..w_f).contains(&cx) && (0.0..h_f).contains(&cy);
+    poly_area >= 40.0 && center_in_frame && in_frame_verts >= 12
 }
 
 /// Build a downscaled, softly blurred, tightly face-masked monochrome portrait (`160x120`) in ~0.25 ms.
@@ -420,17 +438,24 @@ pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&Face
     let rx_n = fw * 0.48;
     let ry_n = fh * 0.50;
 
+    let mut inside_pixels = 0usize;
     for py in 0..LUMA_H {
         let fy = py as f32 + 0.5;
         let below = ((fy - (center[1] + fh * 0.12)) / (fh * 0.24)).clamp(0.0, 1.0);
         for px in 0..LUMA_W {
             let fx = px as f32 + 0.5;
             let inside = point_in_poly(fx, fy, &poly);
+            if inside {
+                inside_pixels += 1;
+            }
             let dx = (fx - neck_cx) / rx_n;
             let dy = (fy - neck_cy) / ry_n;
             let neck = (-0.5 * (dx * dx + dy * dy)).exp() * 0.52 * below;
             mask[py * LUMA_W + px] = if inside { 1.0 } else if neck > 0.03 { neck } else { 0.0 };
         }
+    }
+    if inside_pixels < 16 {
+        return vec![0u8; LUMA_W * LUMA_H];
     }
     blur_separable(&mut mask, &mut tmp, LUMA_W, LUMA_H, 4);
 
@@ -636,14 +661,19 @@ mod tests {
         assert!(!is_valid_mesh(&nan_mesh));
         assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&nan_mesh)).iter().all(|&b| b == 0));
 
-        // 5. Out-of-frame mesh
-        let mut offscreen = synthetic_mesh();
-        for p in &mut offscreen.landmarks {
-            p[0] -= 2000.0;
-            p[1] -= 2000.0;
+        // 5. Out-of-frame mesh (including AABB-clipping corner translation (-400, -340))
+        for (dx, dy) in [(-2000.0, -2000.0), (-400.0, -340.0)] {
+            let mut offscreen = synthetic_mesh();
+            for p in &mut offscreen.landmarks {
+                p[0] += dx;
+                p[1] += dy;
+            }
+            assert!(!is_valid_mesh(&offscreen), "offset ({dx}, {dy}) must be rejected");
+            assert!(
+                build_rangefinder_luma(&rgb, 640, 480, Some(&offscreen)).iter().all(|&b| b == 0),
+                "offset ({dx}, {dy}) must return pure black"
+            );
         }
-        assert!(!is_valid_mesh(&offscreen));
-        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&offscreen)).iter().all(|&b| b == 0));
 
         // Smoother must also reject collapsed meshes and clear stored geometry.
         let mut sm = RangefinderSmoother::new();
@@ -652,5 +682,24 @@ mod tests {
         sm.push_mesh(Some(&collapsed));
         assert!(!sm.has_mesh);
         assert!(sm.smooth_lm.iter().all(|p| *p == [0.0; 3]));
+    }
+
+    #[test]
+    fn coalesced_visual_update_preserves_face_loss_invalidation() {
+        let mut slot = None;
+        let mesh = synthetic_mesh();
+
+        // Steady updates without face loss do not invalidate.
+        coalesce_visual_update(&mut slot, RangefinderUpdate { mesh: Some(mesh.clone()), luma_u8: vec![1; 4], invalidated: false });
+        coalesce_visual_update(&mut slot, RangefinderUpdate { mesh: Some(mesh.clone()), luma_u8: vec![2; 4], invalidated: false });
+        let steady = slot.take().unwrap();
+        assert!(!steady.invalidated);
+
+        // Face loss followed by reacquisition before drain must preserve `invalidated = true`.
+        coalesce_visual_update(&mut slot, RangefinderUpdate { mesh: None, luma_u8: vec![0; 4], invalidated: true });
+        coalesce_visual_update(&mut slot, RangefinderUpdate { mesh: Some(mesh), luma_u8: vec![3; 4], invalidated: false });
+        let reacquired = slot.take().unwrap();
+        assert!(reacquired.mesh.is_some());
+        assert!(reacquired.invalidated, "invalidation must survive coalesced overwrite");
     }
 }
