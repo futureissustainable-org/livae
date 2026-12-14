@@ -108,6 +108,8 @@ struct State {
     rf: RangefinderSmoother,
     rf_bgra: Vec<u8>,
     rf_gen: u64,
+    /// Monotonic generation counter (never reset) so face reacquisition never collides with evicted keys.
+    rf_seq: u64,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
     paused_since: Option<f64>,
     /// The window in front before the break; it gets the keyboard back as the break fades out.
@@ -159,6 +161,7 @@ pub fn install() {
         rf: RangefinderSmoother::new(),
         rf_bgra: Vec::new(),
         rf_gen: 0,
+        rf_seq: 0,
         paused_since: None,
         prev: HWND::default(),
     };
@@ -271,13 +274,20 @@ fn on_visual(update: RangefinderUpdate) {
         if !b.is_look_away() || matches!(b.gaze, Some(GazeState::Degraded(_))) {
             return;
         }
-        st.rf.push_mesh(update.mesh.as_ref());
-        if update.mesh.is_some() {
+        let valid = update.mesh.as_ref().is_some_and(rangefinder::is_valid_mesh);
+        if valid {
+            st.rf.push_mesh(update.mesh.as_ref());
             rangefinder::luma_to_mirrored_bgra(&update.luma_u8, &mut st.rf_bgra);
-            st.rf_gen = st.rf_gen.wrapping_add(1).max(1);
+            st.rf_seq = st.rf_seq.wrapping_add(1).max(1);
+            st.rf_gen = st.rf_seq;
         } else {
+            // Face lost or degenerate mesh: clear geometry and evict cached Direct2D bitmaps immediately.
+            st.rf.push_mesh(None);
             st.rf_bgra.clear();
             st.rf_gen = 0;
+            for sc in &mut st.screens {
+                sc.surface.clear_bitmaps("rf:");
+            }
         }
     });
 }

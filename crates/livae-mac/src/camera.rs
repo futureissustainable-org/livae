@@ -143,6 +143,7 @@ define_class!(
             w.frame_seen.store(true, Ordering::Relaxed);
 
             let (obs, mesh) = w.engine.analyze_rgb_visual(&w.rgb, width, height);
+            let mesh = mesh.filter(rangefinder::is_valid_mesh);
             let state = w.filter.update(breaks::clock().0, obs);
             let recovered = w.stalled.swap(false, Ordering::SeqCst);
             if state != w.last_sent || recovered {
@@ -150,7 +151,7 @@ define_class!(
                 let cb = w.on_state.clone();
                 let stop_cb = w.stop.clone();
                 DispatchQueue::main().exec_async(move || {
-                    if !stop_cb.load(Ordering::Relaxed) {
+                    if !stop_cb.load(Ordering::SeqCst) {
                         cb(state);
                     }
                 });
@@ -158,18 +159,26 @@ define_class!(
 
             let luma_u8 = rangefinder::build_rangefinder_luma(&w.rgb, width, height, mesh.as_ref());
             let update = RangefinderUpdate { mesh, luma_u8 };
-            if let Ok(mut slot) = w.pending_visual.lock() {
-                *slot = Some(update);
-            }
-            if !w.visual_queued.swap(true, Ordering::AcqRel) {
+            let stored = if let Ok(mut slot) = w.pending_visual.lock() {
+                if w.stop.load(Ordering::SeqCst) {
+                    *slot = None;
+                    false
+                } else {
+                    *slot = Some(update);
+                    true
+                }
+            } else {
+                false
+            };
+            if stored && !w.visual_queued.swap(true, Ordering::AcqRel) {
                 let vcb = w.on_visual.clone();
                 let stop_v = w.stop.clone();
                 let slot_v = w.pending_visual.clone();
                 let queued_v = w.visual_queued.clone();
                 DispatchQueue::main().exec_async(move || {
-                    queued_v.store(false, Ordering::Release);
+                    queued_v.store(false, Ordering::SeqCst);
                     let latest = slot_v.lock().ok().and_then(|mut s| s.take());
-                    if !stop_v.load(Ordering::Relaxed)
+                    if !stop_v.load(Ordering::SeqCst)
                         && let Some(u) = latest
                     {
                         vcb(u);
@@ -225,7 +234,7 @@ fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + 
     let cb = on_state.clone();
     let stop_cb = stop.clone();
     DispatchQueue::main().exec_async(move || {
-        if !stop_cb.load(Ordering::Relaxed) {
+        if !stop_cb.load(Ordering::SeqCst) {
             cb(state);
         }
     });

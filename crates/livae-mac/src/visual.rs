@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use block2::RcBlock;
-use livae_core::rangefinder::{RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
+use livae_core::rangefinder::{is_valid_mesh, RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
@@ -204,6 +204,7 @@ pub struct MetalRenderer {
     active_tex: usize,
     pending_luma: Vec<u8>,
     luma_dirty: bool,
+    has_valid_tex: bool,
     cleared: bool,
     smoother: RangefinderSmoother,
 }
@@ -237,35 +238,38 @@ impl MetalRenderer {
             active_tex: 0,
             pending_luma: vec![0u8; LUMA_W * LUMA_H],
             luma_dirty: false,
+            has_valid_tex: false,
             cleared: true,
             smoother: RangefinderSmoother::new(),
         })
     }
 
     fn push_update(&mut self, upd: RangefinderUpdate) {
-        if upd.luma_u8.len() == LUMA_W * LUMA_H {
+        let valid = upd.mesh.as_ref().is_some_and(is_valid_mesh) && upd.luma_u8.len() == LUMA_W * LUMA_H;
+        if valid {
             self.pending_luma.copy_from_slice(&upd.luma_u8);
+            self.luma_dirty = true;
+            self.cleared = false;
+            self.smoother.push_mesh(upd.mesh.as_ref());
         } else {
+            // Face lost or degenerate mesh: force clear-only blackout so no stale portrait can ever be sampled.
             self.pending_luma.fill(0);
+            self.luma_dirty = false;
+            self.cleared = true;
+            self.has_valid_tex = false;
+            self.smoother.push_mesh(None);
         }
-        self.luma_dirty = true;
-        self.cleared = false;
-        self.smoother.push_mesh(upd.mesh.as_ref());
     }
 
     fn clear_visual(&mut self) {
         self.pending_luma.fill(0);
-        self.luma_dirty = true;
+        self.luma_dirty = false;
         self.cleared = true;
+        self.has_valid_tex = false;
         self.smoother.clear();
     }
 
-    fn draw(&mut self, drawable_w: f64, drawable_h: f64) {
-        if drawable_w < 16.0 || drawable_h < 16.0 {
-            return;
-        }
-        self.layer.setDrawableSize(CGSize::new(drawable_w, drawable_h));
-
+    fn try_upload_pending(&mut self) {
         // Upload pending CPU luma ONLY into a texture slot that no in-flight GPU command buffer references.
         if self.luma_dirty && !self.cleared {
             let candidate = [
@@ -279,8 +283,21 @@ impl MetalRenderer {
                 upload_luma(&self.luma_ring[slot], &self.pending_luma);
                 self.active_tex = slot;
                 self.luma_dirty = false;
+                self.has_valid_tex = true;
             }
         }
+    }
+
+    fn should_clear_only(&self) -> bool {
+        self.cleared || !self.has_valid_tex
+    }
+
+    fn draw(&mut self, drawable_w: f64, drawable_h: f64) {
+        if drawable_w < 16.0 || drawable_h < 16.0 {
+            return;
+        }
+        self.layer.setDrawableSize(CGSize::new(drawable_w, drawable_h));
+        self.try_upload_pending();
 
         let (w, h) = (drawable_w as f32, drawable_h as f32);
         let g = self.smoother.step(w, h);
@@ -308,7 +325,7 @@ impl MetalRenderer {
             anchors,
         };
 
-        let cleared = self.cleared;
+        let clear_only = self.should_clear_only();
         let tex_idx = self.active_tex;
 
         autoreleasepool(|_| {
@@ -323,7 +340,7 @@ impl MetalRenderer {
             att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
 
             let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&pass) else { return };
-            if !cleared {
+            if !clear_only {
                 enc.setRenderPipelineState(&self.pipeline);
                 unsafe {
                     let u_ptr = NonNull::from(&uniforms).cast::<c_void>();
@@ -334,7 +351,7 @@ impl MetalRenderer {
             }
             enc.endEncoding();
 
-            if !cleared {
+            if !clear_only {
                 self.in_flight[tex_idx].fetch_add(1, Ordering::AcqRel);
                 let tracker = self.in_flight.clone();
                 let done = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -484,5 +501,63 @@ mod tests {
         cmd.commit();
         cmd.waitUntilCompleted();
         assert_eq!(tracker.load(Ordering::Acquire), 0);
+
+        // Verify face-loss forces clear-only blackout and busy slots never draw a stale portrait on reacquisition.
+        let layer = CAMetalLayer::new();
+        let mut r = MetalRenderer::new(layer).expect("renderer");
+        assert!(r.should_clear_only());
+        let mut lm = vec![[320.0, 240.0, 0.0]; 478];
+        for (i, &idx) in livae_core::rangefinder::FACE_OVAL.iter().enumerate() {
+            let theta = -std::f32::consts::FRAC_PI_2
+                + (i as f32 / livae_core::rangefinder::FACE_OVAL.len() as f32) * std::f32::consts::TAU;
+            lm[idx as usize] = [320.0 + 90.0 * theta.cos(), 240.0 + 120.0 * theta.sin(), 0.0];
+        }
+        lm[10] = [320.0, 120.0, 0.0];
+        lm[152] = [320.0, 360.0, 0.0];
+        lm[234] = [230.0, 240.0, 0.0];
+        lm[454] = [410.0, 240.0, 0.0];
+        lm[468] = [280.0, 220.0, 0.0];
+        lm[473] = [360.0, 220.0, 0.0];
+        lm[1] = [320.0, 260.0, -20.0];
+        let valid_mesh = livae_core::gaze::FaceMeshFrame {
+            landmarks: lm,
+            frame_w: 640,
+            frame_h: 480,
+            head_yaw_deg: 0.0,
+            head_pitch_deg: 0.0,
+            head_roll_deg: 0.0,
+            iris_left: [280.0, 220.0, 8.0],
+            iris_right: [360.0, 220.0, 8.0],
+        };
+        r.push_update(RangefinderUpdate {
+            mesh: Some(valid_mesh.clone()),
+            luma_u8: vec![120u8; LUMA_W * LUMA_H],
+        });
+        r.try_upload_pending();
+        assert!(!r.should_clear_only());
+
+        // Simulate all 3 texture slots in-flight when face is lost.
+        for c in r.in_flight.iter() {
+            c.store(1, Ordering::Release);
+        }
+        r.push_update(RangefinderUpdate {
+            mesh: None,
+            luma_u8: vec![0u8; LUMA_W * LUMA_H],
+        });
+        r.try_upload_pending();
+        assert!(r.should_clear_only(), "face loss must force clear-only pass even if all slots are busy");
+
+        // Reacquisition while all 3 slots are still busy must stay clear-only (never sample pre-loss portrait).
+        r.push_update(RangefinderUpdate {
+            mesh: Some(valid_mesh),
+            luma_u8: vec![160u8; LUMA_W * LUMA_H],
+        });
+        r.try_upload_pending();
+        assert!(r.should_clear_only(), "must not sample stale texture before fresh upload succeeds");
+
+        // Once a slot completes, fresh upload succeeds and rendering resumes.
+        r.in_flight[0].store(0, Ordering::Release);
+        r.try_upload_pending();
+        assert!(!r.should_clear_only());
     }
 }

@@ -125,11 +125,9 @@ impl RangefinderSmoother {
     }
 
     pub fn push_mesh(&mut self, mesh: Option<&FaceMeshFrame>) {
-        if let Some(m) = mesh
-            && m.landmarks.len() >= 478
-        {
-            self.cam_w = m.frame_w.max(1) as f32;
-            self.cam_h = m.frame_h.max(1) as f32;
+        if let Some(m) = mesh.filter(|m| is_valid_mesh(m)) {
+            self.cam_w = m.frame_w as f32;
+            self.cam_h = m.frame_h as f32;
             // Horizontally mirror landmarks so the live reflection moves like a mirror.
             for (dst, src) in self.target_lm.iter_mut().zip(m.landmarks.iter()) {
                 *dst = [self.cam_w - src[0], src[1], src[2]];
@@ -284,11 +282,65 @@ impl RangefinderSmoother {
     }
 }
 
+/// Validate that a FaceMesh frame has finite, non-degenerate, in-frame face geometry before masking or rendering.
+/// Prevents collapsed or bogus 478-point outputs from exposing room pixels through the face or neck mask.
+pub fn is_valid_mesh(m: &FaceMeshFrame) -> bool {
+    if m.landmarks.len() < 478 || m.frame_w < 16 || m.frame_h < 16 {
+        return false;
+    }
+    if !m.head_yaw_deg.is_finite()
+        || !m.head_pitch_deg.is_finite()
+        || !m.head_roll_deg.is_finite()
+        || !m.iris_left.iter().all(|v| v.is_finite())
+        || !m.iris_right.iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    for &idx in FACE_OVAL
+        .iter()
+        .chain(RANGEFINDER_ANCHORS.iter())
+        .chain(&[1u16, 10, 152, 234, 454, 468, 473])
+    {
+        let p = m.landmarks[idx as usize];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return false;
+        }
+    }
+    let sx = LUMA_W as f32 / m.frame_w as f32;
+    let sy = LUMA_H as f32 / m.frame_h as f32;
+    let fh = ((m.landmarks[10][0] - m.landmarks[152][0]) * sx)
+        .hypot((m.landmarks[10][1] - m.landmarks[152][1]) * sy);
+    let fw = ((m.landmarks[454][0] - m.landmarks[234][0]) * sx)
+        .hypot((m.landmarks[454][1] - m.landmarks[234][1]) * sy);
+    let ipd = ((m.landmarks[473][0] - m.landmarks[468][0]) * sx)
+        .hypot((m.landmarks[473][1] - m.landmarks[468][1]) * sy);
+    if fh < 8.0 || fw < 6.0 || ipd < 2.0 {
+        return false;
+    }
+    let mut area2 = 0.0f32;
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0..FACE_OVAL.len() {
+        let a = m.landmarks[FACE_OVAL[i] as usize];
+        let b = m.landmarks[FACE_OVAL[(i + 1) % FACE_OVAL.len()] as usize];
+        let (ax, ay) = (a[0] * sx, a[1] * sy);
+        let (bx, by) = (b[0] * sx, b[1] * sy);
+        area2 += ax * by - bx * ay;
+        min_x = min_x.min(ax);
+        max_x = max_x.max(ax);
+        min_y = min_y.min(ay);
+        max_y = max_y.max(ay);
+    }
+    let poly_area = 0.5 * area2.abs();
+    let in_frame = max_x > 0.0 && min_x < LUMA_W as f32 && max_y > 0.0 && min_y < LUMA_H as f32;
+    poly_area >= 40.0 && in_frame
+}
+
 /// Build a downscaled, softly blurred, tightly face-masked monochrome portrait (`160x120`) in ~0.25 ms.
-/// Strictly requires a valid face mesh: when no face is locked, returns pure black (zero room pixels).
+/// Strictly requires valid non-degenerate face geometry: when no face is locked, returns pure black (zero room pixels).
 /// Pixels outside the feathered face silhouette are exact zero.
 pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&FaceMeshFrame>) -> Vec<u8> {
-    let Some(m) = mesh.filter(|m| m.landmarks.len() >= 478) else {
+    let Some(m) = mesh.filter(|m| is_valid_mesh(m)) else {
         return vec![0u8; LUMA_W * LUMA_H];
     };
     if w < 16 || h < 16 || rgb.len() < w * h * 3 {
@@ -327,15 +379,16 @@ pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&Face
     }
 
     let mut mask = vec![0.0f32; LUMA_W * LUMA_H];
-    let sx = LUMA_W as f32 / m.frame_w.max(1) as f32;
-    let sy = LUMA_H as f32 / m.frame_h.max(1) as f32;
+    let sx = LUMA_W as f32 / m.frame_w as f32;
+    let sy = LUMA_H as f32 / m.frame_h as f32;
     let chin = [m.landmarks[152][0] * sx, m.landmarks[152][1] * sy];
     let forehead = [m.landmarks[10][0] * sx, m.landmarks[10][1] * sy];
     let up = [forehead[0] - chin[0], forehead[1] - chin[1]];
-    let fh = up[0].hypot(up[1]).max(6.0);
+    let fh = up[0].hypot(up[1]);
     let up_u = [up[0] / fh, up[1] / fh];
     let right_u = [-up_u[1], up_u[0]];
-    let fw = (m.landmarks[454][0] - m.landmarks[234][0]).hypot(m.landmarks[454][1] - m.landmarks[234][1]) * sx;
+    let fw = ((m.landmarks[454][0] - m.landmarks[234][0]) * sx)
+        .hypot((m.landmarks[454][1] - m.landmarks[234][1]) * sy);
 
     let mut poly = [[0.0f32; 2]; 36];
     let mut center = [0.0f32; 2];
@@ -364,8 +417,8 @@ pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&Face
 
     let neck_cx = chin[0] - up_u[0] * fh * 0.28;
     let neck_cy = chin[1] - up_u[1] * fh * 0.28;
-    let rx_n = (fw * 0.48).max(4.0);
-    let ry_n = (fh * 0.50).max(4.0);
+    let rx_n = fw * 0.48;
+    let ry_n = fh * 0.50;
 
     for py in 0..LUMA_H {
         let fy = py as f32 + 0.5;
@@ -464,6 +517,11 @@ mod tests {
 
     fn synthetic_mesh() -> FaceMeshFrame {
         let mut lm = vec![[320.0, 240.0, 0.0]; 478];
+        // Populate a real 36-vertex face oval around (320, 240) with rx=90, ry=120.
+        for (i, &idx) in FACE_OVAL.iter().enumerate() {
+            let theta = -std::f32::consts::FRAC_PI_2 + (i as f32 / FACE_OVAL.len() as f32) * std::f32::consts::TAU;
+            lm[idx as usize] = [320.0 + 90.0 * theta.cos(), 240.0 + 120.0 * theta.sin(), 0.0];
+        }
         lm[10] = [320.0, 120.0, 0.0];
         lm[152] = [320.0, 360.0, 0.0];
         lm[234] = [230.0, 240.0, 0.0];
@@ -546,5 +604,53 @@ mod tests {
         sm.push_mesh(None);
         assert!(sm.smooth_lm.iter().all(|p| *p == [0.0; 3]));
         assert!(sm.target_lm.iter().all(|p| *p == [0.0; 3]));
+    }
+
+    #[test]
+    fn degenerate_and_collapsed_meshes_produce_pure_black() {
+        let rgb = vec![235u8; 640 * 480 * 3];
+
+        // 1. Collapsed 478-point mesh at center (would previously expose room pixels via neck Gaussian)
+        let mut collapsed = synthetic_mesh();
+        collapsed.landmarks.fill([320.0, 240.0, 0.0]);
+        assert!(!is_valid_mesh(&collapsed));
+        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&collapsed)).iter().all(|&b| b == 0));
+
+        // 2. Collapsed all-zero mesh
+        let mut zeros = synthetic_mesh();
+        zeros.landmarks.fill([0.0, 0.0, 0.0]);
+        assert!(!is_valid_mesh(&zeros));
+        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&zeros)).iter().all(|&b| b == 0));
+
+        // 3. Collinear / zero-area oval
+        let mut collinear = synthetic_mesh();
+        for p in &mut collinear.landmarks {
+            p[0] = 320.0;
+        }
+        assert!(!is_valid_mesh(&collinear));
+        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&collinear)).iter().all(|&b| b == 0));
+
+        // 4. NaN landmark
+        let mut nan_mesh = synthetic_mesh();
+        nan_mesh.landmarks[10][0] = f32::NAN;
+        assert!(!is_valid_mesh(&nan_mesh));
+        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&nan_mesh)).iter().all(|&b| b == 0));
+
+        // 5. Out-of-frame mesh
+        let mut offscreen = synthetic_mesh();
+        for p in &mut offscreen.landmarks {
+            p[0] -= 2000.0;
+            p[1] -= 2000.0;
+        }
+        assert!(!is_valid_mesh(&offscreen));
+        assert!(build_rangefinder_luma(&rgb, 640, 480, Some(&offscreen)).iter().all(|&b| b == 0));
+
+        // Smoother must also reject collapsed meshes and clear stored geometry.
+        let mut sm = RangefinderSmoother::new();
+        sm.push_mesh(Some(&synthetic_mesh()));
+        assert!(sm.has_mesh);
+        sm.push_mesh(Some(&collapsed));
+        assert!(!sm.has_mesh);
+        assert!(sm.smooth_lm.iter().all(|p| *p == [0.0; 3]));
     }
 }

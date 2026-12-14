@@ -56,7 +56,7 @@ fn post_state(stop: &Arc<AtomicBool>, on_state: &Arc<dyn Fn(GazeState) + Send + 
     let cb = on_state.clone();
     let stop_cb = stop.clone();
     crate::app::on_main(move || {
-        if !stop_cb.load(Ordering::Relaxed) {
+        if !stop_cb.load(Ordering::SeqCst) {
             cb(state);
         }
     });
@@ -69,18 +69,26 @@ fn post_visual(
     on_visual: &Arc<dyn Fn(RangefinderUpdate) + Send + Sync>,
     update: RangefinderUpdate,
 ) {
-    if let Ok(mut slot) = pending.lock() {
-        *slot = Some(update);
-    }
-    if !queued.swap(true, Ordering::AcqRel) {
+    let stored = if let Ok(mut slot) = pending.lock() {
+        if stop.load(Ordering::SeqCst) {
+            *slot = None;
+            false
+        } else {
+            *slot = Some(update);
+            true
+        }
+    } else {
+        false
+    };
+    if stored && !queued.swap(true, Ordering::AcqRel) {
         let cb = on_visual.clone();
         let stop_cb = stop.clone();
         let slot_cb = pending.clone();
         let queued_cb = queued.clone();
         crate::app::on_main(move || {
-            queued_cb.store(false, Ordering::Release);
+            queued_cb.store(false, Ordering::SeqCst);
             let latest = slot_cb.lock().ok().and_then(|mut s| s.take());
-            if !stop_cb.load(Ordering::Relaxed)
+            if !stop_cb.load(Ordering::SeqCst)
                 && let Some(u) = latest
             {
                 cb(u);
@@ -404,6 +412,7 @@ fn run_mf_loop(
 
         frame_seen.store(true, Ordering::Relaxed);
         let (obs, mesh) = engine.analyze_rgb_visual(&rgb, w, h);
+        let mesh = mesh.filter(rangefinder::is_valid_mesh);
         let state = filter.update(breaks::clock().0, obs);
         let recovered = stalled.swap(false, Ordering::SeqCst);
         if state != last_sent || recovered {

@@ -928,15 +928,15 @@ impl Canvas<'_> {
         }
     }
 
-    /// Cache a premultiplied BGRA bitmap per render target under `prefix:gen` (uploading only when `gen` changes)
-    /// and draw it with linear filtering. Drops cached entries when `gen == 0` or `bgra` is empty.
+    /// Cache a premultiplied BGRA bitmap per render target under `prefix:generation` (uploading only when `generation`
+    /// changes) and draw it with linear filtering. Drops cached entries when `generation == 0` or `bgra` is empty.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_bgra_cached(&mut self, prefix: &str, gen: u64, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
-        if gen == 0 || bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
+    pub fn draw_bgra_cached(&mut self, prefix: &str, generation: u64, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
+        if generation == 0 || bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
             self.bitmaps.retain(|k, _| !k.starts_with(prefix));
             return;
         }
-        let key = format!("{prefix}{gen}");
+        let key = format!("{prefix}{generation}");
         if !self.bitmaps.contains_key(&key) {
             self.bitmaps.retain(|k, _| !k.starts_with(prefix));
             let props = D2D1_BITMAP_PROPERTIES {
