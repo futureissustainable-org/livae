@@ -23,6 +23,7 @@ pub fn blur(data: &[u8], w: usize, h: usize, scale: f32, dim: f32) -> Small {
         return Small { w: 0, h: 0, px: Vec::new() };
     }
     // Shrink row-by-row in linear memory order (L1-friendly): average each k x k block.
+    const _: () = assert!(SCALE == 4);
     let mut a = vec![[0f32; 3]; sw * sh];
     let mut row_acc = vec![[0u32; 3]; sw];
     let full_blocks = w / k;

@@ -367,9 +367,15 @@ impl Scheduler {
     }
 
     /// Recommended seconds until the next `tick_with_interval` call, or `None` when no timer is needed at all
-    /// (breaks disabled, or user locked/asleep/displays off — re-armed by wake/unlock/settings notifications).
+    /// (breaks disabled, or user locked/asleep/displays off; re-armed by wake/unlock/settings notifications).
     /// Steps down smoothly to 1 s when entering the warning window or during a break so notices never miss a second.
     pub fn next_tick_secs(&self, r: &Rules) -> Option<f64> {
+        self.next_tick_secs_at(r, self.last.map(|t| t.local))
+    }
+
+    /// Like `next_tick_secs`, using fresh `now_local` when rescheduling outside a tick (e.g. pause/resume/skip)
+    /// so pause and weekend deadlines never compute from a stale tick timestamp.
+    pub fn next_tick_secs_at(&self, r: &Rules, now_local: Option<NaiveDateTime>) -> Option<f64> {
         // Keep ticking while a break is on screen even if disabled externally so the disabled cleanup closes it.
         if self.running.is_some() {
             return Some(1.0);
@@ -380,20 +386,21 @@ impl Scheduler {
         let Some(t) = self.last else {
             return Some(1.0);
         };
+        let local = now_local.unwrap_or(t.local);
         if t.other_app {
             return Some(30.0);
         }
         if let Some(until) = self.paused_until {
-            let secs = (until - t.local).num_milliseconds() as f64 / 1000.0;
+            let secs = (until - local).num_milliseconds() as f64 / 1000.0;
             return Some(secs.clamp(1.0, 3600.0));
         }
         if t.away {
             return None;
         }
-        if r.weekends_off && matches!(t.local.weekday(), Weekday::Sat | Weekday::Sun) {
-            let days_to_mon = if t.local.weekday() == Weekday::Sat { 2 } else { 1 };
-            let monday = (t.local.date() + Duration::days(days_to_mon)).and_hms_opt(0, 0, 0).unwrap_or(t.local);
-            let secs = (monday - t.local).num_milliseconds() as f64 / 1000.0;
+        if r.weekends_off && matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
+            let days_to_mon = if local.weekday() == Weekday::Sat { 2 } else { 1 };
+            let monday = (local.date() + Duration::days(days_to_mon)).and_hms_opt(0, 0, 0).unwrap_or(local);
+            let secs = (monday - local).num_milliseconds() as f64 / 1000.0;
             return Some(secs.clamp(1.0, 3600.0));
         }
         if t.focus {
@@ -404,8 +411,11 @@ impl Scheduler {
         if left <= hot_window {
             return Some(1.0);
         }
-        // Stay <= half of `natural_reset` (and <= 30 s) so any natural break is always observed before input resumes.
-        let cap = if r.natural_reset > 0.0 { (r.natural_reset * 0.5).clamp(1.0, 30.0) } else { 30.0 };
+        // Cap to 30 s, and tighten near an approaching natural-reset boundary so 5-min idle breaks are observed promptly.
+        let mut cap = if r.natural_reset > 0.0 { (r.natural_reset * 0.5).clamp(1.0, 30.0) } else { 30.0 };
+        if r.natural_reset > 0.0 && t.idle > 0.0 && t.idle < r.natural_reset {
+            cap = cap.min((r.natural_reset - t.idle).max(1.0));
+        }
         Some((left - hot_window).clamp(1.0, cap))
     }
 
@@ -1311,5 +1321,20 @@ mod tests {
         assert_eq!(act, Action::None);
         assert_eq!(s.running(), None);
         assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn next_tick_secs_at_uses_fresh_local_and_tightens_for_natural_reset() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        let _ = s.pause_for(t0, 60);
+        // 50 min later, fresh `now_local` schedules 600 s instead of a stale 3600 s from `last.local`.
+        assert_eq!(s.next_tick_secs_at(&r, Some(t0 + Duration::minutes(50))), Some(600.0));
+        s.resume();
+        // With 295 s of HID idle toward a 300 s natural_reset, next tick tightens to 5 s instead of 30 s.
+        let _ = s.tick(&r, make_tick(1.0, t0 + Duration::seconds(1), false, 295.0));
+        assert_eq!(s.next_tick_secs_at(&r, Some(t0 + Duration::seconds(1))), Some(5.0));
     }
 }

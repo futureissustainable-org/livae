@@ -1146,6 +1146,7 @@ pub fn show() {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
+    crate::app::schedule_housekeeping();
 }
 
 /// Lays out one pane top-down: rows of a label, its controls on the right edge, and an optional help line under

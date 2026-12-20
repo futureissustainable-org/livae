@@ -59,7 +59,7 @@ fn hotkey(text: &str) -> Option<HotKey> {
     Some(HotKey::new(Some(mods), code))
 }
 
-type MarkState = (bool, Option<[u8; 3]>, bool, String);
+type MarkState = (bool, Option<[u8; 3]>, bool, String, u64, u64);
 
 struct Shortcuts {
     manager: GlobalHotKeyManager,
@@ -225,7 +225,8 @@ fn paint_mark(s: &Shortcuts) {
         Some(need) => format!("Livae: {}", need.text()),
         None => "Livae".to_string(),
     };
-    let state = (done, dot, paused, tip);
+    let bounds = button.bounds().size;
+    let state = (done, dot, paused, tip, bounds.width.to_bits(), bounds.height.to_bits());
     if s.last_mark.borrow().as_ref() == Some(&state) {
         return;
     }
@@ -878,7 +879,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
 
 /// Adaptive housekeeping timer: 5 s only while retrying a contended shortcut or while Settings/Welcome is open
 /// (so permission grants turn green promptly); 30 s with 10 s coalescing tolerance when idle (120/hr vs 720/hr).
-fn schedule_housekeeping() {
+pub(crate) fn schedule_housekeeping() {
     let busy = SHORTCUTS.with(|c| c.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| !s.pending.is_empty())))
         || crate::settings::visible()
         || crate::welcome::visible();

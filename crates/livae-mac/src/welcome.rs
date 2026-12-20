@@ -136,6 +136,7 @@ pub fn show() {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
+    crate::app::schedule_housekeeping();
 }
 
 fn build(mtm: MainThreadMarker) {

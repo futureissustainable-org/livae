@@ -498,11 +498,69 @@ impl Face {
 }
 
 /// The card's four text styles (the system's limit for one screen): the clock, the 14 pt line and times, the calm
-/// sentence, and the buttons.
-const CLOCK: Style = Style::new(56.0, Weight::Medium, 64.0);
+/// sentence, and the buttons. Tabular figures on the live clock keep hours and colon steady as minutes tick.
+const CLOCK: Style = Style::new(56.0, Weight::Medium, 64.0).figures();
 const LABEL: Style = Style::new(14.0, Weight::Regular, 20.0);
 const PROMPT: Style = Style::new(16.0, Weight::Regular, 24.0);
 const BUTTON: Style = Style::new(14.0, Weight::Medium, 20.0);
+
+/// Duration a keyboard-armed "Sleep now" ("Press again") stays live before auto-disarming.
+pub const ARM_WINDOW_MS: i64 = 3_000;
+/// Brief settle window after the popup opens so an in-flight keystroke cannot arm sleep.
+pub const OPEN_GRACE_MS: i64 = 500;
+
+/// Outcome of a keyboard activation targeting `Press::SleepNow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepKey {
+    /// Within open grace period: ignore the keystroke.
+    Ignored,
+    /// First deliberate Enter/Space on focused SleepNow: show "Press again" for 3 s.
+    Armed,
+    /// Second deliberate press within `ARM_WINDOW_MS` with no intervening keys: run `System::Sleep`.
+    Confirmed,
+}
+
+/// Anti-accidental-sleep keyboard arming state shared across macOS and Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArmGuard {
+    opened_ms: Option<i64>,
+    armed_at_ms: Option<i64>,
+}
+
+impl ArmGuard {
+    pub fn opened(&mut self, now_ms: i64) {
+        self.opened_ms = Some(now_ms);
+        self.armed_at_ms = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.opened_ms = None;
+        self.armed_at_ms = None;
+    }
+
+    pub fn is_armed(&self, now_ms: i64) -> bool {
+        self.armed_at_ms.is_some_and(|t| now_ms >= t && now_ms - t < ARM_WINDOW_MS)
+    }
+
+    /// Clear armed state (called on any non-activation key, hover away, focus move, or 3 s timeout).
+    /// Returns `true` if the guard was armed and the UI should repaint "Sleep now".
+    pub fn disarm(&mut self) -> bool {
+        self.armed_at_ms.take().is_some()
+    }
+
+    pub fn activate_sleep(&mut self, now_ms: i64) -> SleepKey {
+        if self.opened_ms.is_some_and(|t| now_ms >= t && now_ms - t < OPEN_GRACE_MS) {
+            return SleepKey::Ignored;
+        }
+        if self.is_armed(now_ms) {
+            self.armed_at_ms = None;
+            SleepKey::Confirmed
+        } else {
+            self.armed_at_ms = Some(now_ms);
+            SleepKey::Armed
+        }
+    }
+}
 
 /// Keyboard Tab stops across the Sleep Nudge footer.
 pub fn stops() -> [Action; 3] {
@@ -514,7 +572,7 @@ pub fn tab(current: Option<Action>, back: bool) -> Action {
     let all = stops();
     match current.and_then(|a| all.iter().position(|x| *x == a)) {
         Some(i) => all[if back { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() }],
-        None => if back { all[all.len() - 1] } else { all[1] },
+        None => if back { all[all.len() - 1] } else { all[0] },
     }
 }
 
@@ -693,6 +751,9 @@ mod tests {
                             // Nothing under 14 pt, so secondary text is always allowed; no dimmed text anywhere.
                             Item::Text { text, w, size, weight, color, tabular, caps, .. } => {
                                 assert!(*size >= 14.0 && color.a == 1.0, "{text:?}");
+                                if (*size - CLOCK.size).abs() < 0.5 {
+                                    assert!(*tabular, "live clock must use tabular figures so minutes never shift horizontally");
+                                }
                                 assert!(metrics::width(text, *size, *weight, *tabular, *caps) <= *w, "{text:?} is cut at {after} +{mins}");
                             }
                             // Every drawn mark stays inside the card.
@@ -717,6 +778,30 @@ mod tests {
         assert_eq!(said(20, 23, 45), "45 min past bedtime");
         assert_eq!(said(21, 0, 0), "1 h past bedtime");
         assert_eq!(said(21, 1, 15), "2 h 15 min past bedtime");
+    }
+
+    #[test]
+    fn arm_guard_blocks_mid_sentence_typing_and_expires_after_three_seconds() {
+        let mut g = ArmGuard::default();
+        g.opened(1_000);
+        // Enter arriving inside the 500 ms open grace period is ignored.
+        assert_eq!(g.activate_sleep(1_200), SleepKey::Ignored);
+        assert!(!g.is_armed(1_200));
+        // First deliberate Enter arms.
+        assert_eq!(g.activate_sleep(2_000), SleepKey::Armed);
+        assert!(g.is_armed(2_000));
+        // Any intervening keystroke (e.g. typing a word or unfocused Space) disarms immediately.
+        assert!(g.disarm());
+        assert!(!g.is_armed(2_100));
+        assert_eq!(g.activate_sleep(2_200), SleepKey::Armed);
+        // Waiting past ARM_WINDOW_MS (3 s) expires the arm rather than confirming.
+        assert!(!g.is_armed(2_200 + ARM_WINDOW_MS));
+        assert_eq!(g.activate_sleep(2_200 + ARM_WINDOW_MS), SleepKey::Armed);
+        // Second immediate Enter with no intervening keystroke confirms.
+        assert_eq!(g.activate_sleep(2_200 + ARM_WINDOW_MS + 400), SleepKey::Confirmed);
+        assert!(!g.is_armed(2_200 + ARM_WINDOW_MS + 400));
+        // Tab from unfocused starts at the leftmost control ("Off tonight").
+        assert_eq!(tab(None, false), Action::Sleep(Press::DismissTonight));
     }
 
     /// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored sleep_proof`: renders five Sleep Nudge states

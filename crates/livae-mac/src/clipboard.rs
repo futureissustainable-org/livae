@@ -359,13 +359,14 @@ fn is_ignored_bundle(bundle: &str) -> bool {
 }
 
 impl Clipboard {
-    /// Adaptive pasteboard poll interval: 0/hr in test mode, paused, or away; 0.5 s right after activity,
-    /// backing off to 2.0 s after 10 s idle and 5.0 s (with 1.5 s timer coalescing tolerance) after 45 s idle.
+    /// Adaptive pasteboard poll interval: 0/hr in test mode, paused, or away; stays at 0.5 s while the user
+    /// is actively typing or clicking (so rapid same-app copies never drop), backing off to 2.0 s after 10 s
+    /// of input idle and 5.0 s (with 1.5 s timer coalescing tolerance) after 45 s of input idle.
     fn desired_interval(&self) -> Option<f64> {
         if crate::app::test_mode() || PAUSED.with(|p| p.get()) || AWAY.with(|a| a.get()) {
             return None;
         }
-        let idle = self.last_activity.elapsed().as_secs_f64();
+        let idle = self.last_activity.elapsed().as_secs_f64().min(crate::breaks::idle_seconds());
         Some(if idle < 10.0 {
             0.5
         } else if idle < 45.0 {

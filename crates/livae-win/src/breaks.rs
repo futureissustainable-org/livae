@@ -229,8 +229,9 @@ pub fn settings_changed() {
 /// Dynamic interval in ms until the next breaks tick, or `None` when disabled/away (0 wakeups/hr).
 pub fn next_tick_ms() -> Option<u32> {
     let r = rules();
+    let (_, local) = breaks::clock();
     with(|st| {
-        let secs = st.scheduler.next_tick_secs(&r)?;
+        let secs = st.scheduler.next_tick_secs_at(&r, Some(local))?;
         st.expected_s = secs;
         Some((secs * 1000.0).round().clamp(1000.0, 3_600_000.0) as u32)
     })
@@ -380,7 +381,19 @@ fn switch_to_timed() {
     }
 }
 
+fn notify_away_change(was_away: bool) {
+    tick();
+    let now_away = is_away();
+    if now_away != was_away {
+        if !now_away {
+            crate::sleep::check();
+        }
+        app::reschedule_sleep();
+    }
+}
+
 pub fn set_locked(on: bool) {
+    let was_away = is_away();
     let changed = with(|st| {
         let old = st.away.locked;
         st.away.locked = on;
@@ -388,11 +401,12 @@ pub fn set_locked(on: bool) {
     })
     .unwrap_or(false);
     if changed {
-        tick();
+        notify_away_change(was_away);
     }
 }
 
 pub fn set_asleep(on: bool) {
+    let was_away = is_away();
     let changed = with(|st| {
         let old = st.away.asleep;
         st.away.asleep = on;
@@ -400,11 +414,12 @@ pub fn set_asleep(on: bool) {
     })
     .unwrap_or(false);
     if changed {
-        tick();
+        notify_away_change(was_away);
     }
 }
 
 pub fn set_displays_off(off: bool) {
+    let was_away = is_away();
     let changed = with(|st| {
         let old = st.away.displays_off;
         st.away.displays_off = off;
@@ -412,7 +427,7 @@ pub fn set_displays_off(off: bool) {
     })
     .unwrap_or(false);
     if changed {
-        tick();
+        notify_away_change(was_away);
     }
 }
 

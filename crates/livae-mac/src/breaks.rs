@@ -148,6 +148,11 @@ fn set_away(f: impl FnOnce(&mut Away)) {
         // Immediately tick so any active break/camera shuts down BEFORE sleep suspends timers,
         // and timers re-arm immediately on unlock/wake without waiting.
         tick();
+        if now_away {
+            crate::sleep::reschedule();
+        } else {
+            crate::sleep::check();
+        }
     }
 }
 
@@ -368,7 +373,8 @@ pub fn reschedule() {
         if let Some(old) = st.timer.take() {
             old.invalidate();
         }
-        let Some(delay) = st.scheduler.next_tick_secs(&r) else {
+        let (_, local) = breaks::clock();
+        let Some(delay) = st.scheduler.next_tick_secs_at(&r, Some(local)) else {
             return;
         };
         st.expected_s = delay;

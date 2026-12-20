@@ -70,7 +70,7 @@ fn refresh() {
 
 /// Something of Livae's is open that a restart would close.
 fn busy() -> bool {
-    journal::showing() || breaks::on_screen() || launcher::showing() || clipboard::showing()
+    journal::showing() || breaks::on_screen() || crate::sleep::showing() || launcher::showing() || clipboard::showing()
 }
 
 fn settle() {
