@@ -187,6 +187,11 @@ pub enum Item {
     Lane { x: f32, y: f32, w: f32, h: f32 },
     /// A group's hairline, fading right (`paint::HAIRLINE_STOPS`).
     Hairline { x: f32, y: f32, w: f32 },
+    /// A soft radial glow centred at `(cx, cy)` with radius `r`, fading smoothly from `color` to transparent.
+    Glow { cx: f32, cy: f32, r: f32, color: Color },
+    /// A circular stroke arc centred at `(cx, cy)` with radius `r`, starting at `start_deg` (0° = +x, clockwise in
+    /// y-down screen space) and sweeping `sweep_deg` degrees, with round caps.
+    Arc { cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, width: f32, color: Color },
 }
 
 /// Something a press can do.
@@ -229,6 +234,8 @@ pub enum Action {
     Answer(usize),
     /// The evening journal's own face (`note`).
     Note(note::Press),
+    /// The late-evening sleep nudge (`crate::sleep`).
+    Sleep(crate::sleep::Press),
 }
 
 /// A place that can be pressed; later ones lie on top.
@@ -258,13 +265,14 @@ impl Item {
             Item::Line { x1, y1, x2, y2, .. } => (*x1, *y1, *x2, *y2) = (*x1 + dx, *y1 + dy, *x2 + dx, *y2 + dy),
             Item::Curve { from, c1, c2, to, .. } => [from, c1, c2, to].into_iter().for_each(shift),
             Item::Triangle { a, b, c, .. } => [a, b, c].into_iter().for_each(shift),
+            Item::Glow { cx, cy, .. } | Item::Arc { cx, cy, .. } => (*cx, *cy) = (*cx + dx, *cy + dy),
         }
         self
     }
 }
 
 impl Scene {
-    pub(in crate::games) fn new(w: f32, h: f32) -> Self {
+    pub(crate) fn new(w: f32, h: f32) -> Self {
         Self { w, h, items: Vec::new(), hits: Vec::new() }
     }
 
@@ -283,37 +291,50 @@ impl Scene {
         self.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect()
     }
 
-    pub(in crate::games) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+    pub(crate) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
         self.items.push(Item::Fill { x, y, w, h, radius, color });
     }
 
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    pub(in crate::games) fn stroke(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: Color) {
+    pub(crate) fn stroke(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: Color) {
         self.items.push(Item::Stroke { x, y, w, h, radius, width, color });
     }
 
-    pub(in crate::games) fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
+    pub(crate) fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
         self.items.push(Item::Line { x1, y1, x2, y2, width, color });
     }
 
-    fn icon(&mut self, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
+    pub(crate) fn icon(&mut self, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
         self.items.push(Item::Icon { icon, x, y, size, color });
     }
 
-    fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
+    pub(crate) fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
         self.hits.push(Hit { x, y, w, h, action });
+    }
+
+    pub(crate) fn glow_radial(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        self.items.push(Item::Glow { cx, cy, r, color });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn arc(&mut self, cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, width: f32, color: Color) {
+        self.items.push(Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color });
+    }
+
+    pub(crate) fn hairline(&mut self, x: f32, y: f32, w: f32) {
+        self.items.push(Item::Hairline { x, y, w });
     }
 
     /// One line of text in a box.
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    pub(in crate::games) fn text(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
+    pub(crate) fn text(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
         let Style { size, weight, tabular, caps, .. } = style;
         self.items.push(Item::Text { x, y, w, h, text: text.into(), size, weight, color, align, wrap: false, line: 0.0, tabular, caps });
     }
 
     /// Wrapped text from the box's top.
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    pub(in crate::games) fn paragraph(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
+    pub(crate) fn paragraph(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
         let Style { size, weight, line, .. } = style;
         self.items.push(Item::Text { x, y, w, h, text: text.into(), size, weight, color, align, wrap: true, line, tabular: false, caps: false });
     }
@@ -334,7 +355,7 @@ impl Scene {
     }
 
     /// The outline a control gets while the keyboard is on it: 1 pt of the focus grey, 3 pt outside.
-    fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    pub(crate) fn ring(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
         self.stroke(x - 3.0, y - 3.0, w + 6.0, h + 6.0, radius + 3.0, 1.0, Color::rgb(dark::FOCUS));
     }
 
@@ -360,15 +381,15 @@ pub struct Style {
 }
 
 impl Style {
-    pub(in crate::games) const fn new(size: f32, weight: Weight, line: f32) -> Self {
+    pub(crate) const fn new(size: f32, weight: Weight, line: f32) -> Self {
         Self { size, weight, line, tabular: false, caps: false }
     }
 
-    pub(in crate::games) const fn figures(self) -> Self {
+    pub(crate) const fn figures(self) -> Self {
         Self { tabular: true, ..self }
     }
 
-    pub(in crate::games) fn width(self, text: &str) -> f32 {
+    pub(crate) fn width(self, text: &str) -> f32 {
         metrics::width(text, self.size, self.weight, self.tabular, self.caps)
     }
 }

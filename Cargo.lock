@@ -637,7 +637,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "livae-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "livae-mac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "livae-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "global-hotkey",

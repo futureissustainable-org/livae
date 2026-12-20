@@ -1,6 +1,7 @@
 //! The clipboard history model shared by both systems: what a copied item is, the order it is kept in, and how
 //! the list is saved (`clipboard.json`, images as PNG files in `clips/`). The format is the Mac's, field for field.
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -180,17 +181,20 @@ impl History {
             v.sort_by_key(|&i| !self.clips[i].pinned);
             return v;
         }
-        let keys: Vec<String> = self.clips.iter().map(search_key).collect();
+        let keys: Vec<Cow<'_, str>> = self.clips.iter().map(search_key).collect();
         self.search.borrow_mut().rank(q, &keys, |_| 0)
     }
 }
 
 /// What the search looks at: the text, a file's name, or "image" and the app for pictures.
-fn search_key(c: &Clip) -> String {
+fn search_key(c: &Clip) -> Cow<'_, str> {
     match c.kind {
-        Kind::Image => format!("image {}", c.app),
-        Kind::File => c.text.lines().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p)).collect::<Vec<_>>().join(" "),
-        _ => c.text.chars().take(500).collect(),
+        Kind::Image => Cow::Owned(format!("image {}", c.app)),
+        Kind::File => Cow::Owned(c.text.lines().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p)).collect::<Vec<_>>().join(" ")),
+        _ => match c.text.char_indices().nth(500) {
+            Some((end, _)) => Cow::Borrowed(&c.text[..end]),
+            None => Cow::Borrowed(&c.text),
+        },
     }
 }
 
@@ -208,7 +212,13 @@ pub fn load(path: &Path) -> Vec<Clip> {
         }
     };
     // A byte-order mark (a file written by Windows PowerShell) is not part of the JSON.
-    match serde_json::from_str::<Vec<serde_json::Value>>(text.trim_start_matches('\u{feff}')) {
+    let trimmed = text.trim_start_matches('\u{feff}');
+    // Fast path: deserialize directly into `Vec<Clip>` without building an intermediate JSON DOM.
+    if let Ok(clips) = serde_json::from_str::<Vec<Clip>>(trimmed) {
+        return clips;
+    }
+    // Fallback: tolerate individual items written by a newer build (e.g. an unknown `Kind`).
+    match serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
         Ok(items) => items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
         Err(_) => {
             let _ = aside();

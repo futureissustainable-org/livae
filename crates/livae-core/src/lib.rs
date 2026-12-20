@@ -24,6 +24,7 @@ pub mod rows;
 pub mod search;
 pub mod settings;
 pub mod shortcut;
+pub mod sleep;
 pub mod snippets;
 pub mod sound;
 pub mod system_settings;

@@ -5,8 +5,15 @@ use std::cell::OnceCell;
 
 use livae_core::games::view::{Align, Color, Item, Scene, Weight};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_BEZIER_SEGMENT};
-use windows::Win32::Graphics::Direct2D::{ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_CAP_STYLE_ROUND, D2D1_STROKE_STYLE_PROPERTIES};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_GRADIENT_STOP, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout, IDWriteTextLayout1, IDWriteTypography, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
@@ -137,6 +144,54 @@ pub fn draw(c: &mut Canvas, scene: &Scene, dx: f32, dy: f32, zoom: f32) {
             Item::Icon { icon, x, y, size, color } => c.icon(*icon, size * z, dx + x * z, dy + y * z, rgba(*color)),
             Item::Lane { x, y, w, h } => c.lane(dx + x * z, dy + y * z, w * z, h * z, h * z),
             Item::Hairline { x, y, w } => c.hairline(dx + x * z, dy + y * z, w * z),
+            Item::Glow { cx, cy, r, color: col } => {
+                let Rgba(cr, cg, cb, ca) = rgba(*col);
+                let stops = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca } },
+                    D2D1_GRADIENT_STOP { position: 0.40, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca * 0.42 } },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: 0.0 } },
+                ];
+                let center = at(*cx, *cy);
+                let rad = r * z;
+                unsafe {
+                    if let Ok(coll) = c.t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center,
+                            gradientOriginOffset: Vector2::new(0.0, 0.0),
+                            radiusX: rad,
+                            radiusY: rad,
+                        };
+                        if let Ok(b) = c.t.CreateRadialGradientBrush(&props, None, &coll) {
+                            c.t.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b);
+                        }
+                    }
+                }
+            }
+            Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color: col } => {
+                let sr = start_deg.to_radians();
+                let er = (start_deg + sweep_deg).to_radians();
+                let start = at(cx + r * sr.cos(), cy + r * sr.sin());
+                let end = at(cx + r * er.cos(), cy + r * er.sin());
+                let rad = r * z;
+                let geometry = path(|sink| unsafe {
+                    sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: end,
+                        size: D2D_SIZE_F { width: rad, height: rad },
+                        rotationAngle: 0.0,
+                        sweepDirection: if *sweep_deg >= 0.0 {
+                            D2D1_SWEEP_DIRECTION_CLOCKWISE
+                        } else {
+                            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                        },
+                        arcSize: if sweep_deg.abs() > 180.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                });
+                if let (Some(g), Some(b)) = (geometry, brush(c, *col)) {
+                    unsafe { c.t.DrawGeometry(&g, &b, width * z, round_ends().as_ref()) };
+                }
+            }
         }
     }
 }

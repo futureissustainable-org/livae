@@ -4,6 +4,9 @@
 //! Operates strictly in RAM on the live webcam frame and 478 MediaPipe landmarks already
 //! computed for gaze detection; zero extra models and zero retained frames.
 
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
 use crate::gaze::FaceMeshFrame;
 
 /// Downscaled monochrome silhouette texture size (`160x120` = 19.2 KB).
@@ -251,14 +254,11 @@ impl RangefinderSmoother {
         }
 
         // Positive `head_yaw_deg` is user turning right, which moves the nose toward `+x` in the mirrored view.
-        let yr = self.smooth_yaw.to_radians();
-        let pr = self.smooth_pitch.to_radians();
-        let rr = (-self.smooth_roll).to_radians();
+        let (sr, cr) = (-self.smooth_roll).to_radians().sin_cos();
+        let (sp, cp) = self.smooth_pitch.to_radians().sin_cos();
+        let (sy, cy) = self.smooth_yaw.to_radians().sin_cos();
         let triad_len = 24.0 * scale_ui;
         let project_axis = |v: [f32; 3]| -> [f32; 2] {
-            let (sr, cr) = rr.sin_cos();
-            let (sp, cp) = pr.sin_cos();
-            let (sy, cy) = yr.sin_cos();
             let x1 = v[0] * cr - v[1] * sr;
             let y1 = v[0] * sr + v[1] * cr;
             let z1 = v[2];
@@ -354,6 +354,33 @@ pub fn is_valid_mesh(m: &FaceMeshFrame) -> bool {
     poly_area >= 40.0 && center_in_frame && in_frame_verts >= 12
 }
 
+struct LumaScratch {
+    luma: Vec<f32>,
+    low: Vec<f32>,
+    mask: Vec<f32>,
+    tmp: Vec<f32>,
+    row_sum: Vec<u32>,
+    row_cnt: Vec<u32>,
+}
+
+impl LumaScratch {
+    fn new() -> Self {
+        let n = LUMA_W * LUMA_H;
+        Self {
+            luma: vec![0.0; n],
+            low: vec![0.0; n],
+            mask: vec![0.0; n],
+            tmp: vec![0.0; n],
+            row_sum: vec![0; LUMA_W],
+            row_cnt: vec![0; LUMA_W],
+        }
+    }
+}
+
+thread_local! {
+    static LUMA_SCRATCH: RefCell<LumaScratch> = RefCell::new(LumaScratch::new());
+}
+
 /// Build a downscaled, softly blurred, tightly face-masked monochrome portrait (`160x120`) in ~0.25 ms.
 /// Strictly requires valid non-degenerate face geometry: when no face is locked, returns pure black (zero room pixels).
 /// Pixels outside the feathered face silhouette are exact zero.
@@ -364,109 +391,201 @@ pub fn build_rangefinder_luma(rgb: &[u8], w: usize, h: usize, mesh: Option<&Face
     if w < 16 || h < 16 || rgb.len() < w * h * 3 {
         return vec![0u8; LUMA_W * LUMA_H];
     }
-    let mut luma = vec![0.0f32; LUMA_W * LUMA_H];
-    for dy in 0..LUMA_H {
-        let sy0 = (dy * h) / LUMA_H;
-        let sy1 = (((dy + 1) * h) / LUMA_H).max(sy0 + 1).min(h);
-        for dx in 0..LUMA_W {
+
+    LUMA_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let LumaScratch { luma, low, mask, tmp, row_sum, row_cnt } = &mut *s;
+
+        // 1. Compute face + neck feather mask first so degenerate/empty masks early-exit
+        // before touching the RGB frame, and we know the exact active row span.
+        let sx = LUMA_W as f32 / m.frame_w as f32;
+        let sy = LUMA_H as f32 / m.frame_h as f32;
+        let chin = [m.landmarks[152][0] * sx, m.landmarks[152][1] * sy];
+        let forehead = [m.landmarks[10][0] * sx, m.landmarks[10][1] * sy];
+        let up = [forehead[0] - chin[0], forehead[1] - chin[1]];
+        let fh = up[0].hypot(up[1]);
+        let up_u = [up[0] / fh, up[1] / fh];
+        let right_u = [-up_u[1], up_u[0]];
+        let fw = ((m.landmarks[454][0] - m.landmarks[234][0]) * sx)
+            .hypot((m.landmarks[454][1] - m.landmarks[234][1]) * sy);
+
+        let mut poly = [[0.0f32; 2]; 36];
+        let mut center = [0.0f32; 2];
+        for (i, &idx) in FACE_OVAL.iter().enumerate() {
+            let p = m.landmarks[idx as usize];
+            poly[i] = [p[0] * sx, p[1] * sy];
+            center[0] += poly[i][0];
+            center[1] += poly[i][1];
+        }
+        center[0] /= 36.0;
+        center[1] /= 36.0;
+
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &mut poly {
+            let vx = p[0] - center[0];
+            let vy = p[1] - center[1];
+            let along_up = vx * up_u[0] + vy * up_u[1];
+            let along_r = vx * right_u[0] + vy * right_u[1];
+            let (sr, su) = if along_up > 0.0 {
+                (1.08, 1.05 + 0.28 * (along_up / (fh * 0.52)))
+            } else {
+                (1.02, 1.03)
+            };
+            p[0] = center[0] + right_u[0] * (along_r * sr) + up_u[0] * (along_up * su);
+            p[1] = center[1] + right_u[1] * (along_r * sr) + up_u[1] * (along_up * su);
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+
+        // Precompute polygon edge slopes once so inside tests use zero divisions per pixel.
+        let mut edges = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 36];
+        let mut j = 35usize;
+        for i in 0..36 {
+            let (xi, yi) = (poly[i][0], poly[i][1]);
+            let (xj, yj) = (poly[j][0], poly[j][1]);
+            edges[i] = (xi, yi, yj, (xj - xi) / ((yj - yi) + 1e-6));
+            j = i;
+        }
+
+        let neck_cx = chin[0] - up_u[0] * fh * 0.28;
+        let neck_cy = chin[1] - up_u[1] * fh * 0.28;
+        let inv_rx_n = 1.0 / (fw * 0.48);
+        let inv_ry_n = 1.0 / (fh * 0.50);
+
+        let mut inside_pixels = 0usize;
+        for py in 0..LUMA_H {
+            let fy = py as f32 + 0.5;
+            let row = &mut mask[py * LUMA_W..(py + 1) * LUMA_W];
+            let in_poly_y = fy >= min_y && fy <= max_y;
+            let below = ((fy - (center[1] + fh * 0.12)) / (fh * 0.24)).clamp(0.0, 1.0);
+            let neck_scale = 0.52 * below;
+            let neck_active = neck_scale > 0.03;
+            let max_d2 = if neck_active { -2.0 * (0.03 / neck_scale).ln() } else { -1.0 };
+            let dy = (fy - neck_cy) * inv_ry_n;
+            let dy2 = dy * dy;
+            let neck_row_possible = neck_active && dy2 < max_d2;
+
+            if !in_poly_y && !neck_row_possible {
+                row.fill(0.0);
+                continue;
+            }
+            for (px, dst) in row.iter_mut().enumerate() {
+                let fx = px as f32 + 0.5;
+                let inside = in_poly_y && fx >= min_x && fx <= max_x && point_in_edges(fx, fy, &edges);
+                if inside {
+                    inside_pixels += 1;
+                    *dst = 1.0;
+                    continue;
+                }
+                if neck_row_possible {
+                    let dx = (fx - neck_cx) * inv_rx_n;
+                    let d2 = dx * dx + dy2;
+                    if d2 < max_d2 {
+                        let neck = (-0.5 * d2).exp() * neck_scale;
+                        *dst = if neck > 0.03 { neck } else { 0.0 };
+                        continue;
+                    }
+                }
+                *dst = 0.0;
+            }
+        }
+        if inside_pixels < 16 {
+            return vec![0u8; LUMA_W * LUMA_H];
+        }
+        blur_separable(mask, tmp, LUMA_W, LUMA_H, 4);
+
+        // Find active row span where mask > 0.008; pad by 12 rows (2*2 + 4*2 tap radius)
+        // so downsampling and blurring luma only processes rows that can affect masked output.
+        let mut active_y0 = LUMA_H;
+        let mut active_y1 = 0usize;
+        for py in 0..LUMA_H {
+            if mask[py * LUMA_W..(py + 1) * LUMA_W].iter().any(|&v| v > 0.008) {
+                active_y0 = active_y0.min(py);
+                active_y1 = py + 1;
+            }
+        }
+        if active_y0 >= active_y1 {
+            return vec![0u8; LUMA_W * LUMA_H];
+        }
+        let y0 = active_y0.saturating_sub(12);
+        let y1 = (active_y1 + 12).min(LUMA_H);
+
+        // 2. Row-major integer downsample (306*R + 601*G + 117*B = 1024*Y) over active rows.
+        // Precompute source x ranges once.
+        let mut sx_bounds = [(0usize, 0usize); LUMA_W];
+        for (dx, slot) in sx_bounds.iter_mut().enumerate() {
             let sx0 = (dx * w) / LUMA_W;
             let sx1 = (((dx + 1) * w) / LUMA_W).max(sx0 + 1).min(w);
-            let mut sum = 0.0f32;
-            let mut cnt = 0.0f32;
+            *slot = (sx0, sx1);
+        }
+        for dy in y0..y1 {
+            let sy0 = (dy * h) / LUMA_H;
+            let sy1 = (((dy + 1) * h) / LUMA_H).max(sy0 + 1).min(h);
+            row_sum.fill(0);
+            row_cnt.fill(0);
             for sy in sy0..sy1 {
-                let row = sy * w * 3;
-                for sx in sx0..sx1 {
-                    let i = row + sx * 3;
-                    sum += 0.299 * rgb[i] as f32 + 0.587 * rgb[i + 1] as f32 + 0.114 * rgb[i + 2] as f32;
-                    cnt += 1.0;
+                let src_row = &rgb[sy * w * 3..(sy + 1) * w * 3];
+                for dx in 0..LUMA_W {
+                    let (sx0, sx1) = sx_bounds[dx];
+                    let mut sum = 0u32;
+                    for p in src_row[sx0 * 3..sx1 * 3].as_chunks::<3>().0 {
+                        sum += 306 * p[0] as u32 + 601 * p[1] as u32 + 117 * p[2] as u32;
+                    }
+                    row_sum[dx] += sum;
+                    row_cnt[dx] += (sx1 - sx0) as u32;
                 }
             }
-            luma[dy * LUMA_W + dx] = (sum / (cnt.max(1.0) * 255.0)).clamp(0.0, 1.0);
-        }
-    }
-
-    let mut tmp = vec![0.0f32; LUMA_W * LUMA_H];
-    blur_separable(&mut luma, &mut tmp, LUMA_W, LUMA_H, 2);
-
-    let mut low = luma.clone();
-    blur_separable(&mut low, &mut tmp, LUMA_W, LUMA_H, 4);
-    for (v, &l) in luma.iter_mut().zip(low.iter()) {
-        let sculpted = (*v + (*v - l) * 0.34).clamp(0.0, 1.0);
-        let c = ((sculpted - 0.05) / 0.86).clamp(0.0, 1.0);
-        *v = c.powf(1.22);
-    }
-
-    let mut mask = vec![0.0f32; LUMA_W * LUMA_H];
-    let sx = LUMA_W as f32 / m.frame_w as f32;
-    let sy = LUMA_H as f32 / m.frame_h as f32;
-    let chin = [m.landmarks[152][0] * sx, m.landmarks[152][1] * sy];
-    let forehead = [m.landmarks[10][0] * sx, m.landmarks[10][1] * sy];
-    let up = [forehead[0] - chin[0], forehead[1] - chin[1]];
-    let fh = up[0].hypot(up[1]);
-    let up_u = [up[0] / fh, up[1] / fh];
-    let right_u = [-up_u[1], up_u[0]];
-    let fw = ((m.landmarks[454][0] - m.landmarks[234][0]) * sx)
-        .hypot((m.landmarks[454][1] - m.landmarks[234][1]) * sy);
-
-    let mut poly = [[0.0f32; 2]; 36];
-    let mut center = [0.0f32; 2];
-    for (i, &idx) in FACE_OVAL.iter().enumerate() {
-        let p = m.landmarks[idx as usize];
-        poly[i] = [p[0] * sx, p[1] * sy];
-        center[0] += poly[i][0];
-        center[1] += poly[i][1];
-    }
-    center[0] /= 36.0;
-    center[1] /= 36.0;
-
-    for p in &mut poly {
-        let vx = p[0] - center[0];
-        let vy = p[1] - center[1];
-        let along_up = vx * up_u[0] + vy * up_u[1];
-        let along_r = vx * right_u[0] + vy * right_u[1];
-        let (sr, su) = if along_up > 0.0 {
-            (1.08, 1.05 + 0.28 * (along_up / (fh * 0.52)))
-        } else {
-            (1.02, 1.03)
-        };
-        p[0] = center[0] + right_u[0] * (along_r * sr) + up_u[0] * (along_up * su);
-        p[1] = center[1] + right_u[1] * (along_r * sr) + up_u[1] * (along_up * su);
-    }
-
-    let neck_cx = chin[0] - up_u[0] * fh * 0.28;
-    let neck_cy = chin[1] - up_u[1] * fh * 0.28;
-    let rx_n = fw * 0.48;
-    let ry_n = fh * 0.50;
-
-    let mut inside_pixels = 0usize;
-    for py in 0..LUMA_H {
-        let fy = py as f32 + 0.5;
-        let below = ((fy - (center[1] + fh * 0.12)) / (fh * 0.24)).clamp(0.0, 1.0);
-        for px in 0..LUMA_W {
-            let fx = px as f32 + 0.5;
-            let inside = point_in_poly(fx, fy, &poly);
-            if inside {
-                inside_pixels += 1;
+            let dst_row = &mut luma[dy * LUMA_W..(dy + 1) * LUMA_W];
+            for dx in 0..LUMA_W {
+                let denom = (row_cnt[dx].max(1) as f32) * (1024.0 * 255.0);
+                dst_row[dx] = (row_sum[dx] as f32 / denom).clamp(0.0, 1.0);
             }
-            let dx = (fx - neck_cx) / rx_n;
-            let dy = (fy - neck_cy) / ry_n;
-            let neck = (-0.5 * (dx * dx + dy * dy)).exp() * 0.52 * below;
-            mask[py * LUMA_W + px] = if inside { 1.0 } else if neck > 0.03 { neck } else { 0.0 };
         }
-    }
-    if inside_pixels < 16 {
-        return vec![0u8; LUMA_W * LUMA_H];
-    }
-    blur_separable(&mut mask, &mut tmp, LUMA_W, LUMA_H, 4);
 
-    let mut out = vec![0u8; LUMA_W * LUMA_H];
-    for ((dst, &lum), &m_val) in out.iter_mut().zip(luma.iter()).zip(mask.iter()) {
-        if m_val > 0.008 {
-            let v = (lum * m_val * 0.52).clamp(0.0, 1.0);
-            *dst = (v * 255.0) as u8;
+        // 3. Blur only the active row slice [y0..y1] (padding of 12 rows guarantees exact match
+        // inside [active_y0..active_y1]).
+        let band_h = y1 - y0;
+        let band_off = y0 * LUMA_W;
+        let band_len = band_h * LUMA_W;
+        blur_separable(&mut luma[band_off..band_off + band_len], &mut tmp[band_off..band_off + band_len], LUMA_W, band_h, 2);
+        low[band_off..band_off + band_len].copy_from_slice(&luma[band_off..band_off + band_len]);
+        blur_separable(&mut low[band_off..band_off + band_len], &mut tmp[band_off..band_off + band_len], LUMA_W, band_h, 4);
+
+        // 4. Sculpt, apply gamma curve, and composite strictly on masked pixels.
+        let mut out = vec![0u8; LUMA_W * LUMA_H];
+        let start = active_y0 * LUMA_W;
+        let end = active_y1 * LUMA_W;
+        for i in start..end {
+            let m_val = mask[i];
+            if m_val > 0.008 {
+                let v = luma[i];
+                let sculpted = (v + (v - low[i]) * 0.34).clamp(0.0, 1.0);
+                let c = ((sculpted - 0.05) / 0.86).clamp(0.0, 1.0);
+                let curved = c.powf(1.22);
+                let lum = (curved * m_val * 0.52).clamp(0.0, 1.0);
+                out[i] = (lum * 255.0) as u8;
+            }
         }
-    }
-    out
+        out
+    })
+}
+
+fn bgra_lut() -> &'static [[u8; 4]; 256] {
+    static LUT: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [[0u8; 4]; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let v = i as f32 / 255.0;
+            let r = (v * 0.93 * 255.0).clamp(0.0, 255.0) as u8;
+            let g = (v * 0.96 * 255.0).clamp(0.0, 255.0) as u8;
+            let b = (v * 1.05 * 255.0).clamp(0.0, 255.0) as u8;
+            *slot = [b, g, r, 255];
+        }
+        t
+    })
 }
 
 /// Convert an unmirrored `LUMA_W * LUMA_H` luma buffer into horizontally mirrored cool-silver premultiplied BGRA
@@ -477,60 +596,77 @@ pub fn luma_to_mirrored_bgra(luma: &[u8], out_bgra: &mut Vec<u8>) {
         out_bgra.fill(0);
         return;
     }
+    let lut = bgra_lut();
     for y in 0..LUMA_H {
-        let row = y * LUMA_W;
-        for x in 0..LUMA_W {
-            let v = luma[row + (LUMA_W - 1 - x)] as f32 / 255.0;
-            let r = (v * 0.93 * 255.0).clamp(0.0, 255.0) as u8;
-            let g = (v * 0.96 * 255.0).clamp(0.0, 255.0) as u8;
-            let b = (v * 1.05 * 255.0).clamp(0.0, 255.0) as u8;
-            let dst = (row + x) * 4;
-            out_bgra[dst] = b;
-            out_bgra[dst + 1] = g;
-            out_bgra[dst + 2] = r;
-            out_bgra[dst + 3] = 255;
+        let src_row = &luma[y * LUMA_W..(y + 1) * LUMA_W];
+        let dst_row = &mut out_bgra[y * LUMA_W * 4..(y + 1) * LUMA_W * 4];
+        for (dst_px, &v) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.iter().rev()) {
+            dst_px.copy_from_slice(&lut[v as usize]);
         }
     }
 }
 
-fn point_in_poly(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
+#[inline]
+fn point_in_edges(x: f32, y: f32, edges: &[(f32, f32, f32, f32); 36]) -> bool {
     let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        let hit = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-6) + xi);
-        if hit {
+    for &(xi, yi, yj, slope) in edges {
+        if ((yi > y) != (yj > y)) && (x < (y - yi) * slope + xi) {
             inside = !inside;
         }
-        j = i;
     }
     inside
 }
 
 fn blur_separable(buf: &mut [f32], tmp: &mut [f32], w: usize, h: usize, passes: usize) {
+    if w < 5 || h < 5 {
+        for _ in 0..passes {
+            for y in 0..h {
+                let row = &buf[y * w..(y + 1) * w];
+                let dst = &mut tmp[y * w..(y + 1) * w];
+                for x in 0..w {
+                    let xm2 = x.saturating_sub(2);
+                    let xm1 = x.saturating_sub(1);
+                    let xp1 = (x + 1).min(w - 1);
+                    let xp2 = (x + 2).min(w - 1);
+                    dst[x] = (row[xm2] + 4.0 * row[xm1] + 6.0 * row[x] + 4.0 * row[xp1] + row[xp2]) * 0.0625;
+                }
+            }
+            for y in 0..h {
+                let ym2 = y.saturating_sub(2) * w;
+                let ym1 = y.saturating_sub(1) * w;
+                let y0 = y * w;
+                let yp1 = (y + 1).min(h - 1) * w;
+                let yp2 = (y + 2).min(h - 1) * w;
+                for x in 0..w {
+                    buf[y0 + x] =
+                        (tmp[ym2 + x] + 4.0 * tmp[ym1 + x] + 6.0 * tmp[y0 + x] + 4.0 * tmp[yp1 + x] + tmp[yp2 + x]) * 0.0625;
+                }
+            }
+        }
+        return;
+    }
+
     for _ in 0..passes {
         for y in 0..h {
             let row = &buf[y * w..(y + 1) * w];
             let dst = &mut tmp[y * w..(y + 1) * w];
-            for x in 0..w {
-                let xm2 = x.saturating_sub(2);
-                let xm1 = x.saturating_sub(1);
-                let xp1 = (x + 1).min(w - 1);
-                let xp2 = (x + 2).min(w - 1);
-                dst[x] = (row[xm2] + 4.0 * row[xm1] + 6.0 * row[x] + 4.0 * row[xp1] + row[xp2]) * 0.0625;
+            dst[0] = (row[0] + 4.0 * row[0] + 6.0 * row[0] + 4.0 * row[1] + row[2]) * 0.0625;
+            dst[1] = (row[0] + 4.0 * row[0] + 6.0 * row[1] + 4.0 * row[2] + row[3]) * 0.0625;
+            for x in 2..w - 2 {
+                dst[x] = (row[x - 2] + 4.0 * row[x - 1] + 6.0 * row[x] + 4.0 * row[x + 1] + row[x + 2]) * 0.0625;
             }
+            dst[w - 2] = (row[w - 4] + 4.0 * row[w - 3] + 6.0 * row[w - 2] + 4.0 * row[w - 1] + row[w - 1]) * 0.0625;
+            dst[w - 1] = (row[w - 3] + 4.0 * row[w - 2] + 6.0 * row[w - 1] + 4.0 * row[w - 1] + row[w - 1]) * 0.0625;
         }
         for y in 0..h {
-            let ym2 = y.saturating_sub(2) * w;
-            let ym1 = y.saturating_sub(1) * w;
-            let y0 = y * w;
-            let yp1 = (y + 1).min(h - 1) * w;
-            let yp2 = (y + 2).min(h - 1) * w;
+            let r_m2 = &tmp[y.saturating_sub(2) * w..y.saturating_sub(2) * w + w];
+            let r_m1 = &tmp[y.saturating_sub(1) * w..y.saturating_sub(1) * w + w];
+            let r_0 = &tmp[y * w..y * w + w];
+            let r_p1 = &tmp[(y + 1).min(h - 1) * w..(y + 1).min(h - 1) * w + w];
+            let r_p2 = &tmp[(y + 2).min(h - 1) * w..(y + 2).min(h - 1) * w + w];
+            let dst = &mut buf[y * w..y * w + w];
             for x in 0..w {
-                buf[y0 + x] =
-                    (tmp[ym2 + x] + 4.0 * tmp[ym1 + x] + 6.0 * tmp[y0 + x] + 4.0 * tmp[yp1 + x] + tmp[yp2 + x]) * 0.0625;
+                dst[x] = (r_m2[x] + 4.0 * r_m1[x] + 6.0 * r_0[x] + 4.0 * r_p1[x] + r_p2[x]) * 0.0625;
             }
         }
     }

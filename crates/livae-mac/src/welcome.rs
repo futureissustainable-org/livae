@@ -74,10 +74,12 @@ fn close() {
     });
 }
 
-/// Called every few seconds while open, so "Allow…" turns into "Allowed" after the user grants it.
+/// Called while open, so "Allow…" turns into "Allowed" after the user grants it.
 pub fn refresh() {
     UI.with(|u| {
-        if let Some(ui) = u.borrow().as_ref() {
+        if let Some(ui) = u.borrow().as_ref()
+            && ui.window.isVisible()
+        {
             let ok = crate::access::trusted();
             ui.allow.setHidden(ok);
             ui.allowed.setHidden(!ok);
@@ -86,6 +88,10 @@ pub fn refresh() {
             ui.folders_ok.setHidden(!open);
         }
     });
+}
+
+pub fn visible() -> bool {
+    UI.with(|u| u.borrow().as_ref().is_some_and(|ui| ui.window.isVisible()))
 }
 
 fn line(mtm: MainThreadMarker, v: &objc2_app_kit::NSView, y: f64, title: &str, body: &str) {

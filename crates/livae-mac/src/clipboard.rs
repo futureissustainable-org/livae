@@ -92,10 +92,13 @@ pub struct Clipboard {
     slots: Vec<(f64, f64)>,
     last_change: isize,
     own_change: isize,
+    /// When the pasteboard last changed (or the user switched apps), driving adaptive poll cadence.
+    last_activity: std::time::Instant,
+    poll_interval: f64,
     thumbs: std::collections::HashMap<String, Retained<NSImage>>,
     _controller: Retained<Controller>,
     _list: Retained<List>,
-    _timer: Option<Retained<NSTimer>>,
+    timer: Option<Retained<NSTimer>>,
 }
 
 thread_local! {
@@ -120,6 +123,20 @@ pub fn toggle() {
 
 thread_local! {
     static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Pause pasteboard polling while locked, asleep, or displays are off (0 wakeups/hr while away).
+pub fn set_away(away: bool) {
+    if AWAY.with(|a| a.replace(away)) != away {
+        with(|c| {
+            if !away {
+                c.last_activity = std::time::Instant::now();
+                c.poll();
+            }
+            c.reschedule();
+        });
+    }
 }
 
 /// (items kept, of them pinned), for Settings.
@@ -135,10 +152,18 @@ pub fn paused() -> bool {
 
 /// Stop or resume recording copies (until Livae quits). Returns the new state.
 pub fn toggle_paused() -> bool {
-    PAUSED.with(|p| {
+    let now_paused = PAUSED.with(|p| {
         p.set(!p.get());
         p.get()
-    })
+    });
+    with(|c| {
+        if !now_paused {
+            c.last_activity = std::time::Instant::now();
+            c.last_change = NSPasteboard::generalPasteboard().changeCount();
+        }
+        c.reschedule();
+    });
+    now_paused
 }
 
 pub fn clear_unpinned() {
@@ -272,21 +297,72 @@ pub fn install(mtm: MainThreadMarker) {
         slots: Vec::new(),
         last_change: pb.changeCount(),
         own_change: -1,
+        last_activity: std::time::Instant::now(),
+        poll_interval: 0.0,
         thumbs: std::collections::HashMap::new(),
         _controller: controller,
         _list: list,
-        _timer: None,
+        timer: None,
     };
     // Whatever is on the clipboard now is the first item.
     if !crate::app::test_mode() {
         clipboard.capture();
+        clipboard.reschedule();
+        // Immediate poll on app switch so copy -> switch -> paste never misses even at slow idle cadence.
+        let switched = RcBlock::new(|_n: NonNull<objc2_foundation::NSNotification>| {
+            with(|c| {
+                c.last_activity = std::time::Instant::now();
+                c.poll();
+            });
+        });
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let obs = unsafe {
+            ws_center.addObserverForName_object_queue_usingBlock(
+                Some(ns_string!("NSWorkspaceDidActivateApplicationNotification")),
+                None,
+                None,
+                &switched,
+            )
+        };
+        std::mem::forget(obs);
     }
-    let tick = RcBlock::new(|_t: NonNull<NSTimer>| with(|c| c.poll()));
-    clipboard._timer = Some(unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.4, true, &tick) });
     CLIPBOARD.with(|cell| *cell.borrow_mut() = Some(clipboard));
 }
 
 impl Clipboard {
+    /// Adaptive pasteboard poll interval: 0/hr in test mode, paused, or away; 0.5 s right after activity,
+    /// backing off to 2.0 s after 10 s idle and 5.0 s (with 1.5 s timer coalescing tolerance) after 45 s idle.
+    fn desired_interval(&self) -> Option<f64> {
+        if crate::app::test_mode() || PAUSED.with(|p| p.get()) || AWAY.with(|a| a.get()) {
+            return None;
+        }
+        let idle = self.last_activity.elapsed().as_secs_f64();
+        Some(if idle < 10.0 {
+            0.5
+        } else if idle < 45.0 {
+            2.0
+        } else {
+            5.0
+        })
+    }
+
+    fn reschedule(&mut self) {
+        let want = self.desired_interval();
+        if want == Some(self.poll_interval) && self.timer.is_some() {
+            return;
+        }
+        if let Some(old) = self.timer.take() {
+            old.invalidate();
+        }
+        self.poll_interval = 0.0;
+        let Some(secs) = want else { return };
+        self.poll_interval = secs;
+        let tick = RcBlock::new(|_t: NonNull<NSTimer>| with(|c| c.poll()));
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, true, &tick) };
+        timer.setTolerance((secs * 0.3).clamp(0.1, 1.5));
+        self.timer = Some(timer);
+    }
+
     fn poll(&mut self) {
         if crate::app::test_mode() {
             return;
@@ -294,10 +370,12 @@ impl Clipboard {
         let count = NSPasteboard::generalPasteboard().changeCount();
         if count != self.last_change {
             self.last_change = count;
+            self.last_activity = std::time::Instant::now();
             if count != self.own_change && !PAUSED.with(|p| p.get()) {
                 self.capture();
             }
         }
+        self.reschedule();
     }
 
     /// Read what is on the clipboard now and put it at the top of the history.

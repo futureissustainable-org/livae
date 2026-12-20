@@ -160,7 +160,7 @@ mod tests {
                 save(&format!("icons/{}-{px}.png", i.name()), &crate::icons::icon(i, px, crate::tokens::color::dark::TEXT));
             }
         }
-        for need in crate::needs::needs(true, true, true, chrono::NaiveTime::from_hms_opt(20, 0, 0), None) {
+        for need in crate::needs::needs(true, true, true, chrono::NaiveTime::from_hms_opt(20, 0, 0), chrono::NaiveTime::from_hms_opt(23, 0, 0), None) {
             save(&format!("menu-{}-32.png", need.icon().name()), &crate::icons::icon(need.icon(), 32, need.color()));
         }
         // The launcher and clipboard lane (720 wide panels, 8 inset on the right), a two-line clipboard row, and the

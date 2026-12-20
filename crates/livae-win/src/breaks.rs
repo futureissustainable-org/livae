@@ -95,6 +95,8 @@ struct State {
     stretchly: bool,
     focus: bool,
     away: Away,
+    /// Interval (seconds) that scheduled the current tick, for accurate dynamic sleep-gap detection.
+    expected_s: f64,
     screens: Vec<Screen>,
     quote: Quote,
     /// Minutes a long break can be put off by, when it can.
@@ -152,6 +154,7 @@ pub fn install() {
         stretchly: false,
         focus: false,
         away: Away::default(),
+        expected_s: 1.0,
         screens: Vec::new(),
         quote: Quote { text: String::new(), author: None },
         postpone: None,
@@ -215,28 +218,45 @@ impl State {
     }
 }
 
-/// Every second, from the app.
+/// Dynamic interval in ms until the next breaks tick, or `None` when disabled/away (0 wakeups/hr).
+pub fn next_tick_ms() -> Option<u32> {
+    let r = rules();
+    with(|st| {
+        let secs = st.scheduler.next_tick_secs(&r)?;
+        st.expected_s = secs;
+        Some((secs * 1000.0).round().clamp(1000.0, 3_600_000.0) as u32)
+    })
+    .flatten()
+}
+
+pub fn is_away() -> bool {
+    with(|st| st.away.locked || st.away.asleep || st.away.displays_off).unwrap_or(false)
+}
+
+/// On dynamic deadline, from the app.
 pub fn tick() {
     let r = rules();
     let action = with(|st| {
+        let a = st.away;
+        let away = a.locked || a.asleep || a.displays_off;
         st.ticks += 1;
-        if st.ticks % 5 == 1 {
+        // Skip process-list snapshots (`CreateToolhelp32Snapshot`) when breaks are off or user is away.
+        if r.enabled && !away && (st.expected_s >= 5.0 || st.ticks % 5 == 1) {
             st.stretchly = shell::running(STRETCHLY);
             st.focus = focus_assist();
         }
         let (now, local) = breaks::clock();
-        let a = st.away;
         let t = breaks::Tick {
             now,
             local,
             idle: idle_seconds(),
-            away: a.locked || a.asleep || a.displays_off,
+            away,
             focus: st.focus,
             // A test copy may show breaks while the owner's Stretchly still runs.
             other_app: st.stretchly && !config::test_mode(),
         };
         let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
-        let mut action = st.scheduler.tick(&r, t);
+        let mut action = st.scheduler.tick_with_interval(&r, t, st.expected_s);
         let already_degraded = st.scheduler.running().is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_))));
         if action == Action::None
             && !already_degraded
@@ -248,7 +268,7 @@ pub fn tick() {
         if let Some(b) = st.scheduler.running() {
             st.shown = Some(b);
             if b.is_look_away() {
-                if matches!(b.gaze, Some(GazeState::Degraded(_))) {
+                if matches!(b.gaze, Some(GazeState::Degraded(_))) && (st.rf_gen != 0 || !st.rf_bgra.is_empty()) {
                     st.clear_rangefinder();
                 }
                 if b.counting {
@@ -266,6 +286,7 @@ pub fn tick() {
             done_chime();
         }
     }
+    app::reschedule_breaks();
 }
 
 fn on_visual(update: RangefinderUpdate) {
@@ -352,15 +373,39 @@ fn switch_to_timed() {
 }
 
 pub fn set_locked(on: bool) {
-    with(|st| st.away.locked = on);
+    let changed = with(|st| {
+        let old = st.away.locked;
+        st.away.locked = on;
+        old != on
+    })
+    .unwrap_or(false);
+    if changed {
+        tick();
+    }
 }
 
 pub fn set_asleep(on: bool) {
-    with(|st| st.away.asleep = on);
+    let changed = with(|st| {
+        let old = st.away.asleep;
+        st.away.asleep = on;
+        old != on
+    })
+    .unwrap_or(false);
+    if changed {
+        tick();
+    }
 }
 
 pub fn set_displays_off(off: bool) {
-    with(|st| st.away.displays_off = off);
+    let changed = with(|st| {
+        let old = st.away.displays_off;
+        st.away.displays_off = off;
+        old != off
+    })
+    .unwrap_or(false);
+    if changed {
+        tick();
+    }
 }
 
 /// Run `f` on the scheduler with the current settings and time, then do what it returns.
@@ -386,10 +431,20 @@ fn apply(action: Action) {
 
 pub fn pause_for(minutes: u32) {
     act(|s, _, _, local| s.pause_for(local, minutes));
+    glass::hide_notice();
+    app::reschedule_breaks();
+    if !config::test_mode() {
+        crate::tray::update(app::main_hwnd());
+    }
 }
 
 pub fn pause_until_morning() {
     act(|s, _, _, local| s.pause_until_morning(local));
+    glass::hide_notice();
+    app::reschedule_breaks();
+    if !config::test_mode() {
+        crate::tray::update(app::main_hwnd());
+    }
 }
 
 pub fn resume() {
@@ -397,16 +452,27 @@ pub fn resume() {
         s.resume();
         Action::None
     });
+    glass::hide_notice();
+    app::reschedule_breaks();
+    if !config::test_mode() {
+        crate::tray::update(app::main_hwnd());
+    }
 }
 
 /// Ends a break that may be skipped; otherwise the next break comes a full interval from now.
 pub fn skip_to_next_break() {
     act(|s, _, _, local| s.skip_to_next(local));
+    glass::hide_notice();
+    app::reschedule_breaks();
+    if !config::test_mode() {
+        crate::tray::update(app::main_hwnd());
+    }
 }
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
 pub fn start_now() {
     act(|s, r, now, _| s.start_now(r, now, None));
+    app::reschedule_breaks();
 }
 
 /// `--break mini|long`: a break at once, of that kind.

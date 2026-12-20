@@ -1,9 +1,48 @@
 //! Fuzzy ranking shared by the launcher and the clipboard history on both systems.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+/// Fast non-cryptographic hasher for the local in-memory search cache (avoids SipHash on 500 strings per keystroke).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+thread_local! {
+    static SCRATCH: RefCell<(Matcher, Vec<char>)> = RefCell::new((Matcher::new(Config::DEFAULT), Vec::new()));
+}
 
 /// Indices of `items` matching `query`, best first. An empty query keeps the given order.
 /// `boost` adds to an item's score (for example recent use), so a frequent app wins a tie.
@@ -13,29 +52,54 @@ pub fn rank<S: AsRef<str>>(query: &str, items: &[S], boost: impl Fn(usize) -> u3
         return (0..items.len()).collect();
     }
     let (ql, pattern) = (query.to_lowercase(), fuzzy(query));
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buf = Vec::new();
-    let hits = items.iter().enumerate().filter_map(|(i, s)| {
-        let text = s.as_ref();
-        let score = pattern.score(Utf32Str::new(text, &mut buf), &mut matcher)?;
-        Some((score + prefix(&text.to_lowercase(), &ql) + boost(i), i))
+    let ql_ascii = ql.is_ascii();
+    let hits = SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (matcher, buf) = &mut *guard;
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let text = s.as_ref();
+                let score = pattern.score(Utf32Str::new(text, buf), matcher)?;
+                let bonus = if ql_ascii && text.is_ascii() {
+                    prefix_ascii(text.as_bytes(), ql.as_bytes())
+                } else {
+                    prefix(&text.to_lowercase(), &ql)
+                };
+                Some((score + bonus + boost(i), i))
+            })
+            .collect()
     });
-    best(hits.collect(), |i| items[i].as_ref().len())
+    best(hits, |i| items[i].as_ref().len())
 }
 
 /// `rank` for a list searched again on every keystroke (the clipboard history): each text is made ready for matching
 /// once and kept while the list still holds it. Same results as `rank`.
-#[derive(Debug, Default)]
 pub struct Cache {
-    ready: HashMap<String, Ready>,
+    ready: FastMap<String, Ready>,
+    matcher: Matcher,
     round: u64,
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cache").field("ready", &self.ready.len()).field("round", &self.round).finish()
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self { ready: FastMap::default(), matcher: Matcher::new(Config::DEFAULT), round: 0 }
+    }
 }
 
 #[derive(Debug)]
 struct Ready {
     /// The text as the matcher sees it; None when that is its own bytes.
     chars: Option<Vec<char>>,
-    lower: String,
+    /// Cached lowercase text for non-ASCII items; computed lazily on first match.
+    lower: Option<String>,
     round: u64,
 }
 
@@ -46,24 +110,36 @@ impl Cache {
             return (0..items.len()).collect();
         }
         let (ql, pattern) = (query.to_lowercase(), fuzzy(query));
-        let mut matcher = Matcher::new(Config::DEFAULT);
+        let ql_ascii = ql.is_ascii();
         self.round += 1;
+        let round = self.round;
         let mut hits = Vec::new();
+        let mut unique = 0usize;
         for (i, s) in items.iter().enumerate() {
             let text = s.as_ref();
-            if !self.ready.contains_key(text) {
-                self.ready.insert(text.to_string(), Ready::new(text));
+            let r = match self.ready.get_mut(text) {
+                Some(r) => r,
+                None => self.ready.entry(text.to_string()).or_insert_with(|| Ready::new(text)),
+            };
+            if r.round != round {
+                r.round = round;
+                unique += 1;
             }
-            let Some(r) = self.ready.get_mut(text) else { continue };
-            r.round = self.round;
             // As Utf32Str::new: its own bytes when every grapheme starts with an ASCII character.
             let haystack = r.chars.as_deref().map_or(Utf32Str::Ascii(text.as_bytes()), Utf32Str::Unicode);
-            if let Some(score) = pattern.score(haystack, &mut matcher) {
-                hits.push((score + prefix(&r.lower, &ql) + boost(i), i));
+            if let Some(score) = pattern.score(haystack, &mut self.matcher) {
+                let bonus = if ql_ascii && text.is_ascii() {
+                    prefix_ascii(text.as_bytes(), ql.as_bytes())
+                } else {
+                    let lower = r.lower.get_or_insert_with(|| text.to_lowercase());
+                    prefix(lower, &ql)
+                };
+                hits.push((score + bonus + boost(i), i));
             }
         }
-        let round = self.round;
-        self.ready.retain(|_, r| r.round == round);
+        if self.ready.len() > unique {
+            self.ready.retain(|_, r| r.round == round);
+        }
         best(hits, |i| items[i].as_ref().len())
     }
 }
@@ -71,7 +147,7 @@ impl Cache {
 impl Ready {
     fn new(text: &str) -> Ready {
         let chars = (!text.is_ascii()).then(|| nucleo_matcher::chars::graphemes(text).collect::<Vec<char>>()).filter(|c| !c.iter().all(char::is_ascii));
-        Ready { chars, lower: text.to_lowercase(), round: 0 }
+        Ready { chars, lower: None, round: 0 }
     }
 }
 
@@ -80,8 +156,27 @@ fn fuzzy(query: &str) -> Pattern {
 }
 
 /// A name that starts with the query reads as the obvious pick.
+#[inline]
 fn prefix(lower: &str, query_lower: &str) -> u32 {
     if lower.starts_with(query_lower) { 200 } else { 0 }
+}
+
+#[inline]
+fn prefix_ascii(text: &[u8], query_lower: &[u8]) -> u32 {
+    if text.len() >= query_lower.len() && text[..query_lower.len()].eq_ignore_ascii_case(query_lower) { 200 } else { 0 }
+}
+
+#[inline]
+fn name_bonus_ascii(name: &[u8], ql: &[u8]) -> u32 {
+    if name.eq_ignore_ascii_case(ql) {
+        400
+    } else if name.len() >= ql.len() && name[..ql.len()].eq_ignore_ascii_case(ql) {
+        200
+    } else if name.split(|b| !b.is_ascii_alphanumeric()).any(|w| w.len() >= ql.len() && w[..ql.len()].eq_ignore_ascii_case(ql)) {
+        150
+    } else {
+        0
+    }
 }
 
 /// Indices by score, best first; ties go to the shorter text.
@@ -112,31 +207,46 @@ pub fn rank_words_scored<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N,
         return Vec::new();
     }
     let ql = query.to_lowercase();
-    let mut matcher = Matcher::new(Config::DEFAULT);
+    let ql_ascii = ql.is_ascii();
     let pattern = fuzzy(query);
     // The hidden words must contain every typed word as written: fuzzy matching there let "chrome" find Display.
     let exact = Pattern::new(query, CaseMatching::Ignore, Normalization::Smart, AtomKind::Substring);
-    let mut buf = Vec::new();
-    let hits: Vec<(u32, usize)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (name, words))| {
-            let (name, words) = (name.as_ref(), words.as_ref());
-            let lower = name.to_lowercase();
-            // A whole name, its start, or the start of one of its words beats letters scattered across words
-            // ("report" finds Quarterly report.pdf before Wireless Auto Import).
-            let word_start = || lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&ql));
-            let by_name = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher).map(|s| {
-                s + if lower == ql { 400 } else if lower.starts_with(&ql) { 200 } else if word_start() { 150 } else { 0 }
-            });
-            let score = match by_name {
-                Some(s) => s,
-                None if words.is_empty() => return None,
-                None => exact.score(Utf32Str::new(words, &mut buf), &mut matcher)?,
-            };
-            Some((score + boost(i), i))
-        })
-        .collect();
+    let hits: Vec<(u32, usize)> = SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (matcher, buf) = &mut *guard;
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, words))| {
+                let (name, words) = (name.as_ref(), words.as_ref());
+                let by_name = pattern.score(Utf32Str::new(name, buf), matcher).map(|s| {
+                    // A whole name, its start, or the start of one of its words beats letters scattered across words
+                    // ("report" finds Quarterly report.pdf before Wireless Auto Import).
+                    let bonus = if ql_ascii && name.is_ascii() {
+                        name_bonus_ascii(name.as_bytes(), ql.as_bytes())
+                    } else {
+                        let lower = name.to_lowercase();
+                        if lower == ql {
+                            400
+                        } else if lower.starts_with(&ql) {
+                            200
+                        } else if lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&ql)) {
+                            150
+                        } else {
+                            0
+                        }
+                    };
+                    s + bonus
+                });
+                let score = match by_name {
+                    Some(s) => s,
+                    None if words.is_empty() => return None,
+                    None => exact.score(Utf32Str::new(words, buf), matcher)?,
+                };
+                Some((score + boost(i), i))
+            })
+            .collect()
+    });
     sorted(hits, |i| items[i].0.as_ref().len())
 }
 

@@ -36,6 +36,8 @@ mod pill;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
+mod sleep;
+#[cfg(windows)]
 mod sound;
 #[cfg(windows)]
 mod system;

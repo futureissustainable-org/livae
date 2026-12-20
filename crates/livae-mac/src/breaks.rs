@@ -66,18 +66,19 @@ struct Away {
 struct State {
     scheduler: Scheduler,
     deck: Deck,
-    ticks: u64,
     stretchly: bool,
     focus_checked: f64,
+    /// Interval (seconds) that scheduled the current tick, for accurate sleep-gap detection.
+    expected_s: f64,
     screens: Vec<Screen>,
-    /// Redraws the time line at 30 fps while a break is on screen.
+    /// Redraws the time line (4–60 fps depending on mode) while a break is on screen.
     progress: Option<Retained<NSTimer>>,
     /// Active camera tracking session, present ONLY while a look-away break is on screen.
     camera: Option<crate::camera::Session>,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
     paused_since: Option<f64>,
     _target: Retained<Target>,
-    _timer: Retained<NSTimer>,
+    timer: Option<Retained<NSTimer>>,
 }
 
 /// One break window, on one display.
@@ -128,12 +129,26 @@ struct Notice {
     ticket: u64,
 }
 
+/// True when the screen is locked, the Mac is asleep, or the displays are asleep.
+pub fn is_away() -> bool {
+    let a = AWAY.with(|a| a.get());
+    a.locked || a.asleep || a.displays_off
+}
+
 fn set_away(f: impl FnOnce(&mut Away)) {
+    let was = is_away();
     AWAY.with(|a| {
         let mut v = a.get();
         f(&mut v);
         a.set(v);
     });
+    let now_away = is_away();
+    if now_away != was {
+        crate::clipboard::set_away(now_away);
+        // Immediately tick so any active break/camera shuts down BEFORE sleep suspends timers,
+        // and timers re-arm immediately on unlock/wake without waiting.
+        tick();
+    }
 }
 
 define_class!(
@@ -149,6 +164,16 @@ define_class!(
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe_value(&self, _path: Option<&NSString>, _object: Option<&AnyObject>, _change: Option<&AnyObject>, _context: *mut std::ffi::c_void) {
             crate::apps::list_changed();
+            // Re-evaluate Stretchly presence immediately if breaks are enabled.
+            if config::with(|s| s.breaks.enabled) {
+                STATE.with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut()
+                        && let Some(st) = slot.as_mut()
+                    {
+                        st.stretchly = stretchly_running();
+                    }
+                });
+            }
         }
 
         #[unsafe(method(locked:))]
@@ -296,10 +321,10 @@ fn quotes_file() -> PathBuf {
 }
 
 fn rules() -> Rules {
-    config::get().breaks.rules()
+    config::with(|s| s.breaks.rules())
 }
 
-/// Starts the 1 s timer and listens for lock, sleep and wake. Writes the built-in quotes to `quotes.md` once.
+/// Starts the dynamic break scheduler and listens for lock, sleep and wake. Writes the built-in quotes once.
 pub fn install(mtm: MainThreadMarker) {
     let path = quotes_file();
     if !path.exists() && !crate::app::test_mode() {
@@ -307,26 +332,43 @@ pub fn install(mtm: MainThreadMarker) {
     }
     let target = Target::new(mtm);
     observe(&target);
-    let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
-    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1.0, true, &block) };
-    timer.setTolerance(0.1);
-    // Common modes: the timer keeps running while a menu is open or a dialog is up.
-    unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
     STATE.with(|c| {
         *c.borrow_mut() = Some(State {
             scheduler: Scheduler::new(),
             deck: Deck::new(seed),
-            ticks: 0,
             stretchly: false,
             focus_checked: 0.0,
+            expected_s: 1.0,
             screens: Vec::new(),
             progress: None,
             camera: None,
             paused_since: None,
             _target: target,
-            _timer: timer,
+            timer: None,
         })
+    });
+    reschedule();
+}
+
+/// Schedule the next break wakeup from `Scheduler::next_tick_secs` (0 wakeups/hr when disabled or away).
+pub fn reschedule() {
+    let r = rules();
+    STATE.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(st) = slot.as_mut() else { return };
+        if let Some(old) = st.timer.take() {
+            old.invalidate();
+        }
+        let Some(delay) = st.scheduler.next_tick_secs(&r) else {
+            return;
+        };
+        st.expected_s = delay;
+        let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
+        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(delay, false, &block) };
+        timer.setTolerance((delay * 0.1).clamp(0.1, 5.0));
+        unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        st.timer = Some(timer);
     });
 }
 
@@ -405,26 +447,25 @@ pub fn quiet(mtm: MainThreadMarker) -> bool {
 fn tick() {
     let r = rules();
     let action = STATE.with(|cell| {
-        let mut slot = cell.borrow_mut();
+        let Ok(mut slot) = cell.try_borrow_mut() else { return None };
         let st = slot.as_mut()?;
-        st.ticks += 1;
-        if st.ticks % 5 == 1 {
+        let test = crate::app::test_mode();
+        let away = AWAY.with(|a| a.get());
+        let is_away = !test && (away.locked || away.asleep || away.displays_off);
+        if r.enabled && !is_away {
             st.stretchly = stretchly_running();
         }
         let (now, local) = breaks::clock();
-        let away = AWAY.with(|a| a.get());
-        // A test copy shows its break whatever the owner is doing (away, in Focus, Stretchly running), so it can be checked.
-        let test = crate::app::test_mode();
         let t = Tick {
             now,
             local,
             idle: if test { 0.0 } else { idle_seconds() },
-            away: !test && (away.locked || away.asleep || away.displays_off),
+            away: is_away,
             focus: !test && FOCUS.load(Ordering::SeqCst),
             other_app: st.stretchly && !test,
         };
         let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
-        let mut action = st.scheduler.tick(&r, t);
+        let mut action = st.scheduler.tick_with_interval(&r, t, st.expected_s);
         let already_degraded = st.scheduler.running().is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_))));
         if action == Action::None
             && !already_degraded
@@ -435,7 +476,7 @@ fn tick() {
         }
         // Focus matters only near a break, or while it holds one; reading it starts a process.
         let near = match st.scheduler.status(&r) {
-            Status::Next { seconds, .. } => seconds <= r.notice + 30.0,
+            Status::Next { seconds, .. } => seconds <= r.notice + 35.0,
             Status::Focus => true,
             _ => false,
         };
@@ -454,6 +495,7 @@ fn tick() {
             done_chime();
         }
     }
+    reschedule();
 }
 
 fn refresh_look_away_ui(st: &mut State, b: Break, now: f64) {
@@ -488,9 +530,11 @@ fn refresh_look_away_ui(st: &mut State, b: Break, now: f64) {
         for sc in &st.screens {
             if let Some(vis) = &sc.visual {
                 if degraded {
-                    vis.clear_visual();
-                    vis.render_frame();
-                    vis.setHidden(true);
+                    if !vis.isHidden() {
+                        vis.clear_visual();
+                        vis.render_frame();
+                        vis.setHidden(true);
+                    }
                 } else {
                     vis.setHidden(false);
                     vis.set_looking_away(away);
@@ -609,10 +653,16 @@ fn apply(action: Action) {
 
 pub fn pause_for(minutes: u32) {
     act(|s, _, _, local| s.pause_for(local, minutes));
+    hide_notice();
+    reschedule();
+    crate::app::refresh_mark();
 }
 
 pub fn pause_until_morning() {
     act(|s, _, _, local| s.pause_until_morning(local));
+    hide_notice();
+    reschedule();
+    crate::app::refresh_mark();
 }
 
 pub fn resume() {
@@ -620,16 +670,23 @@ pub fn resume() {
         s.resume();
         Action::None
     });
+    hide_notice();
+    reschedule();
+    crate::app::refresh_mark();
 }
 
 /// Ends a break that may be skipped; otherwise the next break comes a full interval from now.
 pub fn skip_to_next_break() {
     act(|s, _, _, local| s.skip_to_next(local));
+    hide_notice();
+    reschedule();
+    crate::app::refresh_mark();
 }
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
 pub fn start_now() {
     act(|s, r, now, _| s.start_now(r, now, None));
+    reschedule();
 }
 
 /// `--break mini|long`: a break at once, of that kind.
@@ -826,6 +883,11 @@ impl Aura {
         // Brighter as it nears: the lead-in grows from 0.55 to full white at 1 s.
         self.light(0.55 + 0.45 * progress);
     }
+
+    /// Stop the infinite rotation animation when the notice capsule hides so WindowServer burns 0 GPU idle.
+    fn stop(&self) {
+        self.sweep.removeAnimationForKey(ns_string!("livae.aura"));
+    }
 }
 
 /// True black: the warning's surface, and Delay's text on its light pill.
@@ -909,7 +971,7 @@ fn notice(seconds: u32, long: bool) {
         n.panel.setFrame_display(NSRect::new(origin, NSSize::new(w + 2.0 * GLOW, NOTICE_H + 2.0 * GLOW)), true);
         n.cap.setFrame(NSRect::new(NSPoint::new(GLOW, GLOW), NSSize::new(w, NOTICE_H)));
         n._surface.setFrame(n.cap.bounds());
-        let total = if rules().mode == BreakMode::LookAway { 3.0 } else { 10.0 };
+        let total = rules().notice.max(1.0);
         n.aura.tick(w, NOTICE_H, seconds, total, !shown);
         if !shown {
             n.panel.orderFrontRegardless();
@@ -933,6 +995,7 @@ fn hide_notice() {
     NOTICE.with(|c| {
         if let Some(n) = c.borrow_mut().as_mut() {
             n.ticket += 1;
+            n.aura.stop();
             if crate::motion::shown(&n.panel) {
                 crate::motion::hide(&n.panel, crate::motion::Kind::Bloom);
             }
@@ -1033,15 +1096,13 @@ fn build(
     let mut tele_left: Option<Retained<NSTextField>> = None;
     let mut tele_right: Option<Retained<NSTextField>> = None;
 
-    if b.is_look_away() && is_primary && !crate::app::offscreen() {
-        if let Some(mv) = MetalVisualView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), frame.size)) {
-            v.addSubview(&mv);
-            visual_view = Some(mv);
-        } else {
-            v.addSubview(&shade(mtm, frame.size));
-        }
-    } else {
-        v.addSubview(&shade(mtm, frame.size));
+    // Always keep the OLED vignette underneath so degrading from Metal visual to timed mode never exposes bright desktop.
+    v.addSubview(&shade(mtm, frame.size));
+    if b.is_look_away() && is_primary && !crate::app::offscreen()
+        && let Some(mv) = MetalVisualView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), frame.size))
+    {
+        v.addSubview(&mv);
+        visual_view = Some(mv);
     }
 
     let mut look_away_time: Option<Retained<NSTextField>> = None;
@@ -1190,8 +1251,8 @@ fn build(
     }
 }
 
-/// Draws the time line (30 fps standard, 60 fps look-away with live Metal Rangefinder).
-fn start_progress(look_away: bool) -> Retained<NSTimer> {
+/// Draws the time line (60 fps look-away with live Metal Rangefinder, 20 fps mini break, 4 fps long break).
+fn start_progress(b: Break) -> Retained<NSTimer> {
     let step = RcBlock::new(|_t: NonNull<NSTimer>| {
         STATE.with(|c| {
             let slot = c.borrow();
@@ -1201,10 +1262,14 @@ fn start_progress(look_away: bool) -> Retained<NSTimer> {
             let width = LINE_W * (left / b.seconds.max(1.0)).clamp(0.0, 1.0);
             let label = b.is_look_away().then(|| NSString::from_str(&breaks::countdown(left)));
             for s in &st.screens {
-                if let Some(vis) = &s.visual {
+                if let Some(vis) = &s.visual
+                    && !vis.isHidden()
+                {
                     vis.render_frame();
                 }
-                s.fill.setFrameSize(NSSize::new(width, LINE_H));
+                if (s.fill.frame().size.width - width).abs() >= 0.25 {
+                    s.fill.setFrameSize(NSSize::new(width, LINE_H));
+                }
                 if let (Some(t), Some(ns)) = (&s.time, &label)
                     && t.stringValue() != *ns
                 {
@@ -1213,7 +1278,13 @@ fn start_progress(look_away: bool) -> Retained<NSTimer> {
             }
         })
     });
-    let hz = if look_away { 60.0 } else { 30.0 };
+    let hz = if b.is_look_away() {
+        60.0
+    } else if b.long {
+        4.0
+    } else {
+        20.0
+    };
     let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1.0 / hz, true, &step) };
     unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     timer
@@ -1327,7 +1398,7 @@ fn show(b: Break) {
         }
     }
     fade(screens.iter().map(|s| s.panel.clone()).collect(), 0.0, 1.0, FADE_IN_MS, || {});
-    let progress = start_progress(b.is_look_away());
+    let progress = start_progress(b);
     let camera = b.is_look_away().then(|| {
         let layout = monitor_layout(mtm);
         crate::camera::Session::start(

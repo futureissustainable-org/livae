@@ -48,12 +48,13 @@ const BUTTON_W: f64 = 104.0;
 const CONTROL_H: f64 = 32.0;
 const VALUE_W: f64 = 220.0;
 /// The panes: id, title, icon.
-const PANES: [(&str, &str, Icon); 7] = [
+const PANES: [(&str, &str, Icon); 8] = [
     ("general", "General", Icon::Settings),
     ("search", "Search", Icon::Search),
     ("clipboard", "Clipboard", Icon::Clipboard),
     ("breaks", "Breaks", Icon::Coffee),
     ("journal", "Journal", Icon::Book),
+    ("sleep", "Sleep", Icon::Moon),
     ("sound", "Sound", Icon::Volume2),
     ("expansion", "Text Expansion", Icon::TextCursorInput),
 ];
@@ -62,6 +63,8 @@ const RESULTS: [u32; 7] = [5, 6, 7, 8, 9, 10, 12];
 const BREAK_EVERY: [u32; 5] = [15, 20, 30, 45, 60];
 const BREAK_SECONDS: [u32; 4] = [20, 30, 60, 120];
 const JOURNAL_AT: [&str; 6] = ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"];
+const SLEEP_AFTER: [&str; 9] = ["21:00", "21:30", "22:00", "22:30", "23:00", "23:30", "00:00", "00:30", "01:00"];
+const SLEEP_EVERY: [u32; 7] = [5, 10, 15, 20, 30, 45, 60];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recording {
@@ -72,20 +75,33 @@ enum Recording {
 struct Ui {
     window: Retained<NSWindow>,
     glass: Glass,
+    glass_slider: Retained<NSSlider>,
     launcher: Retained<NSButton>,
     clipboard: Retained<NSButton>,
+    results: Retained<NSPopUpButton>,
+    recent: Retained<NSSwitch>,
     folders: Retained<NSTextField>,
     home_only: Retained<NSButton>,
+    paste: Retained<NSSwitch>,
+    keep: Retained<NSPopUpButton>,
     ignored: Retained<NSTextField>,
     ignore_reset: Retained<NSButton>,
     history_count: Retained<NSTextField>,
+    breaks_on: Retained<NSSwitch>,
     breaks_status: Retained<NSTextField>,
     break_mode: Retained<NSPopUpButton>,
     break_mode_help: Retained<NSTextField>,
     break_every: Retained<NSPopUpButton>,
     break_length: Retained<NSPopUpButton>,
+    weekends: Retained<NSSwitch>,
     camera_access: Permission,
+    journal_on: Retained<NSSwitch>,
+    journal_at: Retained<NSPopUpButton>,
     journal_status: Retained<NSTextField>,
+    sleep_on: Retained<NSSwitch>,
+    sleep_status: Retained<NSTextField>,
+    sleep_after: Retained<NSPopUpButton>,
+    sleep_every: Retained<NSPopUpButton>,
     /// The habits' names under their row, and the menus that rename and remove one.
     habits_help: Retained<NSTextField>,
     rename: Retained<NSPopUpButton>,
@@ -329,6 +345,38 @@ define_class!(
                 config::update(|s| s.journal.at = JOURNAL_AT[i].to_string());
                 refresh();
             }
+        }
+
+        #[unsafe(method(sleepToggled:))]
+        fn sleep_toggled(&self, sender: Option<&AnyObject>) {
+            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
+                let on = sw.state() == NSControlStateValueOn;
+                config::update(|s| s.sleep.enabled = on);
+                refresh();
+            }
+        }
+
+        #[unsafe(method(sleepAfterChanged:))]
+        fn sleep_after_changed(&self, sender: Option<&AnyObject>) {
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
+                let i = p.indexOfSelectedItem().clamp(0, SLEEP_AFTER.len() as isize - 1) as usize;
+                config::update(|s| s.sleep.after = SLEEP_AFTER[i].to_string());
+                refresh();
+            }
+        }
+
+        #[unsafe(method(sleepEveryChanged:))]
+        fn sleep_every_changed(&self, sender: Option<&AnyObject>) {
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
+                let i = p.indexOfSelectedItem().clamp(0, SLEEP_EVERY.len() as isize - 1) as usize;
+                config::update(|s| s.sleep.every_min = SLEEP_EVERY[i]);
+                refresh();
+            }
+        }
+
+        #[unsafe(method(previewSleep:))]
+        fn preview_sleep(&self, _s: Option<&AnyObject>) {
+            crate::sleep::show();
         }
 
         #[unsafe(method(addHabit:))]
@@ -810,7 +858,18 @@ fn fill_choices(menu: &NSPopUpButton, order: &[String], connected: &[String]) ->
     names
 }
 
+pub fn visible() -> bool {
+    UI.with(|u| u.borrow().as_ref().is_some_and(|ui| ui.window.isVisible()))
+}
+
 pub fn refresh() {
+    if !visible() {
+        return;
+    }
+    refresh_now();
+}
+
+fn refresh_now() {
     let s = config::get();
     UI.with(|u| {
         let Some(ui) = u.borrow().as_ref().map(|ui| {
@@ -819,6 +878,39 @@ pub fn refresh() {
             return;
         };
         let (launcher, clipboard, folders, login, private_allow, home_only, ignored, breaks_status, journal_status, ignore_reset, history_count) = ui;
+        if let Some(ui) = u.borrow().as_ref() {
+            ui.glass_slider.setDoubleValue(s.glass);
+            if let Some(i) = RESULTS.iter().position(|&n| n == s.results) {
+                ui.results.selectItemAtIndex(i as isize);
+            }
+            ui.recent.setState(if s.recent_apps { NSControlStateValueOn } else { NSControlStateValueOff });
+            ui.paste.setState(if s.paste { NSControlStateValueOn } else { NSControlStateValueOff });
+            if let Some(i) = HISTORY.iter().position(|&n| n == s.history) {
+                ui.keep.selectItemAtIndex(i as isize);
+            }
+            ui.breaks_on.setState(if s.breaks.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+            if let Some(i) = BREAK_EVERY.iter().position(|&m| m == s.breaks.mini_every_min) {
+                ui.break_every.selectItemAtIndex(i as isize);
+            }
+            if let Some(i) = BREAK_SECONDS.iter().position(|&sec| sec == s.breaks.mini_seconds) {
+                ui.break_length.selectItemAtIndex(i as isize);
+            }
+            ui.weekends.setState(if s.breaks.weekends_off { NSControlStateValueOn } else { NSControlStateValueOff });
+            ui.journal_on.setState(if s.journal.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+            if let Some(i) = JOURNAL_AT.iter().position(|&t| t == s.journal.at) {
+                ui.journal_at.selectItemAtIndex(i as isize);
+            }
+            ui.sleep_on.setState(if s.sleep.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+            ui.sleep_status.setStringValue(&NSString::from_str(&crate::sleep::status_line()));
+            if let Some(i) = SLEEP_AFTER.iter().position(|&t| t == s.sleep.after) {
+                ui.sleep_after.selectItemAtIndex(i as isize);
+            }
+            if let Some(i) = SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min) {
+                ui.sleep_every.selectItemAtIndex(i as isize);
+            }
+            ui.sleep_after.setEnabled(s.sleep.enabled);
+            ui.sleep_every.setEnabled(s.sleep.enabled);
+        }
         ignore_reset.setHidden(s.ignore_apps == config::Settings::default().ignore_apps);
         let (items, pinned) = crate::clipboard::counts();
         history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
@@ -984,7 +1076,7 @@ pub fn panes() -> Vec<&'static str> {
 pub fn show_pane(pane: &str) {
     if UI.with(|u| u.borrow().is_none()) {
         build(MainThreadMarker::new().unwrap());
-        refresh();
+        refresh_now();
     }
     let chosen = PANES.iter().position(|p| p.0 == pane).unwrap_or(0);
     PANE.with(|p| p.set(chosen));
@@ -1024,7 +1116,7 @@ pub fn show() {
     if !exists {
         build(mtm);
     }
-    refresh();
+    refresh_now();
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
             ui.window.center();
@@ -1106,7 +1198,7 @@ fn build(mtm: MainThreadMarker) {
     let root: &NSView = &glass.content;
 
     // The sidebar: one row per pane, its icon and name; the chosen one sits on the lit lane from the window's edge,
-    // its name white. Arrow keys and Cmd+1 to 7 move between panes too.
+    // its name white. Arrow keys and Cmd+1 to 8 move between panes too.
     let selection = crate::ui::lane(mtm);
     root.addSubview(&selection);
     let mut buttons = Vec::new();
@@ -1294,6 +1386,33 @@ fn build(mtm: MainThreadMarker) {
     p.row("Today's drill", &[(&pick, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
+    // Sleep: gentle late-evening sleep nudge on a configurable hour and interval.
+    let v = pane_view();
+    let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
+    p.title("Sleep");
+    let sleep_on = switch(s.sleep.enabled, sel!(sleepToggled:));
+    let sleep_status = help();
+    p.row("Sleep nudge", &[(&sleep_on, 40.0, 22.0)], Some(&sleep_status));
+    p.group();
+    let sleep_after = popup(
+        SLEEP_AFTER.iter().map(|t| t.to_string()).collect(),
+        SLEEP_AFTER.iter().position(|&t| t == s.sleep.after).unwrap_or(4),
+        sel!(sleepAfterChanged:),
+    );
+    p.row("Start after", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
+    let sleep_every = popup(
+        SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect(),
+        SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min).unwrap_or(2),
+        sel!(sleepEveryChanged:),
+    );
+    p.row("Repeat every", &[(&sleep_every, VALUE_W, CONTROL_H)], None);
+    p.group();
+    let sleep_preview = button("Preview…", sel!(previewSleep:));
+    let sleep_help = help();
+    sleep_help.setStringValue(ns_string!("A calm evening prompt until you wind down or turn it off for the night"));
+    p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
+    views.push(v);
+
     // Sound: the devices kept in use, and the equaliser.
     let v = pane_view();
     let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
@@ -1374,8 +1493,10 @@ fn build(mtm: MainThreadMarker) {
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
-            window, glass, launcher, clipboard, folders, home_only: reset, ignored, ignore_reset, history_count,
-            breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, camera_access, journal_status, habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            window, glass, glass_slider: slider, launcher, clipboard, results, recent, folders, home_only: reset, paste, keep, ignored, ignore_reset, history_count,
+            breaks_on, breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, weekends, camera_access,
+            journal_on, journal_at: at, journal_status, sleep_on, sleep_status, sleep_after, sleep_every,
+            habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });

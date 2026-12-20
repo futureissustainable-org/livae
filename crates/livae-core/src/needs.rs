@@ -12,6 +12,8 @@ use crate::update::Tag;
 pub const AMBER: [u8; 3] = [0xff, 0xb3, 0x40];
 /// The journal, and a new version: something waits, nothing is wrong.
 pub const GREEN: [u8; 3] = [0x34, 0xc7, 0x59];
+/// Past bedtime: calm moonlit silver-blue.
+pub const SLEEP: [u8; 3] = [0x98, 0xb6, 0xeb];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
@@ -23,6 +25,8 @@ pub enum Need {
     SettingsBroken,
     /// Past the journal's hour (the time) and today's note is not written.
     JournalWaits(NaiveTime),
+    /// Past bedtime and not dismissed for the night.
+    SleepTime(NaiveTime),
     /// A newer Livae is out and not skipped.
     Update(Tag),
 }
@@ -35,6 +39,7 @@ impl Need {
             Need::ShortcutTaken => "A shortcut is taken".into(),
             Need::SettingsBroken => "Settings file has an error".into(),
             Need::JournalWaits(at) => format!("Journal waits since {}", at.format("%H:%M")),
+            Need::SleepTime(at) => format!("Bedtime since {}", at.format("%H:%M")),
             Need::Update(tag) => format!("Livae {tag} is out"),
         }
     }
@@ -44,6 +49,7 @@ impl Need {
             Need::BreakDue => Icon::Timer,
             Need::ShortcutTaken | Need::SettingsBroken => Icon::TriangleAlert,
             Need::JournalWaits(_) => Icon::NotebookPen,
+            Need::SleepTime(_) => Icon::Moon,
             Need::Update(_) => Icon::Download,
         }
     }
@@ -53,12 +59,20 @@ impl Need {
         match self {
             Need::BreakDue | Need::ShortcutTaken | Need::SettingsBroken => AMBER,
             Need::JournalWaits(_) | Need::Update(_) => GREEN,
+            Need::SleepTime(_) => SLEEP,
         }
     }
 }
 
 /// Everything that needs you, the most pressing first.
-pub fn needs(break_due: bool, shortcut_taken: bool, settings_broken: bool, journal_since: Option<NaiveTime>, update: Option<Tag>) -> Vec<Need> {
+pub fn needs(
+    break_due: bool,
+    shortcut_taken: bool,
+    settings_broken: bool,
+    journal_since: Option<NaiveTime>,
+    sleep_since: Option<NaiveTime>,
+    update: Option<Tag>,
+) -> Vec<Need> {
     let mut out = Vec::new();
     if break_due {
         out.push(Need::BreakDue);
@@ -70,6 +84,7 @@ pub fn needs(break_due: bool, shortcut_taken: bool, settings_broken: bool, journ
         out.push(Need::SettingsBroken);
     }
     out.extend(journal_since.map(Need::JournalWaits));
+    out.extend(sleep_since.map(Need::SleepTime));
     out.extend(update.map(Need::Update));
     out
 }
@@ -86,16 +101,19 @@ mod tests {
     #[test]
     fn the_most_pressing_need_colours_the_dot() {
         let eight = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
+        let eleven = NaiveTime::from_hms_opt(23, 0, 0).unwrap();
         let tag = Tag { version: [0, 2, 0], build: 49 };
-        let all = needs(true, true, true, Some(eight), Some(tag));
-        assert_eq!(all, [Need::BreakDue, Need::ShortcutTaken, Need::SettingsBroken, Need::JournalWaits(eight), Need::Update(tag)]);
+        let all = needs(true, true, true, Some(eight), Some(eleven), Some(tag));
+        assert_eq!(all, [Need::BreakDue, Need::ShortcutTaken, Need::SettingsBroken, Need::JournalWaits(eight), Need::SleepTime(eleven), Need::Update(tag)]);
         assert_eq!(dot(&all), Some(AMBER));
-        let journal = needs(false, false, false, Some(eight), Some(tag));
+        let journal = needs(false, false, false, Some(eight), Some(eleven), Some(tag));
         assert_eq!((dot(&journal), journal[0].text().as_str()), (Some(GREEN), "Journal waits since 20:00"));
-        assert_eq!(dot(&needs(false, false, false, None, None)), None);
-        let update = needs(false, false, false, None, Some(tag));
+        let sleep = needs(false, false, false, None, Some(eleven), None);
+        assert_eq!((dot(&sleep), sleep[0].text().as_str()), (Some(SLEEP), "Bedtime since 23:00"));
+        assert_eq!(dot(&needs(false, false, false, None, None, None)), None);
+        let update = needs(false, false, false, None, None, Some(tag));
         assert_eq!((dot(&update), update[0].text().as_str()), (Some(GREEN), "Livae 0.2.0 (49) is out"));
-        let broken = needs(false, false, true, None, None);
+        let broken = needs(false, false, true, None, None, None);
         assert_eq!((dot(&broken), broken[0].text().as_str()), (Some(AMBER), "Settings file has an error"));
     }
 }

@@ -246,8 +246,9 @@ pub fn install(mtm: MainThreadMarker) {
     };
     panel.setContentView(Some(&root));
 
-    let apps = apps::scan();
-    let names = apps.iter().map(|a| a.name.clone()).collect();
+    // Scan installed apps off the main thread so launch stays instant; populate and refresh if open.
+    let apps = Vec::new();
+    let names = Vec::new();
     let launcher = Launcher {
         mtm,
         panel,
@@ -280,7 +281,22 @@ pub fn install(mtm: MainThreadMarker) {
         _controller: controller,
         _list: list,
     };
+    let init_recent = launcher.recent.clone();
     LAUNCHER.with(|cell| *cell.borrow_mut() = Some(launcher));
+    std::thread::spawn(move || {
+        let scanned = apps::scan();
+        apps::recent_scores(scanned.iter().map(|a| (a.name.clone(), a.path.clone())).collect(), init_recent);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            with(|l| {
+                l.names = scanned.iter().map(|a| a.name.clone()).collect();
+                l.apps = scanned;
+                if l.panel.isVisible() || crate::app::test_mode() {
+                    let q = l.field.stringValue().to_string();
+                    l.rebuild(&q);
+                }
+            });
+        });
+    });
     // Moving the caret with the arrow keys or the mouse changes no text: follow it here.
     let moved = block2::RcBlock::new(|_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
         with(|l| {

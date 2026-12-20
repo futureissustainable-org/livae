@@ -44,6 +44,8 @@ pub struct Settings {
     pub breaks: Breaks,
     /// The evening journal (the Vesper prompt).
     pub journal: Journal,
+    /// Gentle late-evening sleep nudges (off until turned on in Settings).
+    pub sleep: Sleep,
     /// Currency for money answers when none is named ("100 usd"); empty: the system's region decides.
     pub currency: String,
     /// Text expansion: typed triggers become their snippet in any app (off until turned on).
@@ -80,6 +82,7 @@ impl Settings {
             ignore_apps,
             breaks: Breaks::default(),
             journal: Journal::defaults_for(platform),
+            sleep: Sleep::default(),
             currency: String::new(),
             expansion: false,
             updates: true,
@@ -362,6 +365,30 @@ impl Default for Journal {
     }
 }
 
+/// Gentle late-evening sleep nudge: off until turned on in Settings. After `after` ("HH:MM", default 23:00),
+/// pops up calmly every `every_min` minutes (default 15) until sleep or silenced for the night.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sleep {
+    pub enabled: bool,
+    /// "HH:MM", local evening hour (default "23:00").
+    pub after: String,
+    /// Minutes between gentle nudges (default 15, minimum 1).
+    pub every_min: u32,
+}
+
+impl Default for Sleep {
+    fn default() -> Self {
+        Self { enabled: false, after: "23:00".into(), every_min: 15 }
+    }
+}
+
+impl Sleep {
+    pub fn schedule(&self) -> crate::sleep::SleepSchedule {
+        crate::sleep::SleepSchedule::new(&self.after, self.every_min)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self::defaults_for(Platform::current())
@@ -524,5 +551,15 @@ mod tests {
         assert_eq!(expand("~/Projects", home), home.join("Projects"));
         assert_eq!(expand("~\\Projects", home), home.join("Projects"));
         assert_eq!(expand(" /data ", home), PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn sleep_table_defaults_and_round_trip() {
+        let d = Sleep::default();
+        assert!(!d.enabled && d.after == "23:00" && d.every_min == 15);
+        let s = parse("[sleep]\nenabled = true\nafter = \"22:30\"\nevery_min = 20\n").unwrap();
+        assert!(s.sleep.enabled && s.sleep.after == "22:30" && s.sleep.every_min == 20);
+        // Existing files without [sleep] keep defaults cleanly.
+        assert_eq!(parse("glass = 0.8\n").unwrap().sleep, d);
     }
 }

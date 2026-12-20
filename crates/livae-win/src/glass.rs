@@ -98,6 +98,8 @@ pub const JOURNAL: isize = 7;
 pub const JOURNAL_VEIL: isize = 8;
 pub const NOTICE: isize = 9;
 pub const SNOOZE_PILL: isize = 10;
+pub const SLEEP: isize = 11;
+pub const SLEEP_VEIL: isize = 12;
 
 /// Space between the capsule and the card.
 pub const GAP: f32 = 10.0;
@@ -1799,7 +1801,7 @@ pub fn register() {
 extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let part = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        let passive = matches!(part, LAUNCHER_CARD | CLIP_CARD | HUD | JOURNAL_VEIL | NOTICE | SNOOZE_PILL);
+        let passive = matches!(part, LAUNCHER_CARD | CLIP_CARD | HUD | JOURNAL_VEIL | NOTICE | SNOOZE_PILL | SLEEP_VEIL);
         match msg {
             // The frame stays for DWM's backdrop but takes no room: the client area is the whole window.
             WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
@@ -1881,6 +1883,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             BREAK => crate::breaks::message(hwnd, msg, wparam, lparam),
             JOURNAL | JOURNAL_VEIL => crate::journal::message(hwnd, msg, wparam, lparam),
             SNOOZE_PILL => crate::pill::message(hwnd, msg, wparam, lparam),
+            SLEEP | SLEEP_VEIL => crate::sleep::message(hwnd, msg, wparam, lparam),
             _ => None,
         };
         if msg == WM_PAINT {

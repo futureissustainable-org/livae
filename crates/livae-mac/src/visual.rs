@@ -206,6 +206,7 @@ pub struct MetalRenderer {
     luma_dirty: bool,
     has_valid_tex: bool,
     cleared: bool,
+    last_drawable: (f64, f64),
     smoother: RangefinderSmoother,
 }
 
@@ -240,6 +241,7 @@ impl MetalRenderer {
             luma_dirty: false,
             has_valid_tex: false,
             cleared: true,
+            last_drawable: (0.0, 0.0),
             smoother: RangefinderSmoother::new(),
         })
     }
@@ -300,7 +302,10 @@ impl MetalRenderer {
         if drawable_w < 16.0 || drawable_h < 16.0 {
             return;
         }
-        self.layer.setDrawableSize(CGSize::new(drawable_w, drawable_h));
+        if (drawable_w, drawable_h) != self.last_drawable {
+            self.layer.setDrawableSize(CGSize::new(drawable_w, drawable_h));
+            self.last_drawable = (drawable_w, drawable_h);
+        }
         self.try_upload_pending();
 
         let (w, h) = (drawable_w as f32, drawable_h as f32);

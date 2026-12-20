@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{breaks, clipboard, config, expand, gate, glass, hotkeys, journal, launcher, liquid, pill, shell, sound, tray, update, year};
+use crate::{breaks, clipboard, config, expand, gate, glass, hotkeys, journal, launcher, liquid, pill, shell, sleep, sound, tray, update, year};
 
 const WM_RUN: u32 = WM_APP + 2;
 const WM_HOTKEY_PRESSED: u32 = WM_APP + 3;
@@ -44,6 +44,7 @@ const T_REOPEN: usize = 8;
 const T_BLINK: usize = 5;
 const T_BREAKS: usize = 6;
 const T_JOURNAL: usize = 7;
+const T_SLEEP: usize = 9;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 /// The display on/off notification, unregistered when Livae quits.
@@ -97,6 +98,77 @@ pub fn paste_soon() {
 pub fn blink_on() {
     unsafe {
         let _ = SetTimer(Some(main_hwnd()), T_BLINK, GetCaretBlinkTime().clamp(200, 1200), None);
+    }
+}
+
+/// Reschedule `T_BREAKS` from `breaks::next_tick_ms()` and `pill::active()` (0 wakeups/hr when disabled/away and no pill).
+pub fn reschedule_breaks() {
+    let hwnd = main_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    let ms = if pill::active() || (config::test_mode() && config::flag("--update-now")) {
+        Some(1000)
+    } else {
+        breaks::next_tick_ms()
+    };
+    unsafe {
+        match ms {
+            Some(ms) => {
+                let _ = SetTimer(Some(hwnd), T_BREAKS, ms, None);
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), T_BREAKS);
+            }
+        }
+    }
+}
+
+/// Reschedule `T_JOURNAL` to the exact journal deadline (0 wakeups/hr when disabled).
+pub fn reschedule_journal() {
+    let hwnd = main_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        match journal::next_check_ms() {
+            Some(ms) => {
+                let _ = SetTimer(Some(hwnd), T_JOURNAL, ms, None);
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), T_JOURNAL);
+            }
+        }
+    }
+}
+
+/// Reschedule `T_SLEEP` to the exact sleep-nudge deadline (0 wakeups/hr when disabled).
+pub fn reschedule_sleep() {
+    let hwnd = main_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        match sleep::next_check_ms() {
+            Some(ms) => {
+                let _ = SetTimer(Some(hwnd), T_SLEEP, ms, None);
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), T_SLEEP);
+            }
+        }
+    }
+}
+
+fn reschedule_retry() {
+    let hwnd = main_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    // 5 s only while retrying a contended shortcut; 30 s idle (120/hr vs 720/hr).
+    let ms = if !config::test_mode() && hotkeys::taken() { 5_000 } else { 30_000 };
+    unsafe {
+        let _ = SetTimer(Some(hwnd), T_RETRY, ms, None);
     }
 }
 
@@ -248,12 +320,14 @@ pub fn run() {
         }
     }
     unsafe {
-        let _ = SetTimer(Some(hwnd), T_RETRY, 5000, None);
         let _ = SetTimer(Some(hwnd), T_INDEX, 10 * 60 * 1000, None);
-        let _ = SetTimer(Some(hwnd), T_BREAKS, 1000, None);
-        let _ = SetTimer(Some(hwnd), T_JOURNAL, 30_000, None);
     }
     journal::install();
+    sleep::install();
+    reschedule_retry();
+    reschedule_breaks();
+    reschedule_journal();
+    reschedule_sleep();
     // A test copy leaves the real devices and Equalizer APO alone unless a check asks for them.
     if !config::test_mode() || std::env::var_os("LIVAE_TEST_SOUND").is_some() {
         sound::install();
@@ -286,6 +360,9 @@ pub fn run() {
     }
     if config::test_mode() && config::flag("--snooze-pill") {
         pill::show_test(config::value("--snooze-pill").and_then(|v| v.parse().ok()));
+    }
+    if config::flag("--sleep-nudge") {
+        sleep::show_test(config::value("--sleep-nudge").and_then(|v| v.parse().ok()));
     }
     if config::flag("--year") {
         year::show_test();
@@ -355,6 +432,8 @@ fn dump_tick() {
         breaks::dump()
     } else if config::flag("--snooze-pill") {
         pill::dump()
+    } else if config::flag("--sleep-nudge") {
+        sleep::dump()
     } else if config::flag("--journal") || config::flag("--game") {
         journal::dump()
     } else {
@@ -363,7 +442,7 @@ fn dump_tick() {
         }
         if clip { clipboard::dump() } else { launcher::dump() }
     };
-    let own = ["--year", "--break", "--journal", "--game", "--snooze-pill", "--sound"].iter().any(|f| config::flag(f));
+    let own = ["--year", "--break", "--journal", "--game", "--snooze-pill", "--sleep-nudge", "--sound"].iter().any(|f| config::flag(f));
     if !clip && !own && !launcher::ready() {
         text.push_str("# not ready after 15 s\n");
     }
@@ -403,6 +482,16 @@ fn tick() {
         launcher::settings_changed(&before, &after);
         clipboard::settings_changed(&before, &after);
         sound::settings_changed(&before, &after);
+        if before.breaks != after.breaks {
+            reschedule_breaks();
+        }
+        if before.journal != after.journal {
+            reschedule_journal();
+        }
+        if before.sleep != after.sleep {
+            sleep::settings_changed();
+            reschedule_sleep();
+        }
         if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
             livae_core::gaze::ensure_models_async(config::data_dir(), || {});
         }
@@ -412,6 +501,7 @@ fn tick() {
         hotkeys::retry();
         tray::update(main_hwnd());
     }
+    reschedule_retry();
 }
 
 fn command(cmd: u32) {
@@ -430,6 +520,12 @@ fn command(cmd: u32) {
         tray::BREAK_PAUSE_HOUR => breaks::pause_for(60),
         tray::BREAK_PAUSE_MORNING => breaks::pause_until_morning(),
         tray::BREAK_RESUME => breaks::resume(),
+        tray::SLEEP_SHOW => sleep::show(),
+        tray::SLEEP_OFF => {
+            sleep::dismiss_tonight();
+            reschedule_sleep();
+            tray::update(main_hwnd());
+        }
         tray::BREAK_LOOK_AWAY => {
             config::update(|s| {
                 s.breaks.mode = if s.breaks.mode == livae_core::settings::BreakMode::LookAway {
@@ -506,8 +602,19 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         }
                         // The same second drives the snooze capsule's countdown.
                         pill::tick();
+                        reschedule_breaks();
                     }
-                    T_JOURNAL => journal::check(),
+                    T_JOURNAL => {
+                        journal::check();
+                        reschedule_journal();
+                    }
+                    T_SLEEP => {
+                        sleep::check();
+                        reschedule_sleep();
+                        if !config::test_mode() {
+                            tray::update(hwnd);
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -566,6 +673,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                         breaks::set_asleep(false);
                         journal::check();
+                        reschedule_journal();
+                        sleep::check();
+                        reschedule_sleep();
                     }
                     PBT_POWERSETTINGCHANGE => {
                         // The console display: 0 off, 1 on, 2 dimmed.

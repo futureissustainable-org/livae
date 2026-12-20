@@ -251,9 +251,8 @@ fn read(path: &Path) -> io::Result<String> {
 
 /// The body lines of the entry for `date`, or None when that day has no entry.
 fn body_lines(content: &str, date: NaiveDate) -> Option<Vec<&str>> {
-    let prefix = format!("## {}", date_key(date));
     let lines: Vec<&str> = content.split('\n').collect();
-    let i = lines.iter().position(|l| l.starts_with(&prefix))?;
+    let i = lines.iter().position(|l| entry_date(l) == Some(date))?;
     Some(lines[i + 1..].iter().take_while(|l| entry_date(l).is_none()).copied().collect())
 }
 
@@ -413,9 +412,8 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
     let content = read(path)?;
     let (header, rest) = split_header(&content);
     let lines: Vec<&str> = rest.split('\n').collect();
-    let prefix = format!("## {}", date_key(day(now)));
-
-    let out = if let Some(i) = lines.iter().position(|l| l.starts_with(&prefix)) {
+    let target_day = day(now);
+    let out = if let Some(i) = lines.iter().position(|l| entry_date(l) == Some(target_day)) {
         let end = lines[i + 1..].iter().position(|l| entry_date(l).is_some()).map_or(lines.len(), |j| i + 1 + j);
         let mut out: Vec<&str> = lines[..=i].to_vec();
         out.extend(body.split('\n'));
@@ -621,6 +619,25 @@ impl Tracker {
     /// The countdown's last minute (under 60 seconds left): the capsule turns amber.
     pub fn final_minute(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> bool {
         self.countdown(s, now, done).is_some_and(|left| left < 60)
+    }
+
+    /// Seconds until the journal could next become due or roll over at 04:00 (clamped to `[1.0, 3600.0]` for DST
+    /// and clock-change safety), so platforms schedule one deadline wakeup instead of polling every 30 s all day.
+    pub fn next_check_secs(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> f64 {
+        let today = day(now);
+        let next_at = if done {
+            // Wake at the 04:00 day boundary so the menu-bar mark resets for the new day.
+            (today + TimeDelta::days(1)).and_hms_opt(DAY_ENDS_HOUR, 0, 0).unwrap_or(now + TimeDelta::hours(1))
+        } else if now < s.target(today) {
+            s.target(today)
+        } else if let Some(u) = self.until.filter(|u| now < *u) {
+            u
+        } else {
+            // Due now (e.g. suppressed temporarily by a running break or Vesper): retry in 30 s.
+            return 30.0;
+        };
+        let secs = (next_at - now).num_milliseconds() as f64 / 1000.0;
+        secs.clamp(1.0, 3600.0)
     }
 
     /// One line for the menu.
@@ -1109,5 +1126,22 @@ mod tests {
         assert!(e.is_complete(&keys));
         e.set_habit(EXERCISE, None);
         assert!(!e.is_complete(&keys));
+    }
+
+    #[test]
+    fn next_check_secs_sleeps_until_hour_snooze_or_four_am() {
+        let s = Schedule::new("20:00", 15, 3);
+        let mut t = Tracker::default();
+        // 19:40 -> exact 20 min (1200 s) to 20:00.
+        assert_eq!(t.next_check_secs(&s, at(31, 19, 40), false), 1200.0);
+        // 12:00 -> capped to 3600 s for DST safety.
+        assert_eq!(t.next_check_secs(&s, at(31, 12, 0), false), 3600.0);
+        // 20:05 not done and not snoozed -> due retry 30 s.
+        assert_eq!(t.next_check_secs(&s, at(31, 20, 5), false), 30.0);
+        // Snoozed 15 min -> exact 900 s.
+        t.snooze(&s, at(31, 20, 5));
+        assert_eq!(t.next_check_secs(&s, at(31, 20, 5), false), 900.0);
+        // Done at 03:45 -> exact 15 min (900 s) to 04:00 rollover.
+        assert_eq!(t.next_check_secs(&s, at(31, 3, 45), true), 900.0);
     }
 }

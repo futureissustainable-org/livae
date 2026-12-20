@@ -120,11 +120,22 @@ pub fn lane_image(size: NSSize) -> Retained<NSImage> {
     })
 }
 
+/// Cached 512 x 1 white fading hairline bitmap for views and custom canvases.
+pub fn hairline_image() -> Retained<NSImage> {
+    thread_local! {
+        static LINE: Retained<NSImage> = {
+            let strip = paint::hairline(512);
+            image([strip.clone(), strip], NSSize::new(512.0, 1.0))
+        };
+    }
+    LINE.with(Retained::clone)
+}
+
 /// A group's hairline (`livae_core::paint::hairline`): 1 pt tall, starting at the panel's edge and fading right, in
 /// `tint` (white on Livae's panels). Give it its frame.
 pub fn hairline(mtm: MainThreadMarker, tint: &NSColor) -> Retained<NSImageView> {
     thread_local! {
-        static LINE: Retained<NSImage> = {
+        static TEMPLATE: Retained<NSImage> = {
             let strip = paint::hairline(512);
             let img = image([strip.clone(), strip], NSSize::new(512.0, 1.0));
             img.setTemplate(true);
@@ -132,7 +143,7 @@ pub fn hairline(mtm: MainThreadMarker, tint: &NSColor) -> Retained<NSImageView> 
         };
     }
     let v = NSImageView::new(mtm);
-    LINE.with(|img| v.setImage(Some(img)));
+    TEMPLATE.with(|img| v.setImage(Some(img)));
     v.setImageScaling(NSImageScaling::ScaleAxesIndependently);
     v.setContentTintColor(Some(tint));
     v

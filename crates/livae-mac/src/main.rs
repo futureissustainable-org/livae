@@ -45,6 +45,8 @@ mod pill;
 #[cfg(target_os = "macos")]
 mod settings;
 #[cfg(target_os = "macos")]
+mod sleep;
+#[cfg(target_os = "macos")]
 mod sound;
 #[cfg(target_os = "macos")]
 mod system;

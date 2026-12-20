@@ -91,7 +91,8 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 #   its line name in the journal, so keep it when renaming). snooze_pill = false hides the countdown capsule after a snooze.\n\
 #   evening: \"journal-only\", \"journal-then-game\" (Save moves on to today's drill), \"game-then-journal\" or \"game-only\".\n\
 # [journal.drills]: pool = the drills today's is dealt from: sharp, flaw, dial, verdict, digits, groups, lexis, pulse,\n\
-#   chrono, trivia. mode = \"random\" (one of the pool each day, none twice before the pool is used up) or \"pick\" (always pick = \"id\").\n\n";
+#   chrono, trivia. mode = \"random\" (one of the pool each day, none twice before the pool is used up) or \"pick\" (always pick = \"id\").\n\
+# [sleep]: gentle late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\n";
 
 struct Current {
     settings: Settings,

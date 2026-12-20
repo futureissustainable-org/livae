@@ -79,6 +79,12 @@ fn draw(p: &mut Pill) {
     });
 }
 
+/// True when a snooze countdown or capsule needs 1 s ticks from `T_BREAKS`.
+pub fn active() -> bool {
+    left().is_some()
+        || PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false)
+}
+
 /// Every second, from the app: show, count on, or go away.
 pub fn tick() {
     let test = TEST.with(|t| t.borrow().is_some());
@@ -173,6 +179,7 @@ pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option
 pub fn show_test(seconds: Option<u64>) {
     TEST.with(|t| *t.borrow_mut() = Some(Instant::now() + Duration::from_secs(seconds.unwrap_or(900))));
     tick();
+    app::reschedule_breaks();
 }
 
 /// `--dump`: what the capsule shows and where.

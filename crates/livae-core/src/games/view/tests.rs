@@ -62,7 +62,7 @@ fn check(scene: &Scene, what: &str) {
             Item::Icon { x, y, size, .. } => (x, y, size, size),
             Item::Hairline { x, y, w } => (x, y, w, 1.0),
             Item::Line { x1, y1, x2, y2, .. } => (x1.min(x2), y1.min(y2), (x1 - x2).abs(), (y1 - y2).abs()),
-            Item::Curve { .. } | Item::Triangle { .. } => continue,
+            Item::Curve { .. } | Item::Triangle { .. } | Item::Glow { .. } | Item::Arc { .. } => continue,
         };
         assert!(x >= -12.0 && y >= -12.0 && x + w <= scene.w + 12.0 && y + h <= scene.h + 12.0, "{what}: {item:?} lies outside {}x{}", scene.w, scene.h);
         assert!(w >= 0.0 && h >= 0.0, "{what}: {item:?}");
@@ -1224,6 +1224,7 @@ fn esc(t: &str) -> String {
 
 fn svg(scene: &Scene, dx: f32, dy: f32) -> String {
     let mut out = String::new();
+    let mut glow_id = 0usize;
     for item in &scene.items {
         match item {
             Item::Fill { x, y, w, h, radius, color } => out += &format!(r#"<rect x="{}" y="{}" width="{w}" height="{h}" rx="{radius}" fill="{}"/>"#, x + dx, y + dy, css(*color)),
@@ -1270,6 +1271,32 @@ fn svg(scene: &Scene, dx: f32, dy: f32) -> String {
                 out += &format!(r#"<image x="{}" y="{}" width="{w}" height="{h}" href="data:image/png;base64,{}"/>"#, x + dx, y + dy, base64(&img.png()))
             }
             Item::Hairline { x, y, w } => out += &format!(r#"<rect x="{}" y="{}" width="{w}" height="1" fill="url(#hair)"/>"#, x + dx, y + dy),
+            Item::Glow { cx, cy, r, color } => {
+                glow_id += 1;
+                let id = format!("g{glow_id}");
+                let mid = color.alpha(color.a * 0.42);
+                let end = color.alpha(0.0);
+                out += &format!(
+                    r#"<defs><radialGradient id="{id}" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="{}"/><stop offset="40%" stop-color="{}"/><stop offset="100%" stop-color="{}"/></radialGradient></defs><circle cx="{}" cy="{}" r="{r}" fill="url(#{id})"/>"#,
+                    css(*color),
+                    css(mid),
+                    css(end),
+                    cx + dx,
+                    cy + dy,
+                );
+            }
+            Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color } => {
+                let s = start_deg.to_radians();
+                let e = (start_deg + sweep_deg).to_radians();
+                let (x0, y0) = (cx + dx + r * s.cos(), cy + dy + r * s.sin());
+                let (x1, y1) = (cx + dx + r * e.cos(), cy + dy + r * e.sin());
+                let large = if sweep_deg.abs() > 180.0 { 1 } else { 0 };
+                let sweep = if *sweep_deg >= 0.0 { 1 } else { 0 };
+                out += &format!(
+                    r#"<path d="M{x0:.2} {y0:.2} A{r} {r} 0 {large} {sweep} {x1:.2} {y1:.2}" fill="none" stroke="{}" stroke-width="{width}" stroke-linecap="round"/>"#,
+                    css(*color)
+                );
+            }
         }
     }
     out

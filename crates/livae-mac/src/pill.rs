@@ -156,13 +156,32 @@ fn hide() {
     });
 }
 
-/// Every second: show, count on, or go away.
+fn stop_timer() {
+    TIMER.with(|t| {
+        if let Some(old) = t.borrow_mut().take() {
+            old.invalidate();
+        }
+    });
+}
+
+fn ensure_timer() {
+    TIMER.with(|t| {
+        if t.borrow().is_none() {
+            let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
+            let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
+            timer.setTolerance(0.1);
+            *t.borrow_mut() = Some(timer);
+        }
+    });
+}
+
+/// Every second while a snooze countdown is active: show, count on, or go away (and stop the timer when idle).
 fn tick() {
     let mtm = MainThreadMarker::new().unwrap();
     let test = TEST.with(Cell::get).is_some();
     let left = left();
-    // Asked only while something counts down.
-    let quiet = left.is_some() && crate::breaks::quiet(mtm);
+    // Asked only while something counts down; never show over an active break.
+    let quiet = left.is_some() && (crate::breaks::quiet(mtm) || crate::breaks::on_screen());
     if left.is_none() {
         // A test's countdown is over once it has run out, shown or not: the journal's own snooze counts again.
         TEST.with(|t| t.set(None));
@@ -172,6 +191,7 @@ fn tick() {
         PillStep::Hide => return hide(),
         PillStep::Ended(end) => {
             hide();
+            stop_timer();
             // Run out (and not turned off, written or quiet): the note comes back now, not at the next half
             // minute. A test's own countdown opens the test note; the usual check would stay silent outside the
             // journal's hour. A test note already open is left as it is (opening it anew would empty it).
@@ -182,7 +202,10 @@ fn tick() {
             }
             return;
         }
-        PillStep::Rest => return,
+        PillStep::Rest => {
+            stop_timer();
+            return;
+        }
     };
     PILL.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -203,21 +226,24 @@ fn tick() {
 /// A click anywhere on the capsule: it goes, and the note opens early.
 fn clicked() {
     hide();
+    stop_timer();
     let test = TEST.with(|t| t.take()).is_some();
     // After this click's own event is done: opening the note makes another window key.
     dispatch2::DispatchQueue::main().exec_async(move || if test { crate::journal::show_test(None) } else { crate::journal::open_early() });
 }
 
-/// Start the capsule's clock.
-pub fn install(_mtm: MainThreadMarker) {
-    let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
-    TIMER.with(|t| *t.borrow_mut() = Some(timer));
+/// Demand-driven: starts no timer until a snooze actually begins (0 wakeups/hr while idle).
+pub fn install(_mtm: MainThreadMarker) {}
+
+/// Start ticking when a journal snooze or test countdown begins.
+pub fn wake() {
+    ensure_timer();
+    tick();
 }
 
 /// `--snooze-pill [seconds]` (test copies): the capsule counting down from `seconds` (15 minutes unless given);
 /// a click, or the countdown running out, opens the test note.
 pub fn show_test(seconds: Option<u64>) {
     TEST.with(|t| t.set(Some(Instant::now() + Duration::from_secs(seconds.unwrap_or(900)))));
-    tick();
+    wake();
 }

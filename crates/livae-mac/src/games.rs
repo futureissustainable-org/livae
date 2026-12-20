@@ -4,8 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use livae_core::games::view::{Align, Color, Item, Scene, Weight};
-use livae_core::paint;
+use livae_core::games::view::{Action, Align, Color, Item, Scene, Weight};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
@@ -151,6 +150,11 @@ impl Canvas {
         self.ivars().focused.get()
     }
 
+    /// Hit-test `(x, y)` directly against the currently displayed scene without rebuilding layout.
+    pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
+        self.ivars().scene.borrow().action_at(x, y)
+    }
+
     fn point(&self, event: &NSEvent) -> (f32, f32) {
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
         (p.x as f32, p.y as f32)
@@ -277,17 +281,43 @@ pub fn draw(scene: &Scene) {
                 unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *w, *h), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0, true, None) };
             }
             Item::Hairline { x, y, w } => {
-                // White fading right through the hairline's stops, in short pieces.
-                const PIECES: usize = 48;
-                let stops = paint::HAIRLINE_STOPS;
-                for k in 0..PIECES {
-                    let t = (k as f32 + 0.5) / PIECES as f32;
-                    let i = stops.windows(2).position(|s| t <= s[1].0).unwrap_or(stops.len() - 2);
-                    let (a, b) = (stops[i], stops[i + 1]);
-                    let alpha = a.1 + (b.1 - a.1) * ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
-                    NSColor::colorWithWhite_alpha(1.0, alpha as f64).setFill();
-                    NSBezierPath::fillRect(rect(x + w * k as f32 / PIECES as f32, *y, w / PIECES as f32 + 0.5, 1.0));
+                let image = ui::hairline_image();
+                unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *w, 1.0), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0, true, None) };
+            }
+            Item::Glow { cx, cy, r, color: c } => {
+                // Smooth radial quadratic falloff drawn as 24 concentric rings; below 8-bit quantization steps on OLED.
+                const RINGS: usize = 24;
+                let rf = *r as f64;
+                let (cx, cy) = (*cx as f64, *cy as f64);
+                let mut prev = 0.0f64;
+                for k in (1..=RINGS).rev() {
+                    let u = (k - 1) as f64 / RINGS as f64;
+                    let target = (c.a as f64) * (1.0 - u) * (1.0 - u);
+                    let delta = ((target - prev) / (1.0 - prev).max(1e-3)).clamp(0.0, 1.0);
+                    prev = target;
+                    if delta <= 0.0005 {
+                        continue;
+                    }
+                    let rad = rf * (k as f64 / RINGS as f64);
+                    color(Color { a: delta as f32, ..*c }).setFill();
+                    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(cx - rad, cy - rad), NSSize::new(2.0 * rad, 2.0 * rad))).fill();
                 }
+            }
+            Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color: c } => {
+                let path = NSBezierPath::bezierPath();
+                // In our flipped NSView (isFlipped = true), positive angle runs clockwise from +x, matching Scene::Arc.
+                let end_deg = start_deg + sweep_deg;
+                path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    point((*cx, *cy)),
+                    *r as f64,
+                    *start_deg as f64,
+                    end_deg as f64,
+                    *sweep_deg < 0.0,
+                );
+                path.setLineWidth(*width as f64);
+                path.setLineCapStyle(NSLineCapStyle::Round);
+                color(*c).setStroke();
+                path.stroke();
             }
         }
     }
