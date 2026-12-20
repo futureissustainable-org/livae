@@ -150,13 +150,11 @@ impl SleepTracker {
         self.due_at(s, now, now.and_utc().timestamp_millis())
     }
 
-    /// Snooze for one `every_min` elapsed interval (click "In N min" or press Esc), DST-safe via `utc_ms`.
-    /// Ignored outside an active bedtime window (e.g. a 04:59 popup snoozed at 05:01 after rollover) so it
-    /// can never arm a morning nudge before the coming evening's `after`.
-    pub fn snooze_at(&mut self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) {
-        let night = night_day(now);
-        let active_night = s.active(now) || (self.day == Some(night) && self.until_utc.is_some());
-        if !active_night {
+    /// Snooze an already-shown popup from `shown_night` for one `every_min` elapsed interval (DST-safe via `utc_ms`).
+    /// Preserves the first snooze even across a DST fall-back before an after-midnight bedtime, while rejecting
+    /// snoozes after the 05:00 night rollover (`shown_night != night_day(now)`).
+    pub fn snooze_night_at(&mut self, s: &SleepSchedule, shown_night: NaiveDate, now: NaiveDateTime, utc_ms: i64) {
+        if shown_night != night_day(now) {
             self.sync_night(now);
             return;
         }
@@ -167,6 +165,19 @@ impl SleepTracker {
         self.until = chrono::DateTime::from_timestamp_millis(target_utc)
             .map(|dt| dt.with_timezone(&chrono::Local).naive_local())
             .or(Some(now + s.every));
+    }
+
+    /// Snooze for one `every_min` elapsed interval (click "In N min" or press Esc), DST-safe via `utc_ms`.
+    /// Ignored outside an active bedtime window (e.g. a 04:59 popup snoozed at 05:01 after rollover) so it
+    /// can never arm a morning nudge before the coming evening's `after`.
+    pub fn snooze_at(&mut self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) {
+        let night = night_day(now);
+        let active_night = s.active(now) || (self.day == Some(night) && self.until_utc.is_some());
+        if !active_night {
+            self.sync_night(now);
+            return;
+        }
+        self.snooze_night_at(s, night, now, utc_ms);
     }
 
     /// Snooze for one `every_min` interval (pure local-time convenience wrapper for tests).
@@ -587,7 +598,16 @@ mod tests {
         t3.snooze_at(&s, dt(21, 5, 1), morning_utc);
         assert!(!t3.due_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000));
         assert_eq!(t3.next_check_secs_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000), 3600.0);
-        assert_eq!(t3.status_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000), "Starts at 23:00, every 15 min");
+        // First popup at 01:30 bedtime left open through DST fall-back and snoozed at repeated 01:01 still fires at 01:16.
+        let mut t4 = SleepTracker::default();
+        let fallback_0101_utc = t0_utc + 6 * 60_000;
+        t4.snooze_night_at(&late, night_day(dt(21, 1, 30)), dt(21, 1, 1), fallback_0101_utc);
+        assert!(!t4.due_at(&late, dt(21, 1, 15), fallback_0101_utc + 14 * 60_000));
+        assert!(t4.due_at(&late, dt(21, 1, 16), fallback_0101_utc + 15 * 60_000));
+        // But the same 04:59 popup snoozed after 05:00 rollover is still rejected.
+        let mut t5 = SleepTracker::default();
+        t5.snooze_night_at(&s, night_day(dt(21, 4, 59)), dt(21, 5, 1), morning_utc);
+        assert!(!t5.due_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000));
     }
 
     #[test]

@@ -248,7 +248,8 @@ impl Ui {
         self.backdrop.setFrame_display(frame, false);
         unsafe { self.backdrop.addChildWindow_ordered(&self.window, NSWindowOrderingMode::Above) };
         self.showing.set(true);
-        self.shown_night.set(Some(core::night_day(self.current_now())));
+        let cur = self.current_now();
+        self.shown_night.set((!self.is_preview.get() || schedule().active(cur)).then(|| core::night_day(cur)));
         self.armed.set(false);
         self.hover.set(None);
         self.focus.set(None);
@@ -286,7 +287,9 @@ impl Ui {
                 if !u.showing.get() {
                     return;
                 }
-                if !u.is_preview.get() && (!config::with(|c| c.sleep.enabled) || !schedule().active(core::now())) {
+                if !u.is_preview.get()
+                    && (!config::with(|c| c.sleep.enabled) || u.shown_night.get() != Some(core::night_day(core::now())))
+                {
                     u.dismiss();
                     auto_closed = true;
                 } else {
@@ -399,19 +402,17 @@ fn handle_press(press: Press, from_keyboard: bool) {
     match press {
         Press::Snooze => {
             let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            let was_preview = with_ui(|u| u.is_preview.get()).unwrap_or(false);
-            if !was_preview || s.active(now) {
-                SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
+            let shown_night = with_ui(|u| u.shown_night.get()).flatten();
+            if let Some(night) = shown_night {
+                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
             }
             with_ui(|u| u.dismiss());
             reschedule();
             changed();
         }
         Press::DismissTonight => {
-            let (s, now) = (schedule(), core::now());
-            let (was_preview, shown_night) = with_ui(|u| (u.is_preview.get(), u.shown_night.get())).unwrap_or((false, None));
-            if !was_preview || s.active(now) {
-                let night = shown_night.unwrap_or_else(|| core::night_day(now));
+            let shown_night = with_ui(|u| u.shown_night.get()).flatten();
+            if let Some(night) = shown_night {
                 SCHED.with(|x| x.borrow_mut().tracker.dismiss_night(night));
             }
             with_ui(|u| u.dismiss());
@@ -431,7 +432,9 @@ fn handle_press(press: Press, from_keyboard: bool) {
                 }
             }
             let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
+            if let Some(night) = with_ui(|u| u.shown_night.get()).flatten() {
+                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
+            }
             with_ui(|u| u.dismiss());
             reschedule();
             changed();
