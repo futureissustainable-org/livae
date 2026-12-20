@@ -303,8 +303,11 @@ impl Scheduler {
             return self.close();
         }
         // On a coarse dynamic wakeup exiting any prior suppression (weekend/focus/other-app/disabled/paused),
-        // cap transition credit to 1 s independent of current rules (e.g. toggling `weekends_off` off on Saturday).
-        if was_suppressed {
+        // cap transition credit to 1 s independent of current rules, and also cap weekend/focus/other-app exits
+        // after a manual break finishes on a weekend before Monday rollover.
+        if was_suppressed
+            || prev.is_some_and(|l| l.other_app || l.focus || (r.weekends_off && matches!(l.local.weekday(), Weekday::Sat | Weekday::Sun)))
+        {
             dt = dt.min(1.0);
         }
 
@@ -1286,6 +1289,25 @@ mod tests {
         // 30 minutes into the hourly Saturday interval, user turns off `weekends_off`.
         r.weekends_off = false;
         let act = s.tick_with_interval(&r, make_tick(1800.0, sat + Duration::seconds(1800), false, 0.0), 3600.0);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn manual_break_finishing_sunday_night_does_not_trigger_break_at_monday_midnight() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let sun_2330 = NaiveDate::from_ymd_opt(2026, 11, 8).unwrap().and_hms_opt(23, 30, 0).unwrap();
+        let _ = s.tick(&r, make_tick(0.0, sun_2330, false, 0.0));
+        assert!(matches!(s.start_now(&r, 0.0, Some(false)), Action::Start(_)));
+        // Manual 20 s break finishes at Sunday 23:30:20 while `weekends_off` is true.
+        assert_eq!(s.tick(&r, make_tick(20.0, sun_2330 + Duration::seconds(20), false, 0.0)), Action::End);
+        let wait = s.next_tick_secs(&r).unwrap();
+        assert!((wait - 1780.0).abs() < 1.0);
+        // Monday 00:00:00 wakeup after 1780 s of remaining Sunday must NOT dump 1780 s into `worked`.
+        let mon_0000 = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let act = s.tick_with_interval(&r, make_tick(1800.0, mon_0000, false, 0.0), wait);
         assert_eq!(act, Action::None);
         assert_eq!(s.running(), None);
         assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));

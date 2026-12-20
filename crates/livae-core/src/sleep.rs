@@ -151,7 +151,15 @@ impl SleepTracker {
     }
 
     /// Snooze for one `every_min` elapsed interval (click "In N min" or press Esc), DST-safe via `utc_ms`.
+    /// Ignored outside an active bedtime window (e.g. a 04:59 popup snoozed at 05:01 after rollover) so it
+    /// can never arm a morning nudge before the coming evening's `after`.
     pub fn snooze_at(&mut self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) {
+        let night = night_day(now);
+        let active_night = s.active(now) || (self.day == Some(night) && self.until_utc.is_some());
+        if !active_night {
+            self.sync_night(now);
+            return;
+        }
         self.sync_night(now);
         self.nudges = self.nudges.saturating_add(1);
         let target_utc = utc_ms.saturating_add(s.every.num_milliseconds());
@@ -163,6 +171,12 @@ impl SleepTracker {
 
     /// Snooze for one `every_min` interval (pure local-time convenience wrapper for tests).
     pub fn snooze(&mut self, s: &SleepSchedule, now: NaiveDateTime) {
+        let night = night_day(now);
+        let active_night = s.active(now) || (self.day == Some(night) && self.until_utc.is_some());
+        if !active_night {
+            self.sync_night(now);
+            return;
+        }
         let utc_ms = now.and_utc().timestamp_millis();
         self.sync_night(now);
         self.nudges = self.nudges.saturating_add(1);
@@ -236,10 +250,14 @@ impl SleepTracker {
             return "Off for tonight".into();
         }
         if self.day == Some(night)
-            && self.until_utc.is_some_and(|u| utc_ms < u)
-            && let Some(u) = self.until
+            && let Some(u_utc) = self.until_utc
         {
-            return format!("Next nudge at {}", u.format("%H:%M"));
+            if utc_ms < u_utc
+                && let Some(u) = self.until
+            {
+                return format!("Next nudge at {}", u.format("%H:%M"));
+            }
+            return "Time for sleep".into();
         }
         if !s.active(now) {
             return format!("Starts at {}, every {} min", s.after.format("%H:%M"), s.every_min);
@@ -561,6 +579,15 @@ mod tests {
         assert!(!t2.due_at(&late, dt(21, 1, 9), t0_utc + 14 * 60_000));
         assert_eq!(t2.next_check_secs_at(&late, dt(21, 1, 9), t0_utc + 14 * 60_000), 60.0);
         assert!(t2.due_at(&late, dt(21, 1, 10), t15_utc));
+        assert_eq!(t2.status_at(&late, dt(21, 1, 10), t15_utc), "Time for sleep");
+
+        // Snoozing a 04:59 popup at 05:01 (after night rollover) must NOT arm a 05:16 morning nudge.
+        let mut t3 = SleepTracker::default();
+        let morning_utc = t0_utc + 4 * 3_600_000;
+        t3.snooze_at(&s, dt(21, 5, 1), morning_utc);
+        assert!(!t3.due_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000));
+        assert_eq!(t3.next_check_secs_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000), 3600.0);
+        assert_eq!(t3.status_at(&s, dt(21, 5, 16), morning_utc + 15 * 60_000), "Starts at 23:00, every 15 min");
     }
 
     #[test]
