@@ -177,8 +177,10 @@ impl Ui {
         };
         let fresh = !self.showing;
         self.showing = true;
-        let cur = self.current_now();
-        self.shown_night = (!self.is_preview || schedule().active(cur)).then(|| core::night_day(cur));
+        let real_now = core::now();
+        // Simulated `--sleep-nudge` previews never mutate the real schedule; daytime manual previews do not either.
+        let tracks_real = self.preview_now.is_none() && (!self.is_preview || schedule().active(real_now));
+        self.shown_night = tracks_real.then(|| core::night_day(real_now));
         self.armed = false;
         self.hover = None;
         self.focus = None;
@@ -394,13 +396,20 @@ pub fn dismiss_tonight() {
 
 pub fn settings_changed() {
     SCHED.with(|s| s.borrow_mut().tracker.reset_for_settings());
-    if !config::get().sleep.enabled {
-        with(|u| {
-            if u.showing && !u.is_preview {
-                u.dismiss();
+    let keep_open = config::get().sleep.enabled && schedule().active(core::now());
+    with(|u| {
+        if u.showing {
+            if !keep_open {
+                u.shown_night = None;
+                if !u.is_preview {
+                    u.dismiss();
+                    return;
+                }
             }
-        });
-    }
+            u.rebuild_scene();
+            u.draw();
+        }
+    });
 }
 
 pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {

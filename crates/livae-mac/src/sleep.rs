@@ -248,8 +248,10 @@ impl Ui {
         self.backdrop.setFrame_display(frame, false);
         unsafe { self.backdrop.addChildWindow_ordered(&self.window, NSWindowOrderingMode::Above) };
         self.showing.set(true);
-        let cur = self.current_now();
-        self.shown_night.set((!self.is_preview.get() || schedule().active(cur)).then(|| core::night_day(cur)));
+        let real_now = core::now();
+        // Simulated `--sleep-nudge` previews never mutate the real schedule; daytime manual previews do not either.
+        let tracks_real = self.preview_now.get().is_none() && (!self.is_preview.get() || schedule().active(real_now));
+        self.shown_night.set(tracks_real.then(|| core::night_day(real_now)));
         self.armed.set(false);
         self.hover.set(None);
         self.focus.set(None);
@@ -517,13 +519,19 @@ pub fn install(mtm: MainThreadMarker) {
 
 pub fn settings_changed() {
     SCHED.with(|s| s.borrow_mut().tracker.reset_for_settings());
-    if !config::with(|c| c.sleep.enabled) {
-        with_ui(|u| {
-            if u.showing.get() && !u.is_preview.get() {
-                u.dismiss();
+    let keep_open = config::with(|c| c.sleep.enabled) && schedule().active(core::now());
+    with_ui(|u| {
+        if u.showing.get() {
+            if !keep_open {
+                u.shown_night.set(None);
+                if !u.is_preview.get() {
+                    u.dismiss();
+                    return;
+                }
             }
-        });
-    }
+            u.refresh();
+        }
+    });
     reschedule();
     changed();
 }
