@@ -39,7 +39,7 @@ impl Need {
             Need::ShortcutTaken => "A shortcut is taken".into(),
             Need::SettingsBroken => "Settings file has an error".into(),
             Need::JournalWaits(at) => format!("Journal waits since {}", at.format("%H:%M")),
-            Need::SleepTime(at) => format!("Bedtime since {}", at.format("%H:%M")),
+            Need::SleepTime(at) => format!("Past bedtime since {}", at.format("%H:%M")),
             Need::Update(tag) => format!("Livae {tag} is out"),
         }
     }
@@ -109,7 +109,7 @@ mod tests {
         let journal = needs(false, false, false, Some(eight), Some(eleven), Some(tag));
         assert_eq!((dot(&journal), journal[0].text().as_str()), (Some(GREEN), "Journal waits since 20:00"));
         let sleep = needs(false, false, false, None, Some(eleven), None);
-        assert_eq!((dot(&sleep), sleep[0].text().as_str()), (Some(SLEEP), "Bedtime since 23:00"));
+        assert_eq!((dot(&sleep), sleep[0].text().as_str()), (Some(SLEEP), "Past bedtime since 23:00"));
         assert_eq!(dot(&needs(false, false, false, None, None, None)), None);
         let update = needs(false, false, false, None, None, Some(tag));
         assert_eq!((dot(&update), update[0].text().as_str()), (Some(GREEN), "Livae 0.2.0 (49) is out"));

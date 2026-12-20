@@ -1442,7 +1442,8 @@ fn build(mtm: MainThreadMarker) {
     p.row("Settings file", &[(&edit, BUTTON_W, CONTROL_H)], Some(&edit_help));
     views.push(v);
 
-    // Sleep (Cmd+8): gentle late-evening sleep nudge on a configurable hour and interval.
+    // Sleep (Cmd+8, last so Cmd+1 to 7 stay where they were): the nudge on or off with what it will do next, then
+    // the bedtime and how often it comes back, then a look at the card. The same three groups as Breaks and Journal.
     let v = pane_view();
     let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
     p.title("Sleep");
@@ -1455,7 +1456,7 @@ fn build(mtm: MainThreadMarker) {
         SLEEP_AFTER.iter().position(|&t| t == s.sleep.after).unwrap_or(4),
         sel!(sleepAfterChanged:),
     );
-    p.row("Start after", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
+    p.row("Bedtime", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
     let sleep_every = popup(
         SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect(),
         SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min).unwrap_or(2),
@@ -1465,7 +1466,7 @@ fn build(mtm: MainThreadMarker) {
     p.group();
     let sleep_preview = button("Preview…", sel!(previewSleep:));
     let sleep_help = help();
-    sleep_help.setStringValue(ns_string!("A calm evening prompt until you wind down or turn it off for the night"));
+    sleep_help.setStringValue(ns_string!("Comes at bedtime and returns until you sleep or turn it off for the night"));
     p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
     views.push(v);
 

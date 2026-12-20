@@ -187,7 +187,7 @@ pub enum Item {
     Lane { x: f32, y: f32, w: f32, h: f32 },
     /// A group's hairline, fading right (`paint::HAIRLINE_STOPS`).
     Hairline { x: f32, y: f32, w: f32 },
-    /// A soft radial glow centred at `(cx, cy)` with radius `r`, fading smoothly from `color` to transparent.
+    /// A soft radial glow centred at `(cx, cy)` with radius `r`, fading from `color` to nothing along `glow_falloff`.
     Glow { cx: f32, cy: f32, r: f32, color: Color },
     /// A circular stroke arc centred at `(cx, cy)` with radius `r`, starting at `start_deg` (0° = +x, clockwise in
     /// y-down screen space) and sweeping `sweep_deg` degrees, with round caps.
@@ -367,6 +367,23 @@ impl Scene {
             self.stroke(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow, radius + grow, grow, color.alpha(a * strength));
         }
     }
+}
+
+/// A glow's falloff: how much of its colour shows at `u` of its radius (0 at the centre, 1 at the edge). One curve
+/// for every renderer (AppKit's rings, Direct2D's and the proofs' gradient stops), so a glow is the same light on the
+/// Mac, on Windows and in the proofs.
+pub fn glow_falloff(u: f32) -> f32 {
+    let t = (1.0 - u).clamp(0.0, 1.0);
+    t * t
+}
+
+/// The falloff as gradient stops (place, share of the colour) for renderers that draw a glow as a radial gradient:
+/// nine are within half a percent of the curve.
+pub fn glow_stops() -> [(f32, f32); 9] {
+    std::array::from_fn(|i| {
+        let u = i as f32 / 8.0;
+        (u, glow_falloff(u))
+    })
 }
 
 /// A text style: the few the games use.

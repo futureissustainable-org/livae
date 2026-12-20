@@ -378,7 +378,7 @@ pub fn waiting_since() -> Option<core::NaiveTime> {
 
 pub fn status_line() -> String {
     if !config::get().sleep.enabled {
-        return "Off".into();
+        return "Sleep nudge off".into();
     }
     let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
     SCHED.with(|x| x.borrow().tracker.status_at(&s, now, utc))

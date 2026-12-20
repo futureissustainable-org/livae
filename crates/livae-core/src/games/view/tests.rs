@@ -1274,16 +1274,8 @@ fn svg(scene: &Scene, dx: f32, dy: f32) -> String {
             Item::Glow { cx, cy, r, color } => {
                 glow_id += 1;
                 let id = format!("g{glow_id}");
-                let mid = color.alpha(color.a * 0.42);
-                let end = color.alpha(0.0);
-                out += &format!(
-                    r#"<defs><radialGradient id="{id}" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="{}"/><stop offset="40%" stop-color="{}"/><stop offset="100%" stop-color="{}"/></radialGradient></defs><circle cx="{}" cy="{}" r="{r}" fill="url(#{id})"/>"#,
-                    css(*color),
-                    css(mid),
-                    css(end),
-                    cx + dx,
-                    cy + dy,
-                );
+                let stops: String = glow_stops().iter().map(|(u, share)| format!(r#"<stop offset="{:.1}%" stop-color="{}"/>"#, u * 100.0, css(color.alpha(color.a * share)))).collect();
+                out += &format!(r#"<defs><radialGradient id="{id}" cx="50%" cy="50%" r="50%">{stops}</radialGradient></defs><circle cx="{}" cy="{}" r="{r}" fill="url(#{id})"/>"#, cx + dx, cy + dy);
             }
             Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color } => {
                 let s = start_deg.to_radians();

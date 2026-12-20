@@ -1,13 +1,15 @@
-//! Late-evening Sleep Nudge: a calm, atmospheric OLED glass popup appearing every configurable N minutes after a
-//! configurable evening hour (e.g. 23:00 every 15 min), gently nudging the user toward sleep.
+//! Late-evening Sleep Nudge: a calm glass card that comes at a chosen bedtime and returns every N minutes (23:00,
+//! every 15 min by default) until the user sleeps, pushes it back or turns it off for the night.
 //!
 //! Shared across macOS and Windows: scheduling (`SleepSchedule`, `SleepTracker`) and layout (`Face::lay` -> `Scene`)
-//! live here once so both apps draw the exact same nocturnal circadian horizon, typography, and controls.
+//! live here once, so both apps draw the same card. The card is one drawing: the night as a half circle standing on
+//! the horizon (the card's hairline), bedtime at its left foot and four hours later at its right, an orb at now, the
+//! clock inside; under the horizon one calm line and the footer.
 
 pub use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 
 use crate::games::view::{
-    Action, Align, Color, Scene, Style, Weight, ACTION, INK, LINE, LINE_STRONG, SECONDARY, SURFACE, SURFACE_HOVER, TEXT,
+    Action, Align, Color, Scene, Style, Weight, ACTION, INK, LINE_STRONG, SECONDARY, SURFACE, SURFACE_HOVER, TEXT,
 };
 use crate::icons::Icon;
 
@@ -15,14 +17,35 @@ use crate::icons::Icon;
 /// any "Off tonight" dismissal or nudge count resets cleanly for the coming evening.
 pub const NIGHT_ENDS_HOUR: u32 = 5;
 
-/// Panel dimensions in logical points (matches Livae's centered glass card family).
+/// Panel dimensions in logical points (Livae's centred glass card family: the same 32 pt sides, 40 pt footer pills
+/// and 24 pt bottom as the evening journal).
 pub const W: f32 = 520.0;
-pub const H: f32 = 384.0;
+pub const H: f32 = 352.0;
 const SIDE: f32 = 32.0;
 const INNER: f32 = W - 2.0 * SIDE;
+/// The horizon: the card's one hairline (DESIGN rule 7). The night's arch stands on it, so the dial and the line
+/// are one drawing and nothing floats between them.
+const HORIZON: f32 = 200.0;
+/// The arch: a half circle from bedtime (left foot) to four hours later (right foot).
+const ARCH_R: f32 = 152.0;
+const SPAN_MIN: u32 = 240;
+/// Degrees up from the left foot where the lit arc's core (2.5 pt) and its halo (6 pt) begin: half their widths.
+const CORE_LIFT: f32 = 0.5;
+const HALO_LIFT: f32 = 1.2;
+/// From an arch foot out to its time, and that time's box.
+const ANCHOR_GAP: f32 = 16.0;
+const ANCHOR_W: f32 = 48.0;
+/// Footer pills are 40 pt tall like the journal's; a press counts on the full 44 pt target around them.
 const FOOTER_H: f32 = 40.0;
+const HIT_H: f32 = 44.0;
 const BOTTOM: f32 = 24.0;
-const PILL_PAD: f32 = 18.0;
+/// Left and right of a footer label: the quiet text button, then the two pills.
+const QUIET_PAD: f32 = 12.0;
+const PILL_PAD: f32 = 20.0;
+const PILL_GAP: f32 = 8.0;
+/// "Sleep now" and "Press again" share one width, so arming never moves the footer.
+const PRIMARY_W: f32 = 120.0;
+const SNOOZE_MIN_W: f32 = 96.0;
 
 /// Cool moonlit silver-blue for early bedtime nudges (< 60 min past bedtime).
 pub const MOONLIGHT: Color = Color::rgb([0x98, 0xb6, 0xeb]);
@@ -211,7 +234,7 @@ impl SleepTracker {
         self.dismiss_night(night_day(now));
     }
 
-    /// Re-enable if previously silenced tonight (e.g. opened manually from the menu or settings changed).
+    /// Clear any active snooze deadline when schedule settings change (leaves an explicit "Off tonight" dismissal intact).
     pub fn reset_for_settings(&mut self) {
         self.until = None;
         self.until_utc = None;
@@ -257,7 +280,8 @@ impl SleepTracker {
     /// One-line status for Settings and the menu (DST-safe via `utc_ms`).
     pub fn status_at(&self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) -> String {
         let night = night_day(now);
-        if self.dismissed == Some(night) && s.active(now) {
+        // Also before bedtime: "Off for Tonight" in the menu works all day, and the line must not still promise a start.
+        if self.dismissed == Some(night) {
             return "Off for tonight".into();
         }
         if self.day == Some(night)
@@ -330,22 +354,17 @@ impl Face {
         LINES[idx]
     }
 
-    /// Subtitle beneath the clock ("Bedtime · 23:00", "30 min past 23:00", "1 h 15 min past 23:00").
+    /// The line under the clock: "Bedtime", "30 min past bedtime", "1 h 15 min past bedtime"; "Before bedtime"
+    /// for a daytime preview. The hour itself is not repeated here: it stands at the arch's left foot.
     pub fn subtitle(&self) -> String {
-        let at = self.after.format("%H:%M");
-        let mins = self.minutes_past();
-        if mins == 0 {
-            format!("Bedtime · {at}")
-        } else if mins < 60 {
-            format!("{mins} min past {at}")
-        } else {
-            let h = mins / 60;
-            let m = mins % 60;
-            if m == 0 {
-                format!("{h} h past {at}")
-            } else {
-                format!("{h} h {m} min past {at}")
-            }
+        let sched = SleepSchedule { after: self.after, every: TimeDelta::minutes(self.every_min.max(1).into()), every_min: self.every_min.max(1) };
+        let Some(mins) = sched.minutes_past(self.now) else { return "Before bedtime".into() };
+        let (h, m) = (mins / 60, mins % 60);
+        match (h, m) {
+            (0, 0) => "Bedtime".into(),
+            (0, m) => format!("{m} min past bedtime"),
+            (h, 0) => format!("{h} h past bedtime"),
+            (h, m) => format!("{h} h {m} min past bedtime"),
         }
     }
 
@@ -353,11 +372,11 @@ impl Face {
         self.hover == Some(a)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The family's keyboard outline (1 pt of the focus grey, 2 pt of air), as on the journal's footer.
+    #[allow(clippy::too_many_arguments)] // a box, a radius
     fn ring(&self, s: &mut Scene, a: Action, x: f32, y: f32, w: f32, h: f32, radius: f32) {
         if self.focus == Some(a) {
-            // Offset outward by 3 pt so a focused light pill ("Press again") keeps crisp dark air before its ring.
-            s.ring(x - 3.0, y - 3.0, w + 6.0, h + 6.0, radius + 3.0);
+            s.ring(x, y, w, h, radius);
         }
     }
 
@@ -366,127 +385,124 @@ impl Face {
         let mut s = Scene::new(W, H);
         let mins = self.minutes_past();
         let accent = if mins >= 60 { LATE_AMBER } else { MOONLIGHT };
-        // Honest 4-hour circadian watch sweep across the 180-degree night arch (0..240 min).
-        let share = (mins as f32 / 240.0).clamp(0.0, 1.0);
-        let sweep = 180.0 * share;
+        // An honest four-hour sweep along the half circle: bedtime at the left foot, four hours on at the right.
+        let sweep = 180.0 * (mins as f32 / SPAN_MIN as f32).clamp(0.0, 1.0);
+        let lit = sweep > 0.5;
 
-        // 1. Two-layer soft nocturnal aurora behind the arch, shifting cool silver-blue -> warm lunar amber past +1 h.
+        // 1. The sky: two quiet layers of the night's colour above the horizon, gone before they reach it.
         let cx = W / 2.0;
-        let cy = 172.0;
-        let r = 114.0;
-        s.glow_radial(cx, 124.0, 148.0, accent.alpha(0.085));
-        s.glow_radial(cx, 88.0, 72.0, accent.alpha(0.065));
+        let cy = HORIZON + 0.5;
+        let r = ARCH_R;
+        s.glow_radial(cx, 112.0, 168.0, accent.alpha(0.10));
+        s.glow_radial(cx, 108.0, 88.0, accent.alpha(0.07));
 
-        // 2. Precision 180-degree circadian horizon arch with exact 4-hour graduations (major = 1 h, minor = 30 min).
-        s.arc(cx, cy, r, -180.0, 180.0, 1.5, Color::white(0.10));
-        for i in 0..=8 {
-            let deg = -180.0 + (i as f32) * 22.5;
-            let rad = deg.to_radians();
+        // 2. The horizon (the signature hairline from the card's left edge, fading right) and the arch standing on it.
+        s.hairline(0.0, HORIZON, W);
+        s.arc(cx, cy, r, -180.0, 180.0, 1.5, Color::white(0.12));
+        // A chapter ring just inside the track: each hour a longer mark, each half hour a short one. The feet need
+        // none (their times are written out), and the hours already behind take the night's colour.
+        for i in 1..8 {
+            let at = i as f32 * 22.5;
+            let rad = (-180.0 + at).to_radians();
             let (cos, sin) = (rad.cos(), rad.sin());
-            let major = i % 2 == 0;
-            let inner = if major { r - 7.5 } else { r - 4.5 };
-            let outer = r - 1.5;
-            s.line(
-                cx + inner * cos,
-                cy + inner * sin,
-                cx + outer * cos,
-                cy + outer * sin,
-                if major { 1.2 } else { 1.0 },
-                Color::white(if major { 0.24 } else { 0.11 }),
-            );
+            let hour = i % 2 == 0;
+            let (inner, outer) = (if hour { r - 11.0 } else { r - 8.0 }, r - 5.0);
+            let color = match (lit && at <= sweep, hour) {
+                (true, true) => accent.alpha(0.62),
+                (true, false) => accent.alpha(0.34),
+                (false, true) => Color::white(0.30),
+                (false, false) => Color::white(0.15),
+            };
+            s.line(cx + inner * cos, cy + inner * sin, cx + outer * cos, cy + outer * sin, if hour { 1.25 } else { 1.0 }, color);
         }
 
-        // Whisper-quiet horizon endpoint anchors matching the 4-hour span (caption 12 px uses text colour per DESIGN.md).
-        let anchor_style = Style::new(12.0, Weight::Regular, 16.0).figures();
-        let start_label = self.after.format("%H:%M").to_string();
-        let end_label = (self.after + TimeDelta::hours(4)).format("%H:%M").to_string();
-        s.text(start_label, cx - r - 24.0, cy + 6.0, 48.0, 16.0, anchor_style, TEXT.alpha(0.38), Align::Center);
-        s.text(end_label, cx + r - 24.0, cy + 6.0, 48.0, 16.0, anchor_style, TEXT.alpha(0.38), Align::Center);
-
-        // Illuminated elapsed arc (only once past 0 min so bedtime starts cleanly poised on the left horizon) + lunar orb.
-        if sweep > 0.5 {
-            s.arc(cx, cy, r, -180.0, sweep, 7.0, accent.alpha(0.16));
-            s.arc(cx, cy, r, -180.0, sweep, 2.25, accent.alpha(0.94));
+        // The night so far (nothing at bedtime itself: the orb waits on the horizon), then the orb at now.
+        // Both strokes start a hair up the arch, so their round ends rest on the horizon instead of dipping under it.
+        if lit {
+            if sweep > HALO_LIFT {
+                s.arc(cx, cy, r, -180.0 + HALO_LIFT, sweep - HALO_LIFT, 6.0, accent.alpha(0.14));
+            }
+            s.arc(cx, cy, r, -180.0 + CORE_LIFT, (sweep - CORE_LIFT).max(0.0), 2.5, accent.alpha(0.95));
         }
         let tip = (-180.0 + sweep).to_radians();
         let (nx, ny) = (cx + r * tip.cos(), cy + r * tip.sin());
-        s.glow_radial(nx, ny, 18.0, accent.alpha(if sweep > 0.5 { 0.44 } else { 0.52 }));
-        s.fill(nx - 3.5, ny - 3.5, 7.0, 7.0, 3.5, Color::white(0.98));
+        s.glow_radial(nx, ny, 24.0, accent.alpha(0.56));
+        s.fill(nx - 4.0, ny - 4.0, 8.0, 8.0, 4.0, Color::white(0.98));
 
-        // 3. Crescent emblem + large tabular local clock + bedtime delta inside the arch.
-        s.icon(Icon::Moon, cx - 8.0, 78.0, 16.0, accent.alpha(0.92));
+        // 3. Inside the arch, one centred stack: the moon, the clock (the view's one large figure) and what the
+        // night has cost so far. The two feet's times stand outside the arch on the horizon, like the ends of a scale.
+        s.icon(Icon::Moon, cx - 10.0, 68.0, 20.0, accent);
+        s.text(self.now.format("%H:%M").to_string(), SIDE, 92.0, INNER, 64.0, CLOCK, TEXT, Align::Center);
+        s.text(self.subtitle(), cx - r + 24.0, 156.0, 2.0 * r - 48.0, 20.0, LABEL, SECONDARY, Align::Center);
 
-        let clock_style = Style::new(48.0, Weight::Medium, 54.0).figures();
-        let clock = self.now.format("%H:%M").to_string();
-        s.text(clock, SIDE, 100.0, INNER, 54.0, clock_style, TEXT, Align::Center);
+        let anchor_y = HORIZON - 24.0;
+        let (start, end) = (self.after, self.after + TimeDelta::hours(4));
+        s.text(start.format("%H:%M").to_string(), cx - r - ANCHOR_GAP - ANCHOR_W, anchor_y, ANCHOR_W, 20.0, LABEL, SECONDARY, Align::Right);
+        s.text(end.format("%H:%M").to_string(), cx + r + ANCHOR_GAP, anchor_y, ANCHOR_W, 20.0, LABEL, SECONDARY, Align::Left);
 
-        let sub_style = Style::new(14.0, Weight::Regular, 20.0);
-        s.text(self.subtitle(), SIDE, 158.0, INNER, 20.0, sub_style, SECONDARY, Align::Center);
-
-        // Quiet cadence pips when tonight's nudge has already been pushed back.
+        // One short mark per time tonight's nudge was pushed back, the latest lit.
         let pips = (self.nudges_tonight as usize).min(6);
         if pips > 0 {
-            let pip_w = 14.0;
-            let pip_gap = 5.0;
-            let total_w = pips as f32 * pip_w + (pips - 1) as f32 * pip_gap;
-            let start_x = (cx - total_w / 2.0).round();
+            let (pip_w, pip_gap) = (12.0, 4.0);
+            let total = pips as f32 * pip_w + (pips - 1) as f32 * pip_gap;
+            let x0 = (cx - total / 2.0).round();
             for i in 0..pips {
-                let alpha = if i + 1 == pips { 0.88 } else { 0.32 };
-                s.fill(start_x + i as f32 * (pip_w + pip_gap), 188.0, pip_w, 2.5, 1.25, accent.alpha(alpha));
+                let alpha = if i + 1 == pips { 0.92 } else { 0.34 };
+                s.fill(x0 + i as f32 * (pip_w + pip_gap), 184.0, pip_w, 2.0, 1.0, accent.alpha(alpha));
             }
         }
 
-        // 4. Signature left-edge fading hairline + single balanced calm restorative line (zero widows).
-        s.hairline(0.0, 216.0, W);
-        let prompt_style = Style::new(16.0, Weight::Regular, 24.0);
-        s.text(self.line(), SIDE + 8.0, 248.0, INNER - 16.0, 28.0, prompt_style, TEXT.alpha(0.94), Align::Center);
+        // 4. Below the horizon: the one calm line, then the footer.
+        s.text(self.line(), SIDE, 232.0, INNER, 24.0, PROMPT, TEXT, Align::Center);
 
-        // 5. Restrained footer: quiet "Off tonight" on the left; ordinary "In N min" + primary "Sleep now" on the right.
+        // 5. The footer: quiet "Off tonight" on the left; ordinary "In N min" and the one primary "Sleep now" on the
+        // right. Each press counts 2 pt above and below its 40 pt pill.
         let fy = H - BOTTOM - FOOTER_H;
-        let btn_style = Style::new(14.0, Weight::Medium, 20.0);
+        let hy = fy - (HIT_H - FOOTER_H) / 2.0;
+        let round = FOOTER_H / 2.0;
 
         let off = Action::Sleep(Press::DismissTonight);
         let off_label = "Off tonight";
-        let off_w = (btn_style.width(off_label).ceil() + 2.0 * 14.0).max(94.0);
-        let off_x = SIDE - 14.0;
+        let off_w = BUTTON.width(off_label).ceil() + 2.0 * QUIET_PAD;
+        let off_x = SIDE - QUIET_PAD;
         if self.hot(off) {
-            s.fill(off_x, fy, off_w, FOOTER_H, FOOTER_H / 2.0, SURFACE);
+            s.fill(off_x, fy, off_w, FOOTER_H, round, SURFACE);
         }
-        s.text(
-            off_label,
-            off_x,
-            fy,
-            off_w,
-            FOOTER_H,
-            btn_style,
-            if self.hot(off) || self.focus == Some(off) { TEXT } else { SECONDARY.alpha(0.72) },
-            Align::Center,
-        );
-        self.ring(&mut s, off, off_x, fy, off_w, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(off_x, fy, off_w, FOOTER_H, off);
+        s.text(off_label, off_x, fy, off_w, FOOTER_H, BUTTON, if self.hot(off) { TEXT } else { SECONDARY }, Align::Center);
+        self.ring(&mut s, off, off_x, fy, off_w, FOOTER_H, round);
+        s.hit(off_x, hy, off_w, HIT_H, off);
 
         let sleep = Action::Sleep(Press::SleepNow);
         let sleep_label = if self.armed { "Press again" } else { "Sleep now" };
-        let sleep_w = (btn_style.width(sleep_label).ceil() + 2.0 * PILL_PAD).max(118.0);
-        let sleep_x = W - SIDE - sleep_w;
-        s.fill(sleep_x, fy, sleep_w, FOOTER_H, FOOTER_H / 2.0, if self.hot(sleep) { ACTION.alpha(0.90) } else { ACTION });
-        s.text(sleep_label, sleep_x, fy, sleep_w, FOOTER_H, btn_style, INK, Align::Center);
-        self.ring(&mut s, sleep, sleep_x, fy, sleep_w, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(sleep_x, fy, sleep_w, FOOTER_H, sleep);
+        let sleep_x = W - SIDE - PRIMARY_W;
+        s.fill(sleep_x, fy, PRIMARY_W, FOOTER_H, round, if self.hot(sleep) { ACTION.alpha(0.90) } else { ACTION });
+        s.text(sleep_label, sleep_x, fy, PRIMARY_W, FOOTER_H, BUTTON, INK, Align::Center);
+        self.ring(&mut s, sleep, sleep_x, fy, PRIMARY_W, FOOTER_H, round);
+        s.hit(sleep_x, hy, PRIMARY_W, HIT_H, sleep);
 
+        // Ordinary: transparent with the stronger edge; the pointer over it is a surface change, nothing more.
         let snooze = Action::Sleep(Press::Snooze);
         let snooze_label = format!("In {} min", self.every_min.max(1));
-        let snooze_w = (btn_style.width(&snooze_label).ceil() + 2.0 * PILL_PAD).max(98.0);
-        let snooze_x = sleep_x - 10.0 - snooze_w;
-        s.fill(snooze_x, fy, snooze_w, FOOTER_H, FOOTER_H / 2.0, if self.hot(snooze) { SURFACE_HOVER } else { SURFACE });
-        s.stroke(snooze_x, fy, snooze_w, FOOTER_H, FOOTER_H / 2.0, 1.0, if self.hot(snooze) { LINE_STRONG } else { LINE });
-        s.text(snooze_label, snooze_x, fy, snooze_w, FOOTER_H, btn_style, TEXT, Align::Center);
-        self.ring(&mut s, snooze, snooze_x, fy, snooze_w, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(snooze_x, fy, snooze_w, FOOTER_H, snooze);
+        let snooze_w = (BUTTON.width(&snooze_label).ceil() + 2.0 * PILL_PAD).max(SNOOZE_MIN_W);
+        let snooze_x = sleep_x - PILL_GAP - snooze_w;
+        if self.hot(snooze) {
+            s.fill(snooze_x, fy, snooze_w, FOOTER_H, round, SURFACE_HOVER);
+        }
+        s.stroke(snooze_x, fy, snooze_w, FOOTER_H, round, 1.0, LINE_STRONG);
+        s.text(snooze_label, snooze_x, fy, snooze_w, FOOTER_H, BUTTON, TEXT, Align::Center);
+        self.ring(&mut s, snooze, snooze_x, fy, snooze_w, FOOTER_H, round);
+        s.hit(snooze_x, hy, snooze_w, HIT_H, snooze);
 
         s
     }
 }
+
+/// The card's four text styles (the system's limit for one screen): the clock, the 14 pt line and times, the calm
+/// sentence, and the buttons.
+const CLOCK: Style = Style::new(56.0, Weight::Medium, 64.0);
+const LABEL: Style = Style::new(14.0, Weight::Regular, 20.0);
+const PROMPT: Style = Style::new(16.0, Weight::Regular, 24.0);
+const BUTTON: Style = Style::new(14.0, Weight::Medium, 20.0);
 
 /// Keyboard Tab stops across the Sleep Nudge footer.
 pub fn stops() -> [Action; 3] {
@@ -560,6 +576,13 @@ mod tests {
         assert!(!t.due(&s, dt(21, 1, 0)));
         assert_eq!(t.waiting_since(&s, dt(21, 1, 0)), None);
         assert_eq!(t.status(&s, dt(21, 1, 0)), "Off for tonight");
+        // Turned off from the menu in the afternoon: the status says so at once, and only for that night.
+        let mut early = SleepTracker::default();
+        assert_eq!(early.status(&s, dt(20, 15, 0)), "Starts at 23:00, every 15 min");
+        early.dismiss_tonight(dt(20, 15, 0));
+        assert_eq!(early.status(&s, dt(20, 15, 0)), "Off for tonight");
+        assert_eq!(early.status(&s, dt(20, 23, 30)), "Off for tonight");
+        assert_eq!(early.status(&s, dt(21, 15, 0)), "Starts at 23:00, every 15 min");
         // Next evening at 23:00 is fresh and due again.
         assert!(t.due(&s, dt(21, 23, 0)));
         assert_eq!(t.nudges_tonight(dt(21, 23, 0)), 0);
@@ -625,7 +648,7 @@ mod tests {
             for action in stops() {
                 let hit = scene.hit_of(action).expect("footer button hit");
                 assert!(hit.x >= 0.0 && hit.y >= 0.0 && hit.x + hit.w <= W && hit.y + hit.h <= H);
-                assert!(hit.w >= 44.0 && hit.h >= 40.0);
+                assert!(hit.w >= 44.0 && hit.h >= 44.0, "a footer press counts on the full 44 pt target");
             }
             for item in &scene.items {
                 if let Item::Text { text, w, h, size, weight, wrap, line: lh, tabular, caps, .. } = item {
@@ -644,8 +667,56 @@ mod tests {
         for line in LINES {
             assert!(!line.contains('\u{2014}'), "em dash in sleep copy: {line}");
             let w = metrics::width(line, 16.0, Weight::Regular, false, false);
-            assert!(w <= INNER - 16.0, "sleep line overflows single balanced line: {line:?} ({w:.1} > {:.1})", INNER - 16.0);
+            assert!(w <= INNER, "sleep line overflows single balanced line: {line:?} ({w:.1} > {INNER:.1})");
         }
+    }
+
+    #[test]
+    fn card_keeps_the_design_rules_at_every_hour() {
+        let footer_x = |scene: &Scene| stops().map(|a| scene.hit_of(a).unwrap().x);
+        // Every bedtime Settings offers, the shortest and longest repeat, from a daytime preview to the last minute.
+        for after in ["21:00", "23:00", "00:30", "01:00"] {
+            for every in [1, 15, 60] {
+                let s = SleepSchedule::new(after, every);
+                let bedtime = s.bedtime(night_day(dt(20, 12, 0)));
+                let last = (dt(21, 4, 59) - bedtime).num_minutes();
+                for mins in [-60, 0, 1, 59, 60, 61, 239, 240, last] {
+                    let face = Face::new(&s, bedtime + TimeDelta::minutes(mins), 9);
+                    let scene = face.lay();
+                    // At most four text styles on the card (the system's limit for one screen).
+                    let mut styles: Vec<(u32, Weight)> = scene.items.iter().filter_map(|i| if let Item::Text { size, weight, .. } = i { Some((*size as u32, *weight)) } else { None }).collect();
+                    styles.sort_by_key(|(size, weight)| (*size, *weight as u8));
+                    styles.dedup();
+                    assert!(styles.len() <= crate::tokens::limits::STYLES_PER_SCREEN, "{styles:?}");
+                    for item in &scene.items {
+                        match item {
+                            // Nothing under 14 pt, so secondary text is always allowed; no dimmed text anywhere.
+                            Item::Text { text, w, size, weight, color, tabular, caps, .. } => {
+                                assert!(*size >= 14.0 && color.a == 1.0, "{text:?}");
+                                assert!(metrics::width(text, *size, *weight, *tabular, *caps) <= *w, "{text:?} is cut at {after} +{mins}");
+                            }
+                            // Every drawn mark stays inside the card.
+                            Item::Fill { x, y, w, h, .. } | Item::Stroke { x, y, w, h, .. } => assert!(*x >= 0.0 && *y >= 0.0 && x + w <= W && y + h <= H),
+                            _ => {}
+                        }
+                    }
+                    // Arming "Sleep now" changes its word, never the footer's layout.
+                    let armed = Face { armed: true, focus: Some(Action::Sleep(Press::SleepNow)), ..face.clone() }.lay();
+                    assert_eq!(footer_x(&scene), footer_x(&armed));
+                    // The bedtime is written once: at the arch's left foot, not again under the clock.
+                    let at = s.after.format("%H:%M").to_string();
+                    assert!(!face.subtitle().contains(&at), "{}", face.subtitle());
+                    assert!(scene.texts().contains(&at.as_str()));
+                }
+            }
+        }
+        let s = SleepSchedule::new("23:00", 15);
+        let said = |d, h, m| Face::new(&s, dt(d, h, m), 0).subtitle();
+        assert_eq!(said(20, 14, 0), "Before bedtime");
+        assert_eq!(said(20, 23, 0), "Bedtime");
+        assert_eq!(said(20, 23, 45), "45 min past bedtime");
+        assert_eq!(said(21, 0, 0), "1 h past bedtime");
+        assert_eq!(said(21, 1, 15), "2 h 15 min past bedtime");
     }
 
     /// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored sleep_proof`: renders five Sleep Nudge states
@@ -723,12 +794,8 @@ mod tests {
                 }
                 Item::Glow { cx, cy, r, color } => {
                     gid += 1;
-                    inner += &format!(
-                        r#"<defs><radialGradient id="{id_prefix}-g{gid}" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="{}"/><stop offset="40%" stop-color="{}"/><stop offset="100%" stop-color="{}"/></radialGradient></defs><circle cx="{cx}" cy="{cy}" r="{r}" fill="url(#{id_prefix}-g{gid})"/>"#,
-                        css(*color),
-                        css(color.alpha(color.a * 0.42)),
-                        css(color.alpha(0.0)),
-                    );
+                    let stops: String = crate::games::view::glow_stops().iter().map(|(u, share)| format!(r#"<stop offset="{:.1}%" stop-color="{}"/>"#, u * 100.0, css(color.alpha(color.a * share)))).collect();
+                    inner += &format!(r#"<defs><radialGradient id="{id_prefix}-g{gid}" cx="50%" cy="50%" r="50%">{stops}</radialGradient></defs><circle cx="{cx}" cy="{cy}" r="{r}" fill="url(#{id_prefix}-g{gid})"/>"#);
                 }
                 Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color } => {
                     let sr = start_deg.to_radians();

@@ -3,7 +3,7 @@
 
 use std::cell::OnceCell;
 
-use livae_core::games::view::{Align, Color, Item, Scene, Weight};
+use livae_core::games::view::{glow_stops, Align, Color, Item, Scene, Weight};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
@@ -146,11 +146,8 @@ pub fn draw(c: &mut Canvas, scene: &Scene, dx: f32, dy: f32, zoom: f32) {
             Item::Hairline { x, y, w } => c.hairline(dx + x * z, dy + y * z, w * z),
             Item::Glow { cx, cy, r, color: col } => {
                 let Rgba(cr, cg, cb, ca) = rgba(*col);
-                let stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca } },
-                    D2D1_GRADIENT_STOP { position: 0.40, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca * 0.42 } },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: 0.0 } },
-                ];
+                // The core's falloff, the same light as on the Mac.
+                let stops = glow_stops().map(|(position, share)| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca * share } });
                 let center = at(*cx, *cy);
                 let rad = r * z;
                 unsafe {
