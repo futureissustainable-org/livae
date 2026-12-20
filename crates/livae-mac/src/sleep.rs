@@ -283,7 +283,7 @@ impl Ui {
         self.shown_night.set(tracks_real.then(|| core::night_day(real_now)));
         self.cancel_arm_timer();
         let mut g = self.arm.get();
-        g.opened(core::now_utc_ms());
+        g.reset();
         self.arm.set(g);
         self.hover.set(None);
         self.focus.set(None);
@@ -305,6 +305,10 @@ impl Ui {
         }
         let view: &NSResponder = &self.canvas;
         self.window.makeFirstResponder(Some(view));
+        // Start the 500 ms open grace once the panel is actually interactive on screen.
+        let mut g = self.arm.get();
+        g.opened(core::now_utc_ms());
+        self.arm.set(g);
         self.start_clock();
     }
 
@@ -397,6 +401,13 @@ fn on_key_down(ev: &NSEvent) -> bool {
     let shift = flags.contains(NSEventModifierFlags::Shift);
     let other = flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
     if cmd || other {
+        // Modified shortcuts (e.g. Option+2, Cmd+C) must disarm an armed SleepNow before passing through.
+        with_ui(|u| {
+            if u.disarm() {
+                u.focus.set(None);
+                u.refresh();
+            }
+        });
         return false;
     }
     // Never let a held Enter/Space autorepeat arm and immediately trigger System::Sleep.
@@ -430,14 +441,15 @@ fn on_key_down(ev: &NSEvent) -> bool {
             } else {
                 with_ui(|u| {
                     if u.disarm() {
+                        u.focus.set(None);
                         u.refresh();
                     }
                 });
             }
             true
         }
-        // Return / Enter -> activate focused control (or arm SleepNow via 3 s guard with 500 ms open grace).
-        36 | 76 => {
+        // Return / Enter (unshifted: Shift+Enter is a chat newline) -> activate focused control or arm SleepNow.
+        36 | 76 if !shift => {
             let target = with_ui(|u| u.focus.get()).flatten();
             let press = match target {
                 Some(Action::Sleep(p)) => p,
@@ -446,10 +458,11 @@ fn on_key_down(ev: &NSEvent) -> bool {
             handle_press(press, true);
             true
         }
-        // Any other key (mid-sentence typing) immediately disarms SleepNow.
+        // Any other key (including Shift+Enter or mid-sentence typing) disarms and clears Enter-assigned focus.
         _ => {
             with_ui(|u| {
-                if u.disarm() {
+                if u.disarm() || u.focus.get() == Some(Action::Sleep(Press::SleepNow)) {
+                    u.focus.set(None);
                     u.refresh();
                 }
             });

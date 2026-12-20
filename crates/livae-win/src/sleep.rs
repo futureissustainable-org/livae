@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, Surface};
@@ -192,7 +194,7 @@ impl Ui {
         unsafe {
             let _ = KillTimer(Some(self.panel.hwnd), ARM_TIMER);
         }
-        self.arm.opened(core::now_utc_ms());
+        self.arm.reset();
         self.hover = None;
         self.focus = None;
         self.rebuild_scene();
@@ -235,6 +237,8 @@ impl Ui {
                 let _ = SetTimer(Some(self.panel.hwnd), CLOCK_TIMER, 30_000, None);
             }
         }
+        // Start the 500 ms open grace only after backdrop rendering finishes and the panel is interactive.
+        self.arm.opened(core::now_utc_ms());
         self.panel.keep_lit();
         self.draw();
     }
@@ -550,6 +554,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 } else {
                     with(|u| {
                         if u.disarm() {
+                            u.focus = None;
                             u.rebuild_scene();
                             u.draw();
                         }
@@ -557,7 +562,8 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 }
                 return Some(LRESULT(0));
             }
-            if vk == VK_RETURN.0 {
+            let modified = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 || GetKeyState(VK_CONTROL.0 as i32) < 0 || GetKeyState(VK_MENU.0 as i32) < 0 };
+            if vk == VK_RETURN.0 && !modified {
                 let press = match with(|u| u.focus).flatten() {
                     Some(Action::Sleep(p)) => p,
                     _ => Press::SleepNow,
@@ -565,9 +571,10 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 handle_press(press, true);
                 return Some(LRESULT(0));
             }
-            // Any other keystroke disarms SleepNow immediately so intervening typing resets the double-Enter guard.
+            // Any other keystroke (including Shift/Ctrl/Alt+Enter or typing) disarms and clears Enter-assigned focus.
             with(|u| {
-                if u.disarm() {
+                if u.disarm() || u.focus == Some(Action::Sleep(Press::SleepNow)) {
+                    u.focus = None;
                     u.rebuild_scene();
                     u.draw();
                 }
