@@ -419,14 +419,16 @@ define_class!(
 
         #[unsafe(method(eqToggle:))]
         fn eq_toggle(&self, _s: Option<&AnyObject>) {
-            config::update(|s| s.sound.eq = !s.sound.eq);
+            let target = !config::with(|s| s.sound.eq);
+            config::update(|s| s.sound.eq = target);
             crate::settings::refresh();
         }
 
         /// Compare: the filters pause, the preamp, boost and limiter stay.
         #[unsafe(method(eqCompare:))]
         fn eq_compare(&self, _s: Option<&AnyObject>) {
-            config::update(|s| s.sound.bypass = !s.sound.bypass);
+            let target = !config::with(|s| s.sound.bypass);
+            config::update(|s| s.sound.bypass = target);
         }
 
         #[unsafe(method(eqEdit:))]

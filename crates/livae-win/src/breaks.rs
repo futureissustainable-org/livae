@@ -430,6 +430,7 @@ fn apply(action: Action) {
         Action::None => {}
         Action::Notice { seconds, long } => notice(seconds, long),
         Action::Start(b) => {
+            crate::sleep::hide_for_other();
             glass::hide_notice();
             show(b)
         }
@@ -479,7 +480,6 @@ pub fn skip_to_next_break() {
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
 pub fn start_now() {
-    crate::sleep::hide_for_other();
     act(|s, r, now, _| s.start_now(r, now, None));
     app::reschedule_breaks();
 }

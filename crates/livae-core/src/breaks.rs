@@ -261,6 +261,8 @@ pub struct Scheduler {
     paused_until: Option<NaiveDateTime>,
     /// Seconds away (locked, asleep) in the current stretch.
     away_for: f64,
+    /// True if the previous tick returned early due to suppression (disabled, paused, other_app, weekend, focus, away).
+    suppressed: bool,
     last: Option<Tick>,
     /// Skips used, and on which day.
     skips: Option<(NaiveDate, u32)>,
@@ -283,6 +285,7 @@ impl Scheduler {
     /// idle polling. Sleep gaps are detected whenever wall-clock elapsed exceeds `expected_s + GAP`.
     pub fn tick_with_interval(&mut self, r: &Rules, t: Tick, expected_s: f64) -> Action {
         let prev = self.last.replace(t);
+        let was_suppressed = std::mem::take(&mut self.suppressed);
         let step = prev.map_or(0.0, |l| (t.now - l.now).max(0.0));
         let max_step = expected_s.max(1.0) + GAP;
         let (mut dt, gap) = if step > max_step { (0.0, step) } else { (step, 0.0) };
@@ -295,12 +298,13 @@ impl Scheduler {
             dt = dt.min(1.0);
         }
         if !r.enabled || t.other_app || self.paused_until.is_some() {
+            self.suppressed = true;
             self.restart();
             return self.close();
         }
-        // On a coarse dynamic wakeup exiting weekend/focus/other-app suppression, cap transition credit to 1 s
-        // so long suppressed intervals never dump hours into `worked`, while 1 s ticks keep exact cadence.
-        if prev.is_some_and(|l| l.other_app || l.focus || (r.weekends_off && matches!(l.local.weekday(), Weekday::Sat | Weekday::Sun))) {
+        // On a coarse dynamic wakeup exiting any prior suppression (weekend/focus/other-app/disabled/paused),
+        // cap transition credit to 1 s independent of current rules (e.g. toggling `weekends_off` off on Saturday).
+        if was_suppressed {
             dt = dt.min(1.0);
         }
 
@@ -313,6 +317,7 @@ impl Scheduler {
                 self.restart();
             }
             if t.away {
+                self.suppressed = true;
                 return ended;
             }
             self.away_for = 0.0;
@@ -329,16 +334,19 @@ impl Scheduler {
             return if done { self.finish() } else { Action::None };
         }
         if r.weekends_off && matches!(t.local.weekday(), Weekday::Sat | Weekday::Sun) {
+            self.suppressed = true;
             self.restart();
             return Action::None;
         }
         // A natural break: no input for long enough.
         if r.natural_reset > 0.0 && t.idle >= r.natural_reset {
+            self.suppressed = true;
             self.restart();
             return Action::None;
         }
         // Focus holds the timer; breaks continue where they were once it ends.
         if t.focus {
+            self.suppressed = true;
             return Action::None;
         }
 
@@ -1266,5 +1274,20 @@ mod tests {
         let act = s.tick_with_interval(&r, make_tick(21.0, t0 + Duration::seconds(21), false, 0.0), 1.0);
         assert_eq!(act, Action::None);
         assert!(s.running().is_some(), "manual break must still be running 1 s after start");
+    }
+
+    #[test]
+    fn disabling_weekend_suppression_mid_interval_does_not_immediately_start_break() {
+        let mut s = Scheduler::new();
+        let mut r = Rules::default();
+        let sat = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        assert_eq!(s.tick(&r, make_tick(0.0, sat, false, 0.0)), Action::None);
+        assert_eq!(s.next_tick_secs(&r), Some(3600.0));
+        // 30 minutes into the hourly Saturday interval, user turns off `weekends_off`.
+        r.weekends_off = false;
+        let act = s.tick_with_interval(&r, make_tick(1800.0, sat + Duration::seconds(1800), false, 0.0), 3600.0);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
     }
 }

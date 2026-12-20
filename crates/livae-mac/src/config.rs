@@ -222,17 +222,20 @@ pub fn reload() {
 }
 
 /// Change the settings, save them, and let every part of the app pick them up.
-/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits.
+/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits,
+/// keeping memory and disk consistent even when the mutation cancels out or matches the reloaded value.
 pub fn update(f: impl FnOnce(&mut Settings)) {
     let before = get();
-    let mut s = if !crate::app::test_mode() && STAMP.with(|st| st.get()) != stamp() {
+    let disk = if !crate::app::test_mode() && STAMP.with(|st| st.get()) != stamp() {
         STAMP.with(|st| st.set(stamp()));
-        read().unwrap_or_else(|| before.clone())
+        read()
     } else {
-        before.clone()
+        None
     };
+    let mut s = disk.clone().unwrap_or_else(|| before.clone());
     f(&mut s);
-    if s == before {
+    let changed_vs_disk = disk.as_ref().map_or(s != before, |d| s != *d);
+    if !changed_vs_disk && s == before {
         return;
     }
     if crate::app::test_mode() {
@@ -240,14 +243,18 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
         crate::app::settings_changed(&before, &s);
         return;
     }
-    if let Ok(text) = toml::to_string_pretty(&s) {
+    if changed_vs_disk
+        && let Ok(text) = toml::to_string_pretty(&s)
+    {
         // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
         livae_core::settings::keep_aside(&file(), |t| toml::from_str::<Settings>(t).is_ok());
         let _ = livae_core::write_atomic(&file(), format!("{HEADER}{text}").as_bytes());
         STAMP.with(|st| st.set(stamp()));
     }
     CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
-    crate::app::settings_changed(&before, &s);
+    if s != before {
+        crate::app::settings_changed(&before, &s);
+    }
 }
 
 const HEADER: &str = "# Livae settings. Change them in Livae → Settings, or here (Livae applies a saved edit within seconds).\n\

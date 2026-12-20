@@ -397,9 +397,10 @@ define_class!(
             let Some(i) = picked(sender) else { return };
             let Some(h) = config::get().journal.habits.get(i).cloned() else { return };
             let Some(name) = ask_habit(&format!("Rename \u{201c}{}\u{201d}", h.label), "Rename", &h.label, Some(i)) else { return };
+            let key = h.key;
             config::update(|s| {
-                if let Some(h) = s.journal.habits.get_mut(i) {
-                    h.label = name;
+                if let Some(target) = s.journal.habits.iter_mut().find(|x| x.key == key) {
+                    target.label = name;
                 }
             });
             refresh();

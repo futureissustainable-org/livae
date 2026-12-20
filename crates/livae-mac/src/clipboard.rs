@@ -313,12 +313,18 @@ pub fn install(mtm: MainThreadMarker) {
         clipboard.reschedule();
         // Immediate poll on app switch so copy -> switch -> paste never misses even at slow idle cadence,
         // while discarding any unconsumed change that occurred while an excluded application was frontmost.
-        let switched = RcBlock::new(|_n: NonNull<objc2_foundation::NSNotification>| {
+        let switched = RcBlock::new(|n: NonNull<objc2_foundation::NSNotification>| {
+            let activated = unsafe { n.as_ref() }
+                .userInfo()
+                .and_then(|info| info.objectForKey(unsafe { objc2_app_kit::NSWorkspaceApplicationKey }))
+                .and_then(|obj| obj.downcast::<objc2_app_kit::NSRunningApplication>().ok())
+                .and_then(|app| app.bundleIdentifier())
+                .map(|b| b.to_string())
+                .unwrap_or_else(front_bundle);
             with(|c| {
-                let cur = front_bundle();
-                let prev = std::mem::replace(&mut c.last_front_bundle, cur.clone());
+                let prev = std::mem::replace(&mut c.last_front_bundle, activated.clone());
                 c.last_activity = std::time::Instant::now();
-                if is_ignored_bundle(&prev) || is_ignored_bundle(&cur) {
+                if is_ignored_bundle(&prev) || is_ignored_bundle(&activated) {
                     c.last_change = NSPasteboard::generalPasteboard().changeCount();
                     c.reschedule();
                 } else {

@@ -531,21 +531,22 @@ fn command(cmd: u32) {
             tray::update(main_hwnd());
         }
         tray::BREAK_LOOK_AWAY => {
-            let (before, after) = config::update(|s| {
-                s.breaks.mode = if s.breaks.mode == livae_core::settings::BreakMode::LookAway {
-                    livae_core::settings::BreakMode::Standard
-                } else {
-                    livae_core::settings::BreakMode::LookAway
-                };
-            });
+            let target = if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway {
+                livae_core::settings::BreakMode::Standard
+            } else {
+                livae_core::settings::BreakMode::LookAway
+            };
+            let (before, after) = config::update(|s| s.breaks.mode = target);
             apply_settings(&before, &after);
         }
         tray::EQ_TOGGLE => {
-            let (before, after) = config::update(|s| s.sound.eq = !s.sound.eq);
+            let target = !config::get().sound.eq;
+            let (before, after) = config::update(|s| s.sound.eq = target);
             apply_settings(&before, &after);
         }
         tray::EQ_COMPARE => {
-            let (before, after) = config::update(|s| s.sound.bypass = !s.sound.bypass);
+            let target = !config::get().sound.bypass;
+            let (before, after) = config::update(|s| s.sound.bypass = target);
             apply_settings(&before, &after);
         }
         tray::EQ_EDIT => open_settings(),
