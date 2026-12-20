@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
+    VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -523,6 +524,12 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             }
             Some(LRESULT(0))
         }
+        WM_SYSKEYDOWN => {
+            // Alt-modified shortcuts (e.g. Alt+Enter, Alt+F4) arrive via WM_SYSKEYDOWN; disarm so a following Enter
+            // cannot sleep, and return None so Windows still handles system shortcuts normally.
+            disarm_on_key(!is_modifier_vk(wparam.0 as u16));
+            None
+        }
         WM_KEYDOWN => {
             // Bit 30 of lParam is set on autorepeat: never let held Enter/Space arm and immediately sleep.
             if (lparam.0 & (1 << 30)) != 0 {
@@ -571,18 +578,39 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 handle_press(press, true);
                 return Some(LRESULT(0));
             }
-            // Any other keystroke (including Shift/Ctrl/Alt+Enter or typing) disarms and clears Enter-assigned focus.
-            with(|u| {
-                if u.disarm() || u.focus == Some(Action::Sleep(Press::SleepNow)) {
-                    u.focus = None;
-                    u.rebuild_scene();
-                    u.draw();
-                }
-            });
+            // Bare modifier presses (e.g. Shift before Shift+Tab) disarm without dropping focus; any other keystroke
+            // (including Shift/Ctrl+Enter or typing) disarms and clears Enter-assigned SleepNow focus.
+            disarm_on_key(!is_modifier_vk(vk));
             Some(LRESULT(0))
         }
         _ => None,
     }
+}
+
+fn disarm_on_key(clear_focus: bool) {
+    with(|u| {
+        let disarmed = u.disarm();
+        let cleared = clear_focus && u.focus == Some(Action::Sleep(Press::SleepNow));
+        if cleared {
+            u.focus = None;
+        }
+        if disarmed || cleared {
+            u.rebuild_scene();
+            u.draw();
+        }
+    });
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0
+        || vk == VK_LSHIFT.0
+        || vk == VK_RSHIFT.0
+        || vk == VK_CONTROL.0
+        || vk == VK_LCONTROL.0
+        || vk == VK_RCONTROL.0
+        || vk == VK_MENU.0
+        || vk == VK_LMENU.0
+        || vk == VK_RMENU.0
 }
 
 pub fn dump() -> String {
