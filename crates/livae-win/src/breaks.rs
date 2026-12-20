@@ -218,6 +218,14 @@ impl State {
     }
 }
 
+/// Apply updated break settings immediately (closing any running break or warning when disabled) and re-arm timer.
+pub fn settings_changed() {
+    if !rules().enabled {
+        glass::hide_notice();
+    }
+    tick();
+}
+
 /// Dynamic interval in ms until the next breaks tick, or `None` when disabled/away (0 wakeups/hr).
 pub fn next_tick_ms() -> Option<u32> {
     let r = rules();
@@ -251,7 +259,7 @@ pub fn tick() {
             local,
             idle: idle_seconds(),
             away,
-            focus: st.focus,
+            focus: st.focus || crate::sleep::showing(),
             // A test copy may show breaks while the owner's Stretchly still runs.
             other_app: st.stretchly && !config::test_mode(),
         };
@@ -471,6 +479,7 @@ pub fn skip_to_next_break() {
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
 pub fn start_now() {
+    crate::sleep::hide_for_other();
     act(|s, r, now, _| s.start_now(r, now, None));
     app::reschedule_breaks();
 }

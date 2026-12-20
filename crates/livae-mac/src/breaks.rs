@@ -351,6 +351,14 @@ pub fn install(mtm: MainThreadMarker) {
     reschedule();
 }
 
+/// Apply updated break settings immediately (closing any running break or warning when disabled) and re-arm timer.
+pub fn settings_changed() {
+    if !rules().enabled {
+        hide_notice();
+    }
+    tick();
+}
+
 /// Schedule the next break wakeup from `Scheduler::next_tick_secs` (0 wakeups/hr when disabled or away).
 pub fn reschedule() {
     let r = rules();
@@ -461,7 +469,7 @@ fn tick() {
             local,
             idle: if test { 0.0 } else { idle_seconds() },
             away: is_away,
-            focus: !test && FOCUS.load(Ordering::SeqCst),
+            focus: !test && (FOCUS.load(Ordering::SeqCst) || crate::sleep::showing()),
             other_app: st.stretchly && !test,
         };
         let completed_look_away = st.scheduler.running().is_some_and(|b| b.is_look_away() && b.left(now) <= 0.0);
@@ -685,6 +693,7 @@ pub fn skip_to_next_break() {
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
 pub fn start_now() {
+    crate::sleep::hide_for_other();
     act(|s, r, now, _| s.start_now(r, now, None));
     reschedule();
 }
@@ -1468,6 +1477,9 @@ fn hide() {
     fade(panels, 1.0, 0.0, FADE_OUT_MS, move || {
         for s in &screens {
             s.panel.orderOut(None);
+        }
+        if crate::journal::snooze_left().is_some() {
+            crate::pill::wake();
         }
     });
 }

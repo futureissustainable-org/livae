@@ -59,6 +59,8 @@ fn hotkey(text: &str) -> Option<HotKey> {
     Some(HotKey::new(Some(mods), code))
 }
 
+type MarkState = (bool, Option<[u8; 3]>, bool, String);
+
 struct Shortcuts {
     manager: GlobalHotKeyManager,
     active: Vec<HotKey>,
@@ -71,7 +73,7 @@ struct Shortcuts {
     search: Retained<NSMenuItem>,
     clip: Retained<NSMenuItem>,
     /// Last painted mark state `(done, dot, paused, tip)` to avoid redundant AppKit mutations on idle ticks.
-    last_mark: RefCell<Option<(bool, Option<[u8; 3]>, bool, String)>>,
+    last_mark: RefCell<Option<MarkState>>,
 }
 
 /// Show `shortcut` ("Hyper+V", "Opt+Space") at the right edge of a menu item, the way macOS menus do.
@@ -326,7 +328,7 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
         crate::sound::schedule();
     }
     if before.breaks != after.breaks {
-        crate::breaks::reschedule();
+        crate::breaks::settings_changed();
     }
     if before.journal != after.journal {
         crate::journal::reschedule();

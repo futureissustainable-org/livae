@@ -1232,6 +1232,7 @@ pub fn check() {
 
 fn open(mode: Mode) {
     // Busy (a broadcast arrived in the middle of our own work): the next check asks again.
+    crate::sleep::hide_for_other();
     let Ok(state) = UI.with(|u| u.try_borrow().map(|u| u.as_ref().map(|u| u.showing))) else { return };
     match state {
         Some(true) => return bring_front(),

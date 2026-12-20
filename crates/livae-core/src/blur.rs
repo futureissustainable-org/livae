@@ -244,22 +244,108 @@ mod tests {
 
     #[test]
     fn gradient_picture_matches_reference_within_one_lsb() {
-        let (w, h) = (64, 48);
+        fn ref_blur(data: &[u8], w: usize, h: usize, scale: f32, dim: f32) -> (usize, usize, Vec<u8>) {
+            let k = SCALE;
+            let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+            let mut a = vec![[0f64; 3]; sw * sh];
+            for sy in 0..sh {
+                for sx in 0..sw {
+                    let (mut sum, mut n) = ([0f64; 3], 0.0);
+                    for yy in (sy * k)..((sy + 1) * k).min(h) {
+                        for xx in (sx * k)..((sx + 1) * k).min(w) {
+                            let i = (yy * w + xx) * 4;
+                            for c in 0..3 {
+                                sum[c] += data[i + c] as f64;
+                            }
+                            n += 1.0;
+                        }
+                    }
+                    a[sy * sw + sx] = [sum[0] / n, sum[1] / n, sum[2] / n];
+                }
+            }
+            let r = ((SIGMA_DIP * scale / k as f32) / 1.12).round().max(1.0) as isize;
+            let div = (2 * r + 1) as f64;
+            let mut b = vec![[0f64; 3]; sw * sh];
+            for _ in 0..3 {
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let mut acc = [0f64; 3];
+                        for d in -r..=r {
+                            let xi = (x as isize + d).clamp(0, sw as isize - 1) as usize;
+                            for c in 0..3 {
+                                acc[c] += a[y * sw + xi][c];
+                            }
+                        }
+                        b[y * sw + x] = [acc[0] / div, acc[1] / div, acc[2] / div];
+                    }
+                }
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let mut acc = [0f64; 3];
+                        for d in -r..=r {
+                            let yi = (y as isize + d).clamp(0, sh as isize - 1) as usize;
+                            for c in 0..3 {
+                                acc[c] += b[yi * sw + x][c];
+                            }
+                        }
+                        a[y * sw + x] = [acc[0] / div, acc[1] / div, acc[2] / div];
+                    }
+                }
+            }
+            let mut px = Vec::with_capacity(a.len() * 4);
+            for p in &a {
+                px.extend_from_slice(&[(p[0] * dim as f64) as u8, (p[1] * dim as f64) as u8, (p[2] * dim as f64) as u8, 255]);
+            }
+            (sw, sh, px)
+        }
+        fn ref_upscale(sw: usize, sh: usize, px: &[u8], w: usize, h: usize, wash: f32) -> Vec<u8> {
+            let keep = (1.0 - wash.clamp(0.0, 1.0)) as f64;
+            let (fx, fy) = (sw as f64 / w as f64, sh as f64 / h as f64);
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let sy = ((y as f64 + 0.5) * fy - 0.5).clamp(0.0, (sh - 1) as f64);
+                let (y0, ty) = (sy as usize, sy.fract());
+                let y1 = (y0 + 1).min(sh - 1);
+                for x in 0..w {
+                    let sx = ((x as f64 + 0.5) * fx - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let (x0, tx) = (sx as usize, sx.fract());
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let (i00, i10, i01, i11) = ((y0 * sw + x0) * 4, (y0 * sw + x1) * 4, (y1 * sw + x0) * 4, (y1 * sw + x1) * 4);
+                    let o = (y * w + x) * 4;
+                    for c in 0..3 {
+                        let top = px[i00 + c] as f64 * (1.0 - tx) + px[i10 + c] as f64 * tx;
+                        let bot = px[i01 + c] as f64 * (1.0 - tx) + px[i11 + c] as f64 * tx;
+                        out[o + c] = ((top * (1.0 - ty) + bot * ty) * keep) as u8;
+                    }
+                    out[o + 3] = 255;
+                }
+            }
+            out
+        }
+
+        // Test non-multiple-of-SCALE dimensions too so remainder columns/rows are proven exact.
+        let (w, h) = (67, 51);
         let mut data = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) * 4;
-                data[i] = ((x * 4) & 0xff) as u8;
+                data[i] = ((x * 3 + y) & 0xff) as u8;
                 data[i + 1] = ((y * 5) & 0xff) as u8;
                 data[i + 2] = (((x + y) * 2) & 0xff) as u8;
                 data[i + 3] = 255;
             }
         }
         let s = blur(&data, w, h, 1.0, 0.8);
+        let (rsw, rsh, rpx) = ref_blur(&data, w, h, 1.0, 0.8);
+        assert_eq!((s.w, s.h), (rsw, rsh));
+        for (a, b) in s.px.iter().zip(&rpx) {
+            assert!(a.abs_diff(*b) <= 1, "small blur channel mismatch: {a} vs {b}");
+        }
         let full = s.full_size(w, h, 0.25);
-        assert_eq!(full.len(), w * h * 4);
-        assert!(full.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        // Top-left must be darker than bottom-right on a monotonically rising gradient.
-        assert!(full[0] < full[(w * h - 1) * 4]);
+        let ref_full = ref_upscale(rsw, rsh, &rpx, w, h, 0.25);
+        assert_eq!(full.len(), ref_full.len());
+        for (a, b) in full.iter().zip(&ref_full) {
+            assert!(a.abs_diff(*b) <= 1, "upscale channel mismatch: {a} vs {b}");
+        }
     }
 }

@@ -1023,6 +1023,7 @@ fn check() {
 
 fn open(mode: Mode) {
     let mtm = MainThreadMarker::new().unwrap();
+    crate::sleep::hide_for_other();
     if showing() {
         bring_front();
         return;

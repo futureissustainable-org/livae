@@ -54,9 +54,9 @@ const PANES: [(&str, &str, Icon); 8] = [
     ("clipboard", "Clipboard", Icon::Clipboard),
     ("breaks", "Breaks", Icon::Coffee),
     ("journal", "Journal", Icon::Book),
-    ("sleep", "Sleep", Icon::Moon),
     ("sound", "Sound", Icon::Volume2),
     ("expansion", "Text Expansion", Icon::TextCursorInput),
+    ("sleep", "Sleep", Icon::Moon),
 ];
 const HISTORY: [usize; 4] = [100, 500, 1000, 5000];
 const RESULTS: [u32; 7] = [5, 6, 7, 8, 9, 10, 12];
@@ -358,18 +358,23 @@ define_class!(
 
         #[unsafe(method(sleepAfterChanged:))]
         fn sleep_after_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, SLEEP_AFTER.len() as isize - 1) as usize;
-                config::update(|s| s.sleep.after = SLEEP_AFTER[i].to_string());
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())
+                && let Some(title) = p.titleOfSelectedItem().map(|t| t.to_string())
+            {
+                config::update(|s| s.sleep.after = title);
                 refresh();
             }
         }
 
         #[unsafe(method(sleepEveryChanged:))]
         fn sleep_every_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, SLEEP_EVERY.len() as isize - 1) as usize;
-                config::update(|s| s.sleep.every_min = SLEEP_EVERY[i]);
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())
+                && let Some(mins) = p
+                    .titleOfSelectedItem()
+                    .and_then(|t| t.to_string().split_whitespace().next().and_then(|n| n.parse::<u32>().ok()))
+                    .filter(|&m| m >= 1)
+            {
+                config::update(|s| s.sleep.every_min = mins);
                 refresh();
             }
         }
@@ -770,7 +775,7 @@ fn start_recording(which: Recording) {
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
             let b = if which == Recording::Launcher { &ui.launcher } else { &ui.clipboard };
-            crate::ui::set_title(&b, "Press new shortcut…", tokens::color::dark::TEXT);
+            crate::ui::set_title(b, "Press new shortcut…", tokens::color::dark::TEXT);
             b.setToolTip(Some(ns_string!("Esc cancels")));
         }
     });
@@ -858,6 +863,20 @@ fn fill_choices(menu: &NSPopUpButton, order: &[String], connected: &[String]) ->
     names
 }
 
+/// Keep a popup in sync with `current`, appending a custom item when `settings.toml` holds a valid non-preset value.
+fn sync_popup_value(popup: &NSPopUpButton, presets: &[String], current: &str) {
+    let base = presets.len() as isize;
+    while popup.numberOfItems() > base {
+        popup.removeItemAtIndex(popup.numberOfItems() - 1);
+    }
+    if let Some(i) = presets.iter().position(|p| p == current) {
+        popup.selectItemAtIndex(i as isize);
+    } else {
+        popup.addItemWithTitle(&NSString::from_str(current));
+        popup.selectItemAtIndex(base);
+    }
+}
+
 pub fn visible() -> bool {
     UI.with(|u| u.borrow().as_ref().is_some_and(|ui| ui.window.isVisible()))
 }
@@ -902,12 +921,10 @@ fn refresh_now() {
             }
             ui.sleep_on.setState(if s.sleep.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
             ui.sleep_status.setStringValue(&NSString::from_str(&crate::sleep::status_line()));
-            if let Some(i) = SLEEP_AFTER.iter().position(|&t| t == s.sleep.after) {
-                ui.sleep_after.selectItemAtIndex(i as isize);
-            }
-            if let Some(i) = SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min) {
-                ui.sleep_every.selectItemAtIndex(i as isize);
-            }
+            let eff_after = s.sleep.schedule().after.format("%H:%M").to_string();
+            sync_popup_value(&ui.sleep_after, &SLEEP_AFTER.map(str::to_string), &eff_after);
+            let every_presets: Vec<String> = SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect();
+            sync_popup_value(&ui.sleep_every, &every_presets, &format!("{} min", s.sleep.every_min.max(1)));
             ui.sleep_after.setEnabled(s.sleep.enabled);
             ui.sleep_every.setEnabled(s.sleep.enabled);
         }
@@ -1386,33 +1403,6 @@ fn build(mtm: MainThreadMarker) {
     p.row("Today's drill", &[(&pick, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
-    // Sleep: gentle late-evening sleep nudge on a configurable hour and interval.
-    let v = pane_view();
-    let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
-    p.title("Sleep");
-    let sleep_on = switch(s.sleep.enabled, sel!(sleepToggled:));
-    let sleep_status = help();
-    p.row("Sleep nudge", &[(&sleep_on, 40.0, 22.0)], Some(&sleep_status));
-    p.group();
-    let sleep_after = popup(
-        SLEEP_AFTER.iter().map(|t| t.to_string()).collect(),
-        SLEEP_AFTER.iter().position(|&t| t == s.sleep.after).unwrap_or(4),
-        sel!(sleepAfterChanged:),
-    );
-    p.row("Start after", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
-    let sleep_every = popup(
-        SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect(),
-        SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min).unwrap_or(2),
-        sel!(sleepEveryChanged:),
-    );
-    p.row("Repeat every", &[(&sleep_every, VALUE_W, CONTROL_H)], None);
-    p.group();
-    let sleep_preview = button("Preview…", sel!(previewSleep:));
-    let sleep_help = help();
-    sleep_help.setStringValue(ns_string!("A calm evening prompt until you wind down or turn it off for the night"));
-    p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
-    views.push(v);
-
     // Sound: the devices kept in use, and the equaliser.
     let v = pane_view();
     let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
@@ -1451,6 +1441,33 @@ fn build(mtm: MainThreadMarker) {
     p.row("Settings file", &[(&edit, BUTTON_W, CONTROL_H)], Some(&edit_help));
     views.push(v);
 
+    // Sleep (Cmd+8): gentle late-evening sleep nudge on a configurable hour and interval.
+    let v = pane_view();
+    let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
+    p.title("Sleep");
+    let sleep_on = switch(s.sleep.enabled, sel!(sleepToggled:));
+    let sleep_status = help();
+    p.row("Sleep nudge", &[(&sleep_on, 40.0, 22.0)], Some(&sleep_status));
+    p.group();
+    let sleep_after = popup(
+        SLEEP_AFTER.iter().map(|t| t.to_string()).collect(),
+        SLEEP_AFTER.iter().position(|&t| t == s.sleep.after).unwrap_or(4),
+        sel!(sleepAfterChanged:),
+    );
+    p.row("Start after", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
+    let sleep_every = popup(
+        SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect(),
+        SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min).unwrap_or(2),
+        sel!(sleepEveryChanged:),
+    );
+    p.row("Repeat every", &[(&sleep_every, VALUE_W, CONTROL_H)], None);
+    p.group();
+    let sleep_preview = button("Preview…", sel!(previewSleep:));
+    let sleep_help = help();
+    sleep_help.setStringValue(ns_string!("A calm evening prompt until you wind down or turn it off for the night"));
+    p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
+    views.push(v);
+
     // Shortcut recording: the next key press in this window becomes the shortcut; Esc cancels.
     let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
@@ -1459,7 +1476,7 @@ fn build(mtm: MainThreadMarker) {
             return event.as_ptr();
         }
         if RECORDING.with(|r| r.get()).is_none() {
-            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 7 jump to one.
+            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 8 jump to one.
             let typing = ev.window(MainThreadMarker::new().unwrap()).and_then(|w| w.firstResponder()).is_some_and(|r| r.isKindOfClass(<objc2_app_kit::NSTextView as objc2::ClassType>::class()));
             let now = PANE.with(|p| p.get());
             let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);

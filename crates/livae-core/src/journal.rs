@@ -259,7 +259,12 @@ fn body_lines(content: &str, date: NaiveDate) -> Option<Vec<&str>> {
 /// The day a line starts an entry for: "## 2026-10-31 - 20:05". Any other "## " line (a heading typed in a note)
 /// belongs to the entry it is in.
 fn entry_date(line: &str) -> Option<NaiveDate> {
-    let mut ymd = line.strip_prefix("## ")?.get(..10)?.split('-').map(|p| p.parse::<u32>().ok());
+    let rest = line.strip_prefix("## ")?;
+    let date = rest.get(..10)?;
+    if rest.as_bytes().get(10).is_some_and(|b| !b.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut ymd = date.split('-').map(|p| p.parse::<u32>().ok());
     match (ymd.next().flatten(), ymd.next().flatten(), ymd.next().flatten()) {
         (Some(y), Some(m), Some(d)) => NaiveDate::from_ymd_opt(y as i32, m, d),
         _ => None,
@@ -1143,5 +1148,13 @@ mod tests {
         assert_eq!(t.next_check_secs(&s, at(31, 20, 5), false), 900.0);
         // Done at 03:45 -> exact 15 min (900 s) to 04:00 rollover.
         assert_eq!(t.next_check_secs(&s, at(31, 3, 45), true), 900.0);
+    }
+
+    #[test]
+    fn entry_date_rejects_trailing_digits_after_date() {
+        assert_eq!(super::entry_date("## 2026-10-31 - 20:05"), Some(day(31)));
+        assert_eq!(super::entry_date("## 2026-10-31"), Some(day(31)));
+        assert_eq!(super::entry_date("## 2026-10-310"), None);
+        assert_eq!(super::entry_date("## 2026-10-31x"), None);
     }
 }

@@ -188,7 +188,13 @@ fn tick() {
     }
     let (seconds, last_minute) = match pill_step(left, test, quiet, shown()) {
         PillStep::Show { seconds, last_minute } => (seconds, last_minute),
-        PillStep::Hide => return hide(),
+        PillStep::Hide => {
+            hide();
+            if left.is_none() {
+                stop_timer();
+            }
+            return;
+        }
         PillStep::Ended(end) => {
             hide();
             stop_timer();
@@ -203,7 +209,11 @@ fn tick() {
             return;
         }
         PillStep::Rest => {
-            stop_timer();
+            // Stop the timer only when no snooze countdown remains; if temporarily suppressed by a break,
+            // Focus mode, or fullscreen, keep ticking so the pill returns as soon as suppression ends.
+            if left.is_none() {
+                stop_timer();
+            }
             return;
         }
     };

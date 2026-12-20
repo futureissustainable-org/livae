@@ -92,6 +92,8 @@ pub struct Clipboard {
     slots: Vec<(f64, f64)>,
     last_change: isize,
     own_change: isize,
+    /// Bundle ID of the previously active app, so switching out of an ignored app never leaks its copy.
+    last_front_bundle: String,
     /// When the pasteboard last changed (or the user switched apps), driving adaptive poll cadence.
     last_activity: std::time::Instant,
     poll_interval: f64,
@@ -297,6 +299,7 @@ pub fn install(mtm: MainThreadMarker) {
         slots: Vec::new(),
         last_change: pb.changeCount(),
         own_change: -1,
+        last_front_bundle: front_bundle(),
         last_activity: std::time::Instant::now(),
         poll_interval: 0.0,
         thumbs: std::collections::HashMap::new(),
@@ -308,11 +311,19 @@ pub fn install(mtm: MainThreadMarker) {
     if !crate::app::test_mode() {
         clipboard.capture();
         clipboard.reschedule();
-        // Immediate poll on app switch so copy -> switch -> paste never misses even at slow idle cadence.
+        // Immediate poll on app switch so copy -> switch -> paste never misses even at slow idle cadence,
+        // while discarding any unconsumed change that occurred while an excluded application was frontmost.
         let switched = RcBlock::new(|_n: NonNull<objc2_foundation::NSNotification>| {
             with(|c| {
+                let cur = front_bundle();
+                let prev = std::mem::replace(&mut c.last_front_bundle, cur.clone());
                 c.last_activity = std::time::Instant::now();
-                c.poll();
+                if is_ignored_bundle(&prev) || is_ignored_bundle(&cur) {
+                    c.last_change = NSPasteboard::generalPasteboard().changeCount();
+                    c.reschedule();
+                } else {
+                    c.poll();
+                }
             });
         });
         let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -327,6 +338,18 @@ pub fn install(mtm: MainThreadMarker) {
         std::mem::forget(obs);
     }
     CLIPBOARD.with(|cell| *cell.borrow_mut() = Some(clipboard));
+}
+
+fn front_bundle() -> String {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|a| a.bundleIdentifier())
+        .map(|b| b.to_string())
+        .unwrap_or_default()
+}
+
+fn is_ignored_bundle(bundle: &str) -> bool {
+    !bundle.is_empty() && config::with(|c| c.ignore_apps.iter().any(|b| b.eq_ignore_ascii_case(bundle)))
 }
 
 impl Clipboard {
@@ -367,11 +390,13 @@ impl Clipboard {
         if crate::app::test_mode() {
             return;
         }
+        let cur = front_bundle();
+        let prev = std::mem::replace(&mut self.last_front_bundle, cur.clone());
         let count = NSPasteboard::generalPasteboard().changeCount();
         if count != self.last_change {
             self.last_change = count;
             self.last_activity = std::time::Instant::now();
-            if count != self.own_change && !PAUSED.with(|p| p.get()) {
+            if count != self.own_change && !PAUSED.with(|p| p.get()) && !is_ignored_bundle(&prev) && !is_ignored_bundle(&cur) {
                 self.capture();
             }
         }

@@ -467,34 +467,38 @@ fn test_quit() {
     unsafe { PostQuitMessage(0) };
 }
 
-/// Every 5 s: settings edited on disk, shortcuts another app released, the tray state.
+fn apply_settings(before: &livae_core::settings::Settings, after: &livae_core::settings::Settings) {
+    if before.launcher != after.launcher || before.clipboard != after.clipboard || before.hotkeys != after.hotkeys {
+        hotkeys::apply(after);
+    }
+    if before.expansion != after.expansion || before.snippets != after.snippets {
+        expand::apply(after);
+    }
+    launcher::settings_changed(before, after);
+    clipboard::settings_changed(before, after);
+    sound::settings_changed(before, after);
+    if before.breaks != after.breaks {
+        breaks::settings_changed();
+    }
+    if before.journal != after.journal {
+        reschedule_journal();
+    }
+    if before.sleep != after.sleep {
+        sleep::settings_changed();
+        reschedule_sleep();
+    }
+    if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
+        livae_core::gaze::ensure_models_async(config::data_dir(), || {});
+    }
+}
+
+/// Adaptive housekeeping tick: settings edited on disk, shortcuts another app released, the tray state.
 fn tick() {
     let reloaded = config::reload();
     // The Liquid Glass switch: the device is made when it is turned on and freed when it is turned off.
     if config::liquid_glass() { liquid::start() } else { liquid::stop() }
     if let Some((before, after)) = reloaded {
-        if before.launcher != after.launcher || before.clipboard != after.clipboard || before.hotkeys != after.hotkeys {
-            hotkeys::apply(&after);
-        }
-        if before.expansion != after.expansion || before.snippets != after.snippets {
-            expand::apply(&after);
-        }
-        launcher::settings_changed(&before, &after);
-        clipboard::settings_changed(&before, &after);
-        sound::settings_changed(&before, &after);
-        if before.breaks != after.breaks {
-            reschedule_breaks();
-        }
-        if before.journal != after.journal {
-            reschedule_journal();
-        }
-        if before.sleep != after.sleep {
-            sleep::settings_changed();
-            reschedule_sleep();
-        }
-        if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
-            livae_core::gaze::ensure_models_async(config::data_dir(), || {});
-        }
+        apply_settings(&before, &after);
     }
     update::tick();
     if !config::test_mode() {
@@ -527,26 +531,22 @@ fn command(cmd: u32) {
             tray::update(main_hwnd());
         }
         tray::BREAK_LOOK_AWAY => {
-            config::update(|s| {
+            let (before, after) = config::update(|s| {
                 s.breaks.mode = if s.breaks.mode == livae_core::settings::BreakMode::LookAway {
                     livae_core::settings::BreakMode::Standard
                 } else {
                     livae_core::settings::BreakMode::LookAway
                 };
             });
-            if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
-                livae_core::gaze::ensure_models_async(config::data_dir(), || {});
-            }
+            apply_settings(&before, &after);
         }
         tray::EQ_TOGGLE => {
-            let before = config::get();
-            config::update(|s| s.sound.eq = !s.sound.eq);
-            sound::settings_changed(&before, &config::get());
+            let (before, after) = config::update(|s| s.sound.eq = !s.sound.eq);
+            apply_settings(&before, &after);
         }
         tray::EQ_COMPARE => {
-            let before = config::get();
-            config::update(|s| s.sound.bypass = !s.sound.bypass);
-            sound::settings_changed(&before, &config::get());
+            let (before, after) = config::update(|s| s.sound.bypass = !s.sound.bypass);
+            apply_settings(&before, &after);
         }
         tray::EQ_EDIT => open_settings(),
         tray::EQ_APO => sound::open_configurator(),

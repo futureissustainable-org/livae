@@ -194,7 +194,13 @@ pub fn get() -> Settings {
 }
 
 /// Change the settings and save them (a `--test` copy keeps the change in memory only).
-pub fn update(f: impl FnOnce(&mut Settings)) {
+/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits,
+/// returning `(before_in_memory, after_saved)` so callers can propagate every changed subsystem.
+pub fn update(f: impl FnOnce(&mut Settings)) -> (Settings, Settings) {
+    let before = get();
+    if !test_mode() {
+        let _ = reload();
+    }
     let mut s = get();
     f(&mut s);
     if !test_mode() {
@@ -204,9 +210,10 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
     CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         let cur = c.get_or_insert_with(read);
-        cur.settings = s;
+        cur.settings = s.clone();
         cur.stamp = stamp();
     });
+    (before, s)
 }
 
 /// Read the file again if it changed on disk. Returns (before, after) when the settings differ.

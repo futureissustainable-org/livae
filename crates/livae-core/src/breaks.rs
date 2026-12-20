@@ -282,18 +282,26 @@ impl Scheduler {
     /// Like `tick`, when the platform schedules dynamic wakeups (`expected_s` seconds between ticks) to eliminate
     /// idle polling. Sleep gaps are detected whenever wall-clock elapsed exceeds `expected_s + GAP`.
     pub fn tick_with_interval(&mut self, r: &Rules, t: Tick, expected_s: f64) -> Action {
-        let step = self.last.map_or(0.0, |l| (t.now - l.now).max(0.0));
-        self.last = Some(t);
+        let prev = self.last.replace(t);
+        let step = prev.map_or(0.0, |l| (t.now - l.now).max(0.0));
         let max_step = expected_s.max(1.0) + GAP;
-        let (dt, gap) = if step > max_step { (0.0, step) } else { (step, 0.0) };
+        let (mut dt, gap) = if step > max_step { (0.0, step) } else { (step, 0.0) };
 
         if self.paused_until.is_some_and(|u| t.local >= u) {
             self.paused_until = None;
             self.restart();
+            // Cap the transition tick to at most 1 s so a 1 h dynamic pause expiry never dumps 3600 s into `worked`,
+            // while 1 s ticks keep the existing "pause ended, this second counts" behavior.
+            dt = dt.min(1.0);
         }
         if !r.enabled || t.other_app || self.paused_until.is_some() {
             self.restart();
             return self.close();
+        }
+        // On a coarse dynamic wakeup exiting weekend/focus/other-app suppression, cap transition credit to 1 s
+        // so long suppressed intervals never dump hours into `worked`, while 1 s ticks keep exact cadence.
+        if prev.is_some_and(|l| l.other_app || l.focus || (r.weekends_off && matches!(l.local.weekday(), Weekday::Sat | Weekday::Sun))) {
+            dt = dt.min(1.0);
         }
 
         // Locked or asleep: the timer waits; long enough away counts as a break.
@@ -351,11 +359,12 @@ impl Scheduler {
     /// (breaks disabled, or user locked/asleep/displays off — re-armed by wake/unlock/settings notifications).
     /// Steps down smoothly to 1 s when entering the warning window or during a break so notices never miss a second.
     pub fn next_tick_secs(&self, r: &Rules) -> Option<f64> {
-        if !r.enabled {
-            return None;
-        }
+        // Keep ticking while a break is on screen even if disabled externally so the disabled cleanup closes it.
         if self.running.is_some() {
             return Some(1.0);
+        }
+        if !r.enabled {
+            return None;
         }
         let Some(t) = self.last else {
             return Some(1.0);
@@ -427,6 +436,9 @@ impl Scheduler {
     pub fn start_now_mode(&mut self, r: &Rules, now: f64, long: Option<bool>, mode: Option<BreakMode>) -> Action {
         if !r.enabled || self.running.is_some() || self.last.is_some_and(|t| t.other_app) {
             return Action::None;
+        }
+        if let Some(l) = &mut self.last {
+            l.now = now;
         }
         self.paused_until = None;
         let mode = mode.unwrap_or(r.mode);
@@ -1153,10 +1165,13 @@ mod tests {
         assert!(!started.long && started.mode == BreakMode::LookAway && (started.seconds - 20.0).abs() < 1e-6);
     }
 
+    fn make_tick(now: f64, local: NaiveDateTime, away: bool, idle: f64) -> Tick {
+        Tick { now, local, idle, away, focus: false, other_app: false }
+    }
+
     #[test]
     fn dynamic_tick_interval_eliminates_idle_polling_without_missing_notices_or_sleep() {
-        let mut r = Rules::default();
-        r.enabled = false;
+        let mut r = Rules { enabled: false, ..Rules::default() };
         let mut s = Scheduler::new();
         assert_eq!(s.next_tick_secs(&r), None, "disabled breaks need zero wakeups");
 
@@ -1166,14 +1181,6 @@ mod tests {
         r.natural_reset = 5.0 * 60.0;
         let mut now = 1_000_000.0;
         let mut local = monday();
-        let make_tick = |now: f64, local: NaiveDateTime, away: bool, idle: f64| Tick {
-            now,
-            local,
-            idle,
-            away,
-            focus: false,
-            other_app: false,
-        };
         assert_eq!(s.tick_with_interval(&r, make_tick(now, local, false, 0.0), 1.0), Action::None);
         // Far from notice: ticks every 30 s (120/hr instead of 3600/hr).
         assert_eq!(s.next_tick_secs(&r), Some(30.0));
@@ -1214,5 +1221,50 @@ mod tests {
         // Real 600 s sleep while expected_s was 30 s triggers natural_reset (300 s).
         let _ = s.tick_with_interval(&r, make_tick(now + 640.0, monday() + Duration::seconds(630), false, 0.0), 30.0);
         assert!(matches!(s.status(&r), Status::Next { seconds, .. } if (seconds - 1200.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn disabling_breaks_mid_break_keeps_ticking_until_closed() {
+        let mut s = Scheduler::new();
+        let mut r = Rules::default();
+        let t0 = monday();
+        assert_eq!(s.tick(&r, make_tick(0.0, t0, false, 0.0)), Action::None);
+        assert!(matches!(s.start_now(&r, 5.0, Some(false)), Action::Start(_)));
+        r.enabled = false;
+        // Must still schedule 1 s cleanup tick rather than returning None while running.
+        assert_eq!(s.next_tick_secs(&r), Some(1.0));
+        assert_eq!(s.tick(&r, make_tick(6.0, t0 + Duration::seconds(6), false, 0.0)), Action::End);
+        assert_eq!(s.running(), None);
+        assert_eq!(s.next_tick_secs(&r), None);
+    }
+
+    #[test]
+    fn pause_expiry_does_not_credit_paused_time_as_work() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        let _ = s.pause_for(t0, 60);
+        assert_eq!(s.next_tick_secs(&r), Some(3600.0));
+        // One hour later, pause expires: must reset cleanly rather than crediting 3600 s and starting a break.
+        let act = s.tick_with_interval(&r, make_tick(3600.0, t0 + Duration::seconds(3600), false, 0.0), 3600.0);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn manual_break_mid_idle_interval_does_not_finish_after_one_second() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        assert_eq!(s.next_tick_secs(&r), Some(30.0));
+        // 20 s into the 30 s idle interval, user starts a manual 20 s mini break.
+        assert!(matches!(s.start_now(&r, 20.0, Some(false)), Action::Start(_)));
+        // 1 s later, dynamic timer fires with expected_s = 1.0: must NOT mistake 21 s for sleep gap.
+        let act = s.tick_with_interval(&r, make_tick(21.0, t0 + Duration::seconds(21), false, 0.0), 1.0);
+        assert_eq!(act, Action::None);
+        assert!(s.running().is_some(), "manual break must still be running 1 s after start");
     }
 }

@@ -48,6 +48,11 @@ pub fn now() -> NaiveDateTime {
     chrono::Local::now().naive_local()
 }
 
+/// Current UTC epoch milliseconds for DST-immune snooze durations.
+pub fn now_utc_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 /// Which evening `now` belongs to (rolls over at `NIGHT_ENDS_HOUR`:00).
 pub fn night_day(now: NaiveDateTime) -> NaiveDate {
     (now - TimeDelta::hours(NIGHT_ENDS_HOUR.into())).date()
@@ -98,8 +103,10 @@ impl SleepSchedule {
 /// In-memory nightly sleep nudge tracker (resets automatically at 05:00 each morning).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SleepTracker {
-    /// Next time a nudge may appear (set on snooze or after waking from sleep).
+    /// Local display timestamp of the next nudge (for Settings/menu status text).
     until: Option<NaiveDateTime>,
+    /// Elapsed UTC deadline in epoch milliseconds so snoozes stay exact across DST fall-back/spring-forward.
+    until_utc: Option<i64>,
     /// Night silenced via "Off tonight".
     dismissed: Option<NaiveDate>,
     /// Number of nudges already dismissed/snoozed tonight.
@@ -114,13 +121,14 @@ impl SleepTracker {
         if self.day != Some(night) {
             self.nudges = 0;
             self.until = None;
+            self.until_utc = None;
             self.day = Some(night);
         }
         night
     }
 
-    /// True when the popup should open by itself now.
-    pub fn due(&self, s: &SleepSchedule, now: NaiveDateTime) -> bool {
+    /// True when the popup should open by itself now (DST-safe via `utc_ms`).
+    pub fn due_at(&self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) -> bool {
         let night = night_day(now);
         if self.dismissed == Some(night) || !s.active(now) {
             return false;
@@ -128,26 +136,54 @@ impl SleepTracker {
         if self.day != Some(night) {
             return true;
         }
-        self.until.is_none_or(|u| now >= u)
+        self.until_utc.is_none_or(|u| utc_ms >= u)
     }
 
-    /// Snooze for one `every_min` interval (click "In N min" or press Esc).
-    pub fn snooze(&mut self, s: &SleepSchedule, now: NaiveDateTime) {
+    /// True when the popup should open by itself now.
+    pub fn due(&self, s: &SleepSchedule, now: NaiveDateTime) -> bool {
+        self.due_at(s, now, now.and_utc().timestamp_millis())
+    }
+
+    /// Snooze for one `every_min` elapsed interval (click "In N min" or press Esc), DST-safe via `utc_ms`.
+    pub fn snooze_at(&mut self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) {
         self.sync_night(now);
         self.nudges = self.nudges.saturating_add(1);
+        let target_utc = utc_ms.saturating_add(s.every.num_milliseconds());
+        self.until_utc = Some(target_utc);
+        self.until = chrono::DateTime::from_timestamp_millis(target_utc)
+            .map(|dt| dt.with_timezone(&chrono::Local).naive_local())
+            .or(Some(now + s.every));
+    }
+
+    /// Snooze for one `every_min` interval (pure local-time convenience wrapper for tests).
+    pub fn snooze(&mut self, s: &SleepSchedule, now: NaiveDateTime) {
+        let utc_ms = now.and_utc().timestamp_millis();
+        self.sync_night(now);
+        self.nudges = self.nudges.saturating_add(1);
+        self.until_utc = Some(utc_ms.saturating_add(s.every.num_milliseconds()));
         self.until = Some(now + s.every);
+    }
+
+    /// Silence nudges for a specific evening `night` (prevents a popup left open past 05:00 from silencing the next night).
+    pub fn dismiss_night(&mut self, night: NaiveDate) {
+        if self.day != Some(night) {
+            self.nudges = 0;
+            self.day = Some(night);
+        }
+        self.dismissed = Some(night);
+        self.until = None;
+        self.until_utc = None;
     }
 
     /// Silence nudges for the rest of tonight (until next evening's `after`).
     pub fn dismiss_tonight(&mut self, now: NaiveDateTime) {
-        let night = self.sync_night(now);
-        self.dismissed = Some(night);
-        self.until = None;
+        self.dismiss_night(night_day(now));
     }
 
     /// Re-enable if previously silenced tonight (e.g. opened manually from the menu or settings changed).
     pub fn reset_for_settings(&mut self) {
         self.until = None;
+        self.until_utc = None;
     }
 
     /// How many times tonight's nudge has already been pushed back.
@@ -161,30 +197,34 @@ impl SleepTracker {
         (self.dismissed != Some(night) && s.active(now)).then_some(s.after)
     }
 
-    /// Recommended seconds until the next check (clamped to `[1.0, 3600.0]` for DST safety), so platforms schedule
-    /// a single deadline wakeup instead of polling all day.
-    pub fn next_check_secs(&self, s: &SleepSchedule, now: NaiveDateTime) -> f64 {
+    /// Recommended seconds until the next check (clamped to `[1.0, 3600.0]` for DST safety), using real elapsed UTC
+    /// time for active snoozes so fall-back DST never stretches a 15 min snooze to 75 min.
+    pub fn next_check_secs_at(&self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) -> f64 {
         let night = night_day(now);
         let bedtime = s.bedtime(night);
-        let next_at = if self.dismissed == Some(night) {
-            // Silenced tonight: wake at next evening's bedtime (or 05:00 reset).
-            s.bedtime(night + TimeDelta::days(1))
-        } else if now < bedtime {
-            bedtime
-        } else if self.day == Some(night)
-            && let Some(u) = self.until.filter(|u| now < *u)
+        if self.dismissed == Some(night) {
+            let next_at = s.bedtime(night + TimeDelta::days(1));
+            return ((next_at - now).num_milliseconds() as f64 / 1000.0).clamp(1.0, 3600.0);
+        }
+        if now < bedtime {
+            return ((bedtime - now).num_milliseconds() as f64 / 1000.0).clamp(1.0, 3600.0);
+        }
+        if self.day == Some(night)
+            && let Some(u) = self.until_utc.filter(|u| utc_ms < *u)
         {
-            u
-        } else {
-            // Due now (e.g. deferred while a break or journal is open): check again in 30 s.
-            return 30.0;
-        };
-        let secs = (next_at - now).num_milliseconds() as f64 / 1000.0;
-        secs.clamp(1.0, 3600.0)
+            return ((u - utc_ms) as f64 / 1000.0).clamp(1.0, 3600.0);
+        }
+        // Due now (e.g. deferred while a break or journal is open): check again in 30 s.
+        30.0
     }
 
-    /// One-line status for Settings and the menu.
-    pub fn status(&self, s: &SleepSchedule, now: NaiveDateTime) -> String {
+    /// Recommended seconds until the next check (pure local-time convenience wrapper for tests).
+    pub fn next_check_secs(&self, s: &SleepSchedule, now: NaiveDateTime) -> f64 {
+        self.next_check_secs_at(s, now, now.and_utc().timestamp_millis())
+    }
+
+    /// One-line status for Settings and the menu (DST-safe via `utc_ms`).
+    pub fn status_at(&self, s: &SleepSchedule, now: NaiveDateTime, utc_ms: i64) -> String {
         let night = night_day(now);
         if self.dismissed == Some(night) && s.active(now) {
             return "Off for tonight".into();
@@ -193,11 +233,17 @@ impl SleepTracker {
             return format!("Starts at {}, every {} min", s.after.format("%H:%M"), s.every_min);
         }
         if self.day == Some(night)
-            && let Some(u) = self.until.filter(|u| now < *u)
+            && self.until_utc.is_some_and(|u| utc_ms < u)
+            && let Some(u) = self.until
         {
             return format!("Next nudge at {}", u.format("%H:%M"));
         }
         "Time for sleep".into()
+    }
+
+    /// One-line status for Settings and the menu.
+    pub fn status(&self, s: &SleepSchedule, now: NaiveDateTime) -> String {
+        self.status_at(s, now, now.and_utc().timestamp_millis())
     }
 }
 
@@ -482,6 +528,25 @@ mod tests {
         // Next evening at 23:00 is fresh and due again.
         assert!(t.due(&s, dt(21, 23, 0)));
         assert_eq!(t.nudges_tonight(dt(21, 23, 0)), 0);
+    }
+
+    #[test]
+    fn dst_fallback_snooze_uses_elapsed_time_and_dismiss_night_is_pinned() {
+        let s = SleepSchedule::new("23:00", 15);
+        let mut t = SleepTracker::default();
+        // Snooze at 01:55 local (e.g. UTC+3 -> utc_ms = T0).
+        let t0_utc: i64 = 1_792_882_500_000;
+        t.snooze_at(&s, dt(21, 1, 55), t0_utc);
+        // 15 real minutes later, clock fell back to 01:10 local (UTC+2 -> utc_ms = T0 + 15 min).
+        let t15_utc = t0_utc + 15 * 60_000;
+        assert!(t.due_at(&s, dt(21, 1, 10), t15_utc), "15 real elapsed minutes must fire despite DST fall-back");
+        assert!(!t.due_at(&s, dt(21, 1, 9), t0_utc + 14 * 60_000));
+        assert_eq!(t.next_check_secs_at(&s, dt(21, 1, 9), t0_utc + 14 * 60_000), 60.0);
+
+        // Dismissing the night that opened at 04:59 must never silence the coming evening after 05:00.
+        let shown_night = night_day(dt(21, 4, 59));
+        t.dismiss_night(shown_night);
+        assert!(t.due_at(&s, dt(21, 23, 0), t15_utc + 20 * 3_600_000));
     }
 
     #[test]

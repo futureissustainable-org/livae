@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, AC_SRC_ALPHA, AC_SRC_OVER,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -37,6 +38,8 @@ struct Ui {
     focus: Option<Action>,
     armed: bool,
     showing: bool,
+    is_preview: bool,
+    shown_night: Option<core::NaiveDate>,
     tracking: bool,
     preview_now: Option<core::NaiveDateTime>,
 }
@@ -113,6 +116,8 @@ fn build() -> Ui {
         focus: None,
         armed: false,
         showing: false,
+        is_preview: false,
+        shown_night: None,
         tracking: false,
         preview_now: None,
     }
@@ -172,6 +177,7 @@ impl Ui {
         };
         let fresh = !self.showing;
         self.showing = true;
+        self.shown_night = Some(core::night_day(self.current_now()));
         self.armed = false;
         self.hover = None;
         self.focus = None;
@@ -221,6 +227,8 @@ impl Ui {
 
     fn dismiss(&mut self) {
         self.showing = false;
+        self.is_preview = false;
+        self.shown_night = None;
         self.armed = false;
         self.preview_now = None;
         unsafe {
@@ -238,8 +246,11 @@ impl Ui {
 fn handle_press(press: Press, from_keyboard: bool) {
     match press {
         Press::Snooze => {
-            let (s, now) = (schedule(), core::now());
-            SCHED.with(|x| x.borrow_mut().tracker.snooze(&s, now));
+            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+            let was_preview = with(|u| u.is_preview).unwrap_or(false);
+            if !was_preview || s.active(now) {
+                SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
+            }
             with(|u| u.dismiss());
             app::reschedule_sleep();
             if !config::test_mode() {
@@ -247,8 +258,12 @@ fn handle_press(press: Press, from_keyboard: bool) {
             }
         }
         Press::DismissTonight => {
-            let now = core::now();
-            SCHED.with(|x| x.borrow_mut().tracker.dismiss_tonight(now));
+            let (s, now) = (schedule(), core::now());
+            let (was_preview, shown_night) = with(|u| (u.is_preview, u.shown_night)).unwrap_or((false, None));
+            if !was_preview || s.active(now) {
+                let night = shown_night.unwrap_or_else(|| core::night_day(now));
+                SCHED.with(|x| x.borrow_mut().tracker.dismiss_night(night));
+            }
             with(|u| u.dismiss());
             app::reschedule_sleep();
             if !config::test_mode() {
@@ -268,8 +283,8 @@ fn handle_press(press: Press, from_keyboard: bool) {
                     return;
                 }
             }
-            let (s, now) = (schedule(), core::now());
-            SCHED.with(|x| x.borrow_mut().tracker.snooze(&s, now));
+            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+            SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
             with(|u| u.dismiss());
             app::reschedule_sleep();
             app::on_main(|| system::run(System::Sleep, HWND::default()));
@@ -285,44 +300,65 @@ pub fn next_check_ms() -> Option<u32> {
     if config::test_mode() || !config::get().sleep.enabled {
         return None;
     }
-    let (s, now) = (schedule(), core::now());
-    let secs = SCHED.with(|x| x.borrow().tracker.next_check_secs(&s, now));
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    let secs = SCHED.with(|x| x.borrow().tracker.next_check_secs_at(&s, now, utc));
     Some((secs * 1000.0).round().clamp(1000.0, 3_600_000.0) as u32)
 }
 
 pub fn check() {
-    if config::test_mode() || !config::get().sleep.enabled {
+    if config::test_mode() {
+        return;
+    }
+    if !config::get().sleep.enabled {
+        with(|u| {
+            if u.showing && !u.is_preview {
+                u.dismiss();
+            }
+        });
         return;
     }
     if showing() || breaks::on_screen() || journal::showing() || breaks::is_away() {
         return;
     }
-    let (s, now) = (schedule(), core::now());
-    if SCHED.with(|x| x.borrow().tracker.due(&s, now)) {
-        open(None);
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    if SCHED.with(|x| x.borrow().tracker.due_at(&s, now, utc)) {
+        open(None, false);
     }
 }
 
-fn open(preview_now: Option<core::NaiveDateTime>) {
+fn open(preview_now: Option<core::NaiveDateTime>, is_preview: bool) {
     if UI.with(|u| u.borrow().is_none()) {
         let built = build();
         UI.with(|u| *u.borrow_mut() = Some(built));
     }
     with(|u| {
         u.preview_now = preview_now;
+        u.is_preview = is_preview;
         u.present();
     });
 }
 
+/// Dismiss an open Sleep Nudge cleanly when a manual break or the evening journal opens.
+pub fn hide_for_other() {
+    with(|u| {
+        if u.showing {
+            u.dismiss();
+        }
+    });
+}
+
 pub fn show() {
-    open(None);
+    if breaks::on_screen() || journal::showing() {
+        return;
+    }
+    open(None, true);
 }
 
 pub fn show_test(minutes_past: Option<u32>) {
     let s = schedule();
     let now = core::now();
     let simulated = s.bedtime(core::night_day(now)) + TimeDelta::minutes(i64::from(minutes_past.unwrap_or(15)));
-    open(Some(simulated));
+    open(Some(simulated), true);
 }
 
 pub fn showing() -> bool {
@@ -341,8 +377,8 @@ pub fn status_line() -> String {
     if !config::get().sleep.enabled {
         return "Off".into();
     }
-    let (s, now) = (schedule(), core::now());
-    SCHED.with(|x| x.borrow().tracker.status(&s, now))
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    SCHED.with(|x| x.borrow().tracker.status_at(&s, now, utc))
 }
 
 pub fn dismiss_tonight() {
@@ -357,10 +393,21 @@ pub fn dismiss_tonight() {
 
 pub fn settings_changed() {
     SCHED.with(|s| s.borrow_mut().tracker.reset_for_settings());
+    if !config::get().sleep.enabled {
+        with(|u| {
+            if u.showing && !u.is_preview {
+                u.dismiss();
+            }
+        });
+    }
 }
 
 pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
+        WM_CLOSE => {
+            handle_press(Press::Snooze, true);
+            Some(LRESULT(0))
+        }
         WM_PAINT => {
             with(|u| {
                 if u.panel.hwnd == hwnd {
@@ -371,12 +418,25 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == CLOCK_TIMER => {
+            let mut auto_closed = false;
             with(|u| {
-                if u.showing {
+                if !u.showing {
+                    return;
+                }
+                if !u.is_preview && (!config::get().sleep.enabled || !schedule().active(core::now())) {
+                    u.dismiss();
+                    auto_closed = true;
+                } else {
                     u.rebuild_scene();
                     u.draw();
                 }
             });
+            if auto_closed {
+                app::reschedule_sleep();
+                if !config::test_mode() {
+                    crate::tray::update(app::main_hwnd());
+                }
+            }
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
@@ -418,6 +478,10 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             Some(LRESULT(0))
         }
         WM_KEYDOWN => {
+            // Bit 30 of lParam is set on autorepeat: never let held Enter/Space arm and immediately sleep.
+            if (lparam.0 & (1 << 30)) != 0 {
+                return Some(LRESULT(0));
+            }
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 handle_press(Press::Snooze, true);

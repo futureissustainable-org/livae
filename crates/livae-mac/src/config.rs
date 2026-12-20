@@ -222,9 +222,15 @@ pub fn reload() {
 }
 
 /// Change the settings, save them, and let every part of the app pick them up.
+/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits.
 pub fn update(f: impl FnOnce(&mut Settings)) {
-    let mut s = get();
-    let before = s.clone();
+    let before = get();
+    let mut s = if !crate::app::test_mode() && STAMP.with(|st| st.get()) != stamp() {
+        STAMP.with(|st| st.set(stamp()));
+        read().unwrap_or_else(|| before.clone())
+    } else {
+        before.clone()
+    };
     f(&mut s);
     if s == before {
         return;

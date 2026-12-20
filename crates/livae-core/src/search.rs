@@ -44,6 +44,21 @@ thread_local! {
     static SCRATCH: RefCell<(Matcher, Vec<char>)> = RefCell::new((Matcher::new(Config::DEFAULT), Vec::new()));
 }
 
+/// Reuse the thread-local matcher on the hot path, falling back to a local matcher if a caller invokes
+/// `search::rank` reentrantly from inside a `boost` callback.
+fn with_scratch<R>(f: impl FnOnce(&mut Matcher, &mut Vec<char>) -> R) -> R {
+    SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (matcher, buf) = &mut *guard;
+            f(matcher, buf)
+        } else {
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let mut buf = Vec::new();
+            f(&mut matcher, &mut buf)
+        }
+    })
+}
+
 /// Indices of `items` matching `query`, best first. An empty query keeps the given order.
 /// `boost` adds to an item's score (for example recent use), so a frequent app wins a tie.
 pub fn rank<S: AsRef<str>>(query: &str, items: &[S], boost: impl Fn(usize) -> u32) -> Vec<usize> {
@@ -53,9 +68,7 @@ pub fn rank<S: AsRef<str>>(query: &str, items: &[S], boost: impl Fn(usize) -> u3
     }
     let (ql, pattern) = (query.to_lowercase(), fuzzy(query));
     let ql_ascii = ql.is_ascii();
-    let hits = SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let (matcher, buf) = &mut *guard;
+    let hits = with_scratch(|matcher, buf| {
         items
             .iter()
             .enumerate()
@@ -211,9 +224,7 @@ pub fn rank_words_scored<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N,
     let pattern = fuzzy(query);
     // The hidden words must contain every typed word as written: fuzzy matching there let "chrome" find Display.
     let exact = Pattern::new(query, CaseMatching::Ignore, Normalization::Smart, AtomKind::Substring);
-    let hits: Vec<(u32, usize)> = SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let (matcher, buf) = &mut *guard;
+    let hits: Vec<(u32, usize)> = with_scratch(|matcher, buf| {
         items
             .iter()
             .enumerate()
@@ -298,5 +309,15 @@ mod tests {
     fn boost_breaks_ties() {
         let apps = ["Discord", "Disk Utility"];
         assert_eq!(apps[rank("dis", &apps, |i| if i == 1 { 500 } else { 0 })[0]], "Disk Utility");
+    }
+
+    #[test]
+    fn reentrant_boost_callback_does_not_panic() {
+        let r = rank("a", &["a", "ab"], |_| rank("a", &["a"], |_| 0).len() as u32);
+        assert_eq!(r, vec![0, 1]);
+        let rw = rank_words_scored("a", &[("a", ""), ("ab", "")], |_| {
+            rank_words_scored("a", &[("a", "")], |_| 0).len() as u32
+        });
+        assert_eq!(rw.len(), 2);
     }
 }

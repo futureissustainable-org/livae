@@ -34,8 +34,8 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-fn same<A: ?Sized, B: ?Sized>(a: &A, b: &B) -> bool {
-    std::ptr::eq(a as *const A as *const (), b as *const B as *const ())
+fn same_window(a: &NSWindow, b: &NSWindow) -> bool {
+    std::ptr::eq(a as *const NSWindow, b as *const NSWindow)
 }
 
 define_class!(
@@ -82,6 +82,10 @@ struct Ui {
     focus: Cell<Option<Action>>,
     armed: Cell<bool>,
     showing: Cell<bool>,
+    /// True when opened explicitly via Settings Preview or `--sleep-nudge` rather than the nightly schedule.
+    is_preview: Cell<bool>,
+    /// Night (`night_day`) when this popup opened, so "Off tonight" after 05:00 can never mute the coming evening.
+    shown_night: Cell<Option<core::NaiveDate>>,
     /// Fixed simulated clock for `--sleep-nudge [minutes_past]` test previews.
     preview_now: Cell<Option<core::NaiveDateTime>>,
     /// Minute-level clock refresh active ONLY while the popup is on screen.
@@ -210,6 +214,8 @@ fn build(mtm: MainThreadMarker) -> Ui {
         focus: Cell::new(None),
         armed: Cell::new(false),
         showing: Cell::new(false),
+        is_preview: Cell::new(false),
+        shown_night: Cell::new(None),
         preview_now: Cell::new(None),
         clock_timer: RefCell::new(None),
         _monitor: monitor,
@@ -242,6 +248,7 @@ impl Ui {
         self.backdrop.setFrame_display(frame, false);
         unsafe { self.backdrop.addChildWindow_ordered(&self.window, NSWindowOrderingMode::Above) };
         self.showing.set(true);
+        self.shown_night.set(Some(core::night_day(self.current_now())));
         self.armed.set(false);
         self.hover.set(None);
         self.focus.set(None);
@@ -274,11 +281,22 @@ impl Ui {
             return;
         }
         let block = RcBlock::new(|_t: NonNull<NSTimer>| {
+            let mut auto_closed = false;
             with_ui(|u| {
-                if u.showing.get() {
+                if !u.showing.get() {
+                    return;
+                }
+                if !u.is_preview.get() && (!config::with(|c| c.sleep.enabled) || !schedule().active(core::now())) {
+                    u.dismiss();
+                    auto_closed = true;
+                } else {
                     u.refresh();
                 }
             });
+            if auto_closed {
+                reschedule();
+                changed();
+            }
         });
         let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(30.0, true, &block) };
         timer.setTolerance(5.0);
@@ -287,6 +305,8 @@ impl Ui {
 
     fn dismiss(&self) {
         self.showing.set(false);
+        self.is_preview.set(false);
+        self.shown_night.set(None);
         self.armed.set(false);
         self.preview_now.set(None);
         if let Some(t) = self.clock_timer.borrow_mut().take() {
@@ -328,7 +348,7 @@ fn on_pointer(p: Pointer) {
 
 fn on_key_down(ev: &NSEvent) -> bool {
     let mtm = MainThreadMarker::new().unwrap();
-    let ours = with_ui(|u| u.showing.get() && ev.window(mtm).is_some_and(|w| same(&w, &u.window))).unwrap_or(false);
+    let ours = with_ui(|u| u.showing.get() && ev.window(mtm).is_some_and(|w| same_window(&w, &u.window))).unwrap_or(false);
     if !ours {
         return false;
     }
@@ -338,6 +358,10 @@ fn on_key_down(ev: &NSEvent) -> bool {
     let other = flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
     if cmd || other {
         return false;
+    }
+    // Never let a held Enter/Space autorepeat arm and immediately trigger System::Sleep.
+    if ev.isARepeat() {
+        return true;
     }
     match ev.keyCode() {
         // Esc -> snooze for configured interval.
@@ -374,15 +398,22 @@ fn on_key_down(ev: &NSEvent) -> bool {
 fn handle_press(press: Press, from_keyboard: bool) {
     match press {
         Press::Snooze => {
-            let (s, now) = (schedule(), core::now());
-            SCHED.with(|x| x.borrow_mut().tracker.snooze(&s, now));
+            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+            let was_preview = with_ui(|u| u.is_preview.get()).unwrap_or(false);
+            if !was_preview || s.active(now) {
+                SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
+            }
             with_ui(|u| u.dismiss());
             reschedule();
             changed();
         }
         Press::DismissTonight => {
-            let now = core::now();
-            SCHED.with(|x| x.borrow_mut().tracker.dismiss_tonight(now));
+            let (s, now) = (schedule(), core::now());
+            let (was_preview, shown_night) = with_ui(|u| (u.is_preview.get(), u.shown_night.get())).unwrap_or((false, None));
+            if !was_preview || s.active(now) {
+                let night = shown_night.unwrap_or_else(|| core::night_day(now));
+                SCHED.with(|x| x.borrow_mut().tracker.dismiss_night(night));
+            }
             with_ui(|u| u.dismiss());
             reschedule();
             changed();
@@ -399,8 +430,8 @@ fn handle_press(press: Press, from_keyboard: bool) {
                     return;
                 }
             }
-            let (s, now) = (schedule(), core::now());
-            SCHED.with(|x| x.borrow_mut().tracker.snooze(&s, now));
+            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+            SCHED.with(|x| x.borrow_mut().tracker.snooze_at(&s, now, utc));
             with_ui(|u| u.dismiss());
             reschedule();
             changed();
@@ -418,11 +449,11 @@ pub fn reschedule() {
             old.invalidate();
         }
     });
-    if crate::app::test_mode() || !config::get().sleep.enabled {
+    if crate::app::test_mode() || !config::with(|c| c.sleep.enabled) {
         return;
     }
-    let (s, now) = (schedule(), core::now());
-    let delay = SCHED.with(|x| x.borrow().tracker.next_check_secs(&s, now));
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    let delay = SCHED.with(|x| x.borrow().tracker.next_check_secs_at(&s, now, utc));
     let block = RcBlock::new(|_t: NonNull<NSTimer>| check());
     let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay, false, &block) };
     timer.setTolerance((delay * 0.05).clamp(0.5, 30.0));
@@ -433,7 +464,12 @@ pub fn check() {
     if crate::app::test_mode() {
         return;
     }
-    if !config::get().sleep.enabled {
+    if !config::with(|c| c.sleep.enabled) {
+        with_ui(|u| {
+            if u.showing.get() && !u.is_preview.get() {
+                u.dismiss();
+            }
+        });
         reschedule();
         return;
     }
@@ -441,16 +477,16 @@ pub fn check() {
         reschedule();
         return;
     }
-    let (s, now) = (schedule(), core::now());
-    let due = SCHED.with(|x| x.borrow().tracker.due(&s, now));
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    let due = SCHED.with(|x| x.borrow().tracker.due_at(&s, now, utc));
     if due {
-        open(None);
+        open(None, false);
     }
     reschedule();
     changed();
 }
 
-fn open(preview_now: Option<core::NaiveDateTime>) {
+fn open(preview_now: Option<core::NaiveDateTime>, is_preview: bool) {
     let mtm = MainThreadMarker::new().unwrap();
     if UI.with(|u| u.borrow().is_none()) {
         let built = build(mtm);
@@ -458,6 +494,7 @@ fn open(preview_now: Option<core::NaiveDateTime>) {
     }
     with_ui(|u| {
         u.preview_now.set(preview_now);
+        u.is_preview.set(is_preview);
         u.present(mtm);
     });
 }
@@ -477,13 +514,33 @@ pub fn install(mtm: MainThreadMarker) {
 
 pub fn settings_changed() {
     SCHED.with(|s| s.borrow_mut().tracker.reset_for_settings());
+    if !config::with(|c| c.sleep.enabled) {
+        with_ui(|u| {
+            if u.showing.get() && !u.is_preview.get() {
+                u.dismiss();
+            }
+        });
+    }
     reschedule();
     changed();
 }
 
+/// Dismiss an open Sleep Nudge cleanly when a manual break or the evening journal opens.
+pub fn hide_for_other() {
+    with_ui(|u| {
+        if u.showing.get() {
+            u.dismiss();
+        }
+    });
+}
+
 /// Open the Sleep Nudge card immediately (e.g. from Settings "Preview…" or the menu).
+/// Never stacks over an active break or open evening journal.
 pub fn show() {
-    open(None);
+    if crate::breaks::on_screen() || crate::journal::showing() {
+        return;
+    }
+    open(None, true);
 }
 
 /// `--sleep-nudge [minutes_past]`: open a test preview cleanly at `bedtime + minutes_past`.
@@ -491,7 +548,7 @@ pub fn show_test(minutes_past: Option<u32>) {
     let s = schedule();
     let now = core::now();
     let simulated = s.bedtime(core::night_day(now)) + TimeDelta::minutes(i64::from(minutes_past.unwrap_or(15)));
-    open(Some(simulated));
+    open(Some(simulated), true);
 }
 
 pub fn showing() -> bool {
@@ -499,7 +556,7 @@ pub fn showing() -> bool {
 }
 
 pub fn waiting_since() -> Option<core::NaiveTime> {
-    if !config::get().sleep.enabled {
+    if !config::with(|c| c.sleep.enabled) {
         return None;
     }
     let (s, now) = (schedule(), core::now());
@@ -507,11 +564,11 @@ pub fn waiting_since() -> Option<core::NaiveTime> {
 }
 
 pub fn status_line() -> String {
-    if !config::get().sleep.enabled {
+    if !config::with(|c| c.sleep.enabled) {
         return "Off".into();
     }
-    let (s, now) = (schedule(), core::now());
-    SCHED.with(|x| x.borrow().tracker.status(&s, now))
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    SCHED.with(|x| x.borrow().tracker.status_at(&s, now, utc))
 }
 
 pub fn dismiss_tonight() {
