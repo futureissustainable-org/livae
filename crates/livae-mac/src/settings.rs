@@ -1467,7 +1467,7 @@ fn build(mtm: MainThreadMarker) {
     p.group();
     let sleep_preview = button("Preview…", sel!(previewSleep:));
     let sleep_help = help();
-    sleep_help.setStringValue(ns_string!("Comes at bedtime and returns until you sleep or turn it off for the night"));
+    sleep_help.setStringValue(ns_string!("Returns until you sleep or turn it off for the night"));
     p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
     views.push(v);
 

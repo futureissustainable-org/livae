@@ -3,8 +3,9 @@
 //!
 //! Shared across macOS and Windows: scheduling (`SleepSchedule`, `SleepTracker`) and layout (`Face::lay` -> `Scene`)
 //! live here once, so both apps draw the same card. The card is one drawing: the night as a half circle standing on
-//! the horizon (the card's hairline), bedtime at its left foot and four hours later at its right, an orb at now, the
-//! clock inside; under the horizon one calm line and the footer.
+//! the horizon (the card's hairline), bedtime at its left foot and 05:00 (where the nudge's night ends) at its
+//! right, a moon at now that is the sky's one light, the clock inside; under the horizon one calm line and the
+//! footer.
 
 pub use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 
@@ -26,12 +27,16 @@ const INNER: f32 = W - 2.0 * SIDE;
 /// The horizon: the card's one hairline (DESIGN rule 7). The night's arch stands on it, so the dial and the line
 /// are one drawing and nothing floats between them.
 const HORIZON: f32 = 200.0;
-/// The arch: a half circle from bedtime (left foot) to four hours later (right foot).
+/// The arch: a half circle from bedtime (left foot) to the night's end at 05:00 (right foot).
 const ARCH_R: f32 = 152.0;
-const SPAN_MIN: u32 = 240;
 /// Degrees up from the left foot where the lit arc's core (2.5 pt) and its halo (6 pt) begin: half their widths.
 const CORE_LIFT: f32 = 0.5;
 const HALO_LIFT: f32 = 1.2;
+/// The arch carries a short mark at each half hour of the clock up to this long a night; a longer one (a bedtime
+/// set by hand in the settings file) keeps the hours only.
+const HALF_HOURS_UP_TO_MIN: u32 = 480;
+/// The moon covers the mark it stands on: no mark is drawn within this many degrees of it.
+const MOON_COVERS: f32 = 2.5;
 /// From an arch foot out to its time, and that time's box.
 const ANCHOR_GAP: f32 = 16.0;
 const ANCHOR_W: f32 = 48.0;
@@ -347,6 +352,15 @@ impl Face {
         sched.minutes_past(self.now).unwrap_or(0)
     }
 
+    /// How long this face's night is: from bedtime to 05:00, where the nudges stop. The arch spans exactly this,
+    /// so the moon reaches the right foot as the night ends and never waits there.
+    pub fn night_min(&self) -> u32 {
+        let sched = SleepSchedule { after: self.after, every: TimeDelta::minutes(1), every_min: 1 };
+        let night = night_day(self.now);
+        let ends = (night + TimeDelta::days(1)).and_hms_opt(NIGHT_ENDS_HOUR, 0, 0).unwrap_or(self.now);
+        (ends - sched.bedtime(night)).num_minutes().clamp(1, 24 * 60) as u32
+    }
+
     /// Deterministic calm line for tonight and this nudge index.
     pub fn line(&self) -> &'static str {
         let night = night_day(self.now);
@@ -385,27 +399,37 @@ impl Face {
         let mut s = Scene::new(W, H);
         let mins = self.minutes_past();
         let accent = if mins >= 60 { LATE_AMBER } else { MOONLIGHT };
-        // An honest four-hour sweep along the half circle: bedtime at the left foot, four hours on at the right.
-        let sweep = 180.0 * (mins as f32 / SPAN_MIN as f32).clamp(0.0, 1.0);
+        // The whole night along the half circle: bedtime at the left foot, 05:00 at the right.
+        let night = self.night_min();
+        let sweep = 180.0 * (mins as f32 / night as f32).clamp(0.0, 1.0);
         let lit = sweep > 0.5;
-
-        // 1. The sky: two quiet layers of the night's colour above the horizon, gone before they reach it.
         let cx = W / 2.0;
         let cy = HORIZON + 0.5;
         let r = ARCH_R;
-        s.glow_radial(cx, 112.0, 168.0, accent.alpha(0.10));
-        s.glow_radial(cx, 108.0, 88.0, accent.alpha(0.07));
+        let tip = (-180.0 + sweep).to_radians();
+        let (nx, ny) = (cx + r * tip.cos(), cy + r * tip.sin());
+
+        // 1. The sky has one light, the moon where it stands now: its halo, its bloom and what it scatters across
+        // the sky, in the night's colour. It moves with the clock, and the horizon cuts it as a horizon does.
+        s.light(0.0, 0.0, W, HORIZON, (nx, ny), crate::tokens::radius::PANEL as f32, accent);
 
         // 2. The horizon (the signature hairline from the card's left edge, fading right) and the arch standing on it.
         s.hairline(0.0, HORIZON, W);
         s.arc(cx, cy, r, -180.0, 180.0, 1.5, Color::white(0.12));
-        // A chapter ring just inside the track: each hour a longer mark, each half hour a short one. The feet need
-        // none (their times are written out), and the hours already behind take the night's colour.
-        for i in 1..8 {
-            let at = i as f32 * 22.5;
+        // A chapter ring just inside the track, on the clock's own hours: each a longer mark, each half hour a short
+        // one. The feet need none (their times are written out), and the hours already behind take the night's colour.
+        let first = 30 - self.after.minute() % 30;
+        for past in (first..night).step_by(30) {
+            let hour = (self.after.minute() + past).is_multiple_of(60);
+            if !hour && night > HALF_HOURS_UP_TO_MIN {
+                continue;
+            }
+            let at = 180.0 * past as f32 / night as f32;
+            if (at - sweep).abs() < MOON_COVERS {
+                continue;
+            }
             let rad = (-180.0 + at).to_radians();
             let (cos, sin) = (rad.cos(), rad.sin());
-            let hour = i % 2 == 0;
             let (inner, outer) = (if hour { r - 11.0 } else { r - 8.0 }, r - 5.0);
             let color = match (lit && at <= sweep, hour) {
                 (true, true) => accent.alpha(0.62),
@@ -424,9 +448,6 @@ impl Face {
             }
             s.arc(cx, cy, r, -180.0 + CORE_LIFT, (sweep - CORE_LIFT).max(0.0), 2.5, accent.alpha(0.95));
         }
-        let tip = (-180.0 + sweep).to_radians();
-        let (nx, ny) = (cx + r * tip.cos(), cy + r * tip.sin());
-        s.glow_radial(nx, ny, 24.0, accent.alpha(0.56));
         s.fill(nx - 4.0, ny - 4.0, 8.0, 8.0, 4.0, Color::white(0.98));
 
         // 3. Inside the arch, one centred stack: the moon, the clock (the view's one large figure) and what the
@@ -436,7 +457,7 @@ impl Face {
         s.text(self.subtitle(), cx - r + 24.0, 156.0, 2.0 * r - 48.0, 20.0, LABEL, SECONDARY, Align::Center);
 
         let anchor_y = HORIZON - 24.0;
-        let (start, end) = (self.after, self.after + TimeDelta::hours(4));
+        let (start, end) = (self.after, NaiveTime::from_hms_opt(NIGHT_ENDS_HOUR, 0, 0).unwrap_or(self.after));
         s.text(start.format("%H:%M").to_string(), cx - r - ANCHOR_GAP - ANCHOR_W, anchor_y, ANCHOR_W, 20.0, LABEL, SECONDARY, Align::Right);
         s.text(end.format("%H:%M").to_string(), cx + r + ANCHOR_GAP, anchor_y, ANCHOR_W, 20.0, LABEL, SECONDARY, Align::Left);
 
@@ -758,6 +779,12 @@ mod tests {
                             }
                             // Every drawn mark stays inside the card.
                             Item::Fill { x, y, w, h, .. } | Item::Stroke { x, y, w, h, .. } => assert!(*x >= 0.0 && *y >= 0.0 && x + w <= W && y + h <= H),
+                            // The sky's light ends on the horizon and at the card's own edges and corners.
+                            Item::Light { x, y, w, h, corner, .. } => {
+                                assert_eq!((*x, *y, *w, *h), (0.0, 0.0, W, HORIZON));
+                                assert_eq!(*corner, crate::tokens::radius::PANEL as f32);
+                            }
+                            Item::Line { x1, y1, x2, y2, .. } => assert!(y1.max(*y2) < HORIZON && x1.min(*x2) > 0.0 && x1.max(*x2) < W, "an hour mark under the horizon at {after} +{mins}"),
                             _ => {}
                         }
                     }
@@ -778,6 +805,45 @@ mod tests {
         assert_eq!(said(20, 23, 45), "45 min past bedtime");
         assert_eq!(said(21, 0, 0), "1 h past bedtime");
         assert_eq!(said(21, 1, 15), "2 h 15 min past bedtime");
+    }
+
+    #[test]
+    fn the_arch_is_the_whole_night_and_the_moon_is_its_one_light() {
+        let moon = |scene: &Scene| scene.items.iter().find_map(|i| if let Item::Fill { x, y, w, color, .. } = i { (*w == 8.0 && color.r == 255).then_some((x + 4.0, y + 4.0)) } else { None }).unwrap();
+        let marks = |scene: &Scene| scene.items.iter().filter(|i| matches!(i, Item::Line { .. })).count();
+        // Every night ends at 05:00, whatever the bedtime: the right foot says so, and the arch spans all of it.
+        for (after, night) in [("21:00", 480), ("23:00", 360), ("23:30", 330), ("00:30", 270), ("01:00", 240)] {
+            let s = SleepSchedule::new(after, 15);
+            let bedtime = s.bedtime(night_day(dt(20, 12, 0)));
+            let at = |mins: i64| Face::new(&s, bedtime + TimeDelta::minutes(mins), 0);
+            assert_eq!(at(0).night_min(), night, "{after}");
+            assert_eq!(at(i64::from(night) - 1).night_min(), night, "{after}");
+            let scene = at(0).lay();
+            assert!(scene.texts().contains(&"05:00"), "{after}");
+            // At bedtime the moon rests on the left foot, on the horizon; halfway through the night it is at the
+            // top; in the last minute it is just short of the right foot.
+            let (cx, cy) = (W / 2.0, HORIZON + 0.5);
+            let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+            assert!(close(moon(&scene), (cx - ARCH_R, cy)), "{after}: {:?}", moon(&scene));
+            assert!(close(moon(&at(i64::from(night) / 2).lay()), (cx, cy - ARCH_R)), "{after}");
+            let last = moon(&at(i64::from(night) - 1).lay());
+            assert!(last.0 > cx + ARCH_R - 1.0 && last.0 < cx + ARCH_R && last.1 < cy, "{after}: {last:?}");
+            // The sky's one light comes from the moon, wherever it stands.
+            for mins in [0, 15, 90, i64::from(night) - 1] {
+                let scene = at(mins).lay();
+                let lights: Vec<(f32, f32)> = scene.items.iter().filter_map(|i| if let Item::Light { sx, sy, .. } = i { Some((*sx, *sy)) } else { None }).collect();
+                assert_eq!(lights.len(), 1, "{after} +{mins}");
+                assert!(close(lights[0], moon(&scene)), "{after} +{mins}");
+            }
+        }
+        // The marks are the clock's own hours and half hours between the feet: 23:00 to 05:00 has five hours and
+        // six half hours, 23:30 five and five; the moon covers the mark it stands on (00:30 is one).
+        let s = SleepSchedule::new("23:00", 15);
+        assert_eq!(marks(&Face::new(&s, dt(20, 23, 10), 0).lay()), 11);
+        assert_eq!(marks(&Face::new(&s, dt(21, 0, 30), 0).lay()), 10);
+        assert_eq!(marks(&Face::new(&SleepSchedule::new("23:30", 15), dt(20, 23, 40), 0).lay()), 10);
+        // A long night set by hand keeps its hours only.
+        assert_eq!(marks(&Face::new(&SleepSchedule::new("18:00", 15), dt(20, 18, 10), 0).lay()), 10);
     }
 
     #[test]
@@ -867,7 +933,6 @@ mod tests {
         }
         let (w, h) = (scene.w, scene.h);
         let mut inner = String::new();
-        let mut gid = 0usize;
         for item in &scene.items {
             match item {
                 Item::Fill { x, y, w, h, radius, color } => inner += &format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{}"/>"#, css(*color)),
@@ -877,10 +942,10 @@ mod tests {
                 Item::Line { x1, y1, x2, y2, width, color } => {
                     inner += &format!(r#"<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{}" stroke-width="{width}" stroke-linecap="round"/>"#, css(*color))
                 }
-                Item::Glow { cx, cy, r, color } => {
-                    gid += 1;
-                    let stops: String = crate::games::view::glow_stops().iter().map(|(u, share)| format!(r#"<stop offset="{:.1}%" stop-color="{}"/>"#, u * 100.0, css(color.alpha(color.a * share)))).collect();
-                    inner += &format!(r#"<defs><radialGradient id="{id_prefix}-g{gid}" cx="50%" cy="50%" r="50%">{stops}</radialGradient></defs><circle cx="{cx}" cy="{cy}" r="{r}" fill="url(#{id_prefix}-g{gid})"/>"#);
+                Item::Light { x, y, w, h, sx, sy, corner, color } => {
+                    // The very pixels both apps show, at 2x.
+                    let img = crate::paint::light(*w, *h, 2.0, (sx - x, sy - y), [color.r, color.g, color.b], color.a, *corner);
+                    inner += &format!(r#"<image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{}"/>"#, b64(&img.png()));
                 }
                 Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color } => {
                     let sr = start_deg.to_radians();

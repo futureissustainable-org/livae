@@ -3,15 +3,15 @@
 
 use std::cell::OnceCell;
 
-use livae_core::games::view::{glow_stops, Align, Color, Item, Scene, Weight};
+use livae_core::games::view::{Align, Color, Item, Scene, Weight};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D1_GRADIENT_STOP, D2D_SIZE_F,
+    D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -144,26 +144,7 @@ pub fn draw(c: &mut Canvas, scene: &Scene, dx: f32, dy: f32, zoom: f32) {
             Item::Icon { icon, x, y, size, color } => c.icon(*icon, size * z, dx + x * z, dy + y * z, rgba(*color)),
             Item::Lane { x, y, w, h } => c.lane(dx + x * z, dy + y * z, w * z, h * z, h * z),
             Item::Hairline { x, y, w } => c.hairline(dx + x * z, dy + y * z, w * z),
-            Item::Glow { cx, cy, r, color: col } => {
-                let Rgba(cr, cg, cb, ca) = rgba(*col);
-                // The core's falloff, the same light as on the Mac.
-                let stops = glow_stops().map(|(position, share)| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { r: cr, g: cg, b: cb, a: ca * share } });
-                let center = at(*cx, *cy);
-                let rad = r * z;
-                unsafe {
-                    if let Ok(coll) = c.t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                            center,
-                            gradientOriginOffset: Vector2::new(0.0, 0.0),
-                            radiusX: rad,
-                            radiusY: rad,
-                        };
-                        if let Ok(b) = c.t.CreateRadialGradientBrush(&props, None, &coll) {
-                            c.t.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: rad, radiusY: rad }, &b);
-                        }
-                    }
-                }
-            }
+            Item::Light { x, y, w, h, sx, sy, corner, color } => c.light(dx + x * z, dy + y * z, w * z, h * z, ((sx - x) * z, (sy - y) * z), corner * z, rgba(*color)),
             Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color: col } => {
                 let sr = start_deg.to_radians();
                 let er = (start_deg + sweep_deg).to_radians();

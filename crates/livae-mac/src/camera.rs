@@ -288,7 +288,7 @@ impl Session {
 
         if !gaze::models_ready(&support_dir) {
             gaze::ensure_models_async(support_dir, || {
-                DispatchQueue::main().exec_async(|| crate::settings::refresh());
+                DispatchQueue::main().exec_async(crate::settings::refresh);
             });
             let state = stall_filter.on_error(GazeReason::ModelMissing);
             post_state(&stop, &on_state, state);

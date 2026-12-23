@@ -1026,6 +1026,20 @@ impl Canvas<'_> {
         }
     }
 
+    /// A sky lit from one point (`livae_core::paint::light`) on (x, y, w, h): lit from `source` (DIPs from the box's
+    /// top left) in `c`, its alpha the light's strength, the top corners rounded by `corner`. Only the last one made
+    /// is kept: the sleep nudge's moon moves once a minute.
+    #[allow(clippy::too_many_arguments)] // a box, a point, a radius, a colour
+    pub fn light(&mut self, x: f32, y: f32, w: f32, h: f32, source: (f32, f32), corner: f32, c: Rgba) {
+        let rgb = [c.0, c.1, c.2].map(|v| (v * 255.0).round() as u8);
+        let key = format!("light:{w}x{h}:{},{}:{corner}:{}:{}:{}", source.0, source.1, paint::hex(rgb), c.3, self.scale);
+        if !self.bitmaps.contains_key(&key) {
+            self.bitmaps.retain(|k, _| !k.starts_with("light:"));
+        }
+        let Some(bmp) = self.painted(key, |scale| paint::light(w, h, scale, source, rgb, c.3, corner)) else { return };
+        unsafe { self.t.DrawBitmap(&bmp, Some(&rect(x, y, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+    }
+
     /// A group's hairline: 1 DIP from (x, y), `w` long, white fading right (`livae_core::paint::HAIRLINE_STOPS`).
     pub fn hairline(&self, x: f32, y: f32, w: f32) {
         let stops: Vec<D2D1_GRADIENT_STOP> =

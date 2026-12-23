@@ -122,13 +122,16 @@ pub fn toggle() {
     with(|c| if crate::motion::shown(&c.panel) { c.hide() } else { c.show() });
 }
 
+/// The global input monitor and, where one could be installed, the local one.
+type InputMonitors = (Retained<AnyObject>, Option<Retained<AnyObject>>);
+
 thread_local! {
     static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// True only while clipboard polling is backed off (> 0.5 s); lets the global input wake monitor skip active typing in 1 branch.
     static SLOW_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Retained global + local input monitors installed once Accessibility is granted so the first key/click wakes slow polling immediately.
-    static INPUT_WAKE: RefCell<Option<(Retained<AnyObject>, Option<Retained<AnyObject>>)>> = const { RefCell::new(None) };
+    static INPUT_WAKE: RefCell<Option<InputMonitors>> = const { RefCell::new(None) };
 }
 
 /// Pause pasteboard polling while locked, asleep, or displays are off (0 wakeups/hr while away).
@@ -382,7 +385,7 @@ fn ensure_input_wake() -> bool {
             | objc2_app_kit::NSEventMask::LeftMouseDown
             | objc2_app_kit::NSEventMask::RightMouseDown;
         let global_handler = RcBlock::new(|_ev: NonNull<NSEvent>| wake_from_input());
-        let Some(global) = (unsafe { NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler) }) else {
+        let Some(global) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler) else {
             return false;
         };
         let local_handler = RcBlock::new(|ev: NonNull<NSEvent>| -> *mut NSEvent {

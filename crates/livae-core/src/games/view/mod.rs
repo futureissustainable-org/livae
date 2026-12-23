@@ -187,8 +187,10 @@ pub enum Item {
     Lane { x: f32, y: f32, w: f32, h: f32 },
     /// A group's hairline, fading right (`paint::HAIRLINE_STOPS`).
     Hairline { x: f32, y: f32, w: f32 },
-    /// A soft radial glow centred at `(cx, cy)` with radius `r`, fading from `color` to nothing along `glow_falloff`.
-    Glow { cx: f32, cy: f32, r: f32, color: Color },
+    /// Light from a point, painted once in the core (`paint::light`) so both apps show the same pixels: the box lit
+    /// from (`sx`, `sy`) in `color`, its alpha the light's strength. The box cuts the light, as a horizon does, and
+    /// `corner` rounds its two top corners to the panel's.
+    Light { x: f32, y: f32, w: f32, h: f32, sx: f32, sy: f32, corner: f32, color: Color },
     /// A circular stroke arc centred at `(cx, cy)` with radius `r`, starting at `start_deg` (0° = +x, clockwise in
     /// y-down screen space) and sweeping `sweep_deg` degrees, with round caps.
     Arc { cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, width: f32, color: Color },
@@ -265,7 +267,8 @@ impl Item {
             Item::Line { x1, y1, x2, y2, .. } => (*x1, *y1, *x2, *y2) = (*x1 + dx, *y1 + dy, *x2 + dx, *y2 + dy),
             Item::Curve { from, c1, c2, to, .. } => [from, c1, c2, to].into_iter().for_each(shift),
             Item::Triangle { a, b, c, .. } => [a, b, c].into_iter().for_each(shift),
-            Item::Glow { cx, cy, .. } | Item::Arc { cx, cy, .. } => (*cx, *cy) = (*cx + dx, *cy + dy),
+            Item::Light { x, y, sx, sy, .. } => (*x, *y, *sx, *sy) = (*x + dx, *y + dy, *sx + dx, *sy + dy),
+            Item::Arc { cx, cy, .. } => (*cx, *cy) = (*cx + dx, *cy + dy),
         }
         self
     }
@@ -312,8 +315,10 @@ impl Scene {
         self.hits.push(Hit { x, y, w, h, action });
     }
 
-    pub(crate) fn glow_radial(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
-        self.items.push(Item::Glow { cx, cy, r, color });
+    /// The box (x, y, w, h) lit from `source`; see `Item::Light`.
+    #[allow(clippy::too_many_arguments)] // a box, a point, a radius, a colour
+    pub(crate) fn light(&mut self, x: f32, y: f32, w: f32, h: f32, source: (f32, f32), corner: f32, color: Color) {
+        self.items.push(Item::Light { x, y, w, h, sx: source.0, sy: source.1, corner, color });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -367,23 +372,6 @@ impl Scene {
             self.stroke(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow, radius + grow, grow, color.alpha(a * strength));
         }
     }
-}
-
-/// A glow's falloff: how much of its colour shows at `u` of its radius (0 at the centre, 1 at the edge). One curve
-/// for every renderer (AppKit's rings, Direct2D's and the proofs' gradient stops), so a glow is the same light on the
-/// Mac, on Windows and in the proofs.
-pub fn glow_falloff(u: f32) -> f32 {
-    let t = (1.0 - u).clamp(0.0, 1.0);
-    t * t
-}
-
-/// The falloff as gradient stops (place, share of the colour) for renderers that draw a glow as a radial gradient:
-/// nine are within half a percent of the curve.
-pub fn glow_stops() -> [(f32, f32); 9] {
-    std::array::from_fn(|i| {
-        let u = i as f32 / 8.0;
-        (u, glow_falloff(u))
-    })
 }
 
 /// A text style: the few the games use.

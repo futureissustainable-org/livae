@@ -283,7 +283,7 @@ fn save_now() {
         if e.dirty_scopes.is_empty() {
             return None;
         }
-        let scopes: Vec<String> = e.dirty_scopes.drain(..).collect();
+        let scopes: Vec<String> = std::mem::take(&mut e.dirty_scopes);
         let updates: Vec<(String, Option<_>)> = scopes
             .into_iter()
             .map(|sc| {

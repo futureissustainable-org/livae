@@ -58,11 +58,11 @@ fn check(scene: &Scene, what: &str) {
         assert!(!matches!(item, Item::Text { text, .. } if text.contains('\u{2014}')), "{what}: {item:?} has an em dash");
         // Nothing is placed outside the panel (a glow and the thread's bow may reach a little past a box).
         let (x, y, w, h) = match *item {
-            Item::Fill { x, y, w, h, .. } | Item::Stroke { x, y, w, h, .. } | Item::Text { x, y, w, h, .. } | Item::Lane { x, y, w, h } => (x, y, w, h),
+            Item::Fill { x, y, w, h, .. } | Item::Stroke { x, y, w, h, .. } | Item::Text { x, y, w, h, .. } | Item::Lane { x, y, w, h } | Item::Light { x, y, w, h, .. } => (x, y, w, h),
             Item::Icon { x, y, size, .. } => (x, y, size, size),
             Item::Hairline { x, y, w } => (x, y, w, 1.0),
             Item::Line { x1, y1, x2, y2, .. } => (x1.min(x2), y1.min(y2), (x1 - x2).abs(), (y1 - y2).abs()),
-            Item::Curve { .. } | Item::Triangle { .. } | Item::Glow { .. } | Item::Arc { .. } => continue,
+            Item::Curve { .. } | Item::Triangle { .. } | Item::Arc { .. } => continue,
         };
         assert!(x >= -12.0 && y >= -12.0 && x + w <= scene.w + 12.0 && y + h <= scene.h + 12.0, "{what}: {item:?} lies outside {}x{}", scene.w, scene.h);
         assert!(w >= 0.0 && h >= 0.0, "{what}: {item:?}");
@@ -1224,7 +1224,6 @@ fn esc(t: &str) -> String {
 
 fn svg(scene: &Scene, dx: f32, dy: f32) -> String {
     let mut out = String::new();
-    let mut glow_id = 0usize;
     for item in &scene.items {
         match item {
             Item::Fill { x, y, w, h, radius, color } => out += &format!(r#"<rect x="{}" y="{}" width="{w}" height="{h}" rx="{radius}" fill="{}"/>"#, x + dx, y + dy, css(*color)),
@@ -1271,11 +1270,9 @@ fn svg(scene: &Scene, dx: f32, dy: f32) -> String {
                 out += &format!(r#"<image x="{}" y="{}" width="{w}" height="{h}" href="data:image/png;base64,{}"/>"#, x + dx, y + dy, base64(&img.png()))
             }
             Item::Hairline { x, y, w } => out += &format!(r#"<rect x="{}" y="{}" width="{w}" height="1" fill="url(#hair)"/>"#, x + dx, y + dy),
-            Item::Glow { cx, cy, r, color } => {
-                glow_id += 1;
-                let id = format!("g{glow_id}");
-                let stops: String = glow_stops().iter().map(|(u, share)| format!(r#"<stop offset="{:.1}%" stop-color="{}"/>"#, u * 100.0, css(color.alpha(color.a * share)))).collect();
-                out += &format!(r#"<defs><radialGradient id="{id}" cx="50%" cy="50%" r="50%">{stops}</radialGradient></defs><circle cx="{}" cy="{}" r="{r}" fill="url(#{id})"/>"#, cx + dx, cy + dy);
+            Item::Light { x, y, w, h, sx, sy, corner, color } => {
+                let img = crate::paint::light(*w, *h, 2.0, (sx - x, sy - y), [color.r, color.g, color.b], color.a, *corner);
+                out += &format!(r#"<image x="{}" y="{}" width="{w}" height="{h}" href="data:image/png;base64,{}"/>"#, x + dx, y + dy, base64(&img.png()))
             }
             Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color } => {
                 let s = start_deg.to_radians();

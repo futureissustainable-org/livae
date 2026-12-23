@@ -9,11 +9,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSResponder, NSWindow, NSWindowStyleMask,
-    NSBitmapImageRep, NSBox, NSBoxType, NSColor, NSFocusRingType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageResizingMode, NSImageScaling, NSImageView, NSLineBreakMode, NSScreen, NSTextField, NSTitlePosition,
+    NSBackingStoreType, NSBitmapImageRep, NSBox, NSBoxType, NSColor, NSColorSpace, NSDeviceRGBColorSpace, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageResizingMode, NSImageScaling, NSImageView, NSLineBreakMode, NSResponder,
+    NSScreen, NSTextField, NSTitlePosition, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{ns_string, MainThreadMarker, NSAttributedString, NSDictionary, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
 
 use crate::panel::Controller;
 use livae_core::tokens;
@@ -38,12 +38,49 @@ pub fn label(mtm: MainThreadMarker, size: f64, color: [u8; 3]) -> Retained<NSTex
     t
 }
 
+/// Copy a core premultiplied RGBA `Image` directly into an AppKit-owned sRGB `NSBitmapImageRep` (no PNG round-trip).
+fn bitmap_rep(rep: &Image, size: NSSize) -> Option<Retained<NSBitmapImageRep>> {
+    let (w, h) = (isize::try_from(rep.w).ok()?, isize::try_from(rep.h).ok()?);
+    let src_row = (rep.w as usize).checked_mul(4)?;
+    if w <= 0 || h <= 0 || rep.rgba.len() != src_row.checked_mul(rep.h as usize)? {
+        return None;
+    }
+    let row_bytes = isize::try_from(src_row).ok()?;
+    let plain = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            row_bytes,
+            32,
+        )
+    }?;
+    let dst = plain.bitmapData();
+    let stride = usize::try_from(plain.bytesPerRow()).ok()?;
+    if dst.is_null() || stride < src_row {
+        return None;
+    }
+    unsafe {
+        for y in 0..rep.h as usize {
+            std::ptr::copy_nonoverlapping(rep.rgba.as_ptr().add(y * src_row), dst.add(y * stride), src_row);
+        }
+    }
+    let out = plain.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace()).unwrap_or(plain);
+    out.setSize(size);
+    Some(out)
+}
+
 /// An image `size` points big from bitmaps drawn at 1x and 2x; AppKit picks the one for the screen.
 pub fn image(reps: [Image; 2], size: NSSize) -> Retained<NSImage> {
     let img = NSImage::initWithSize(NSImage::alloc(), size);
-    for rep in reps {
-        if let Some(r) = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&rep.png())) {
-            r.setSize(size);
+    for rep in &reps {
+        if let Some(r) = bitmap_rep(rep, size) {
             img.addRepresentation(&r);
         }
     }
@@ -117,6 +154,29 @@ pub fn lane_image(size: NSSize) -> Retained<NSImage> {
                 img
             })
             .clone()
+    })
+}
+
+/// A sky lit from one point (`livae_core::paint::light`): `w` x `h` points lit from `source` in `color`, `strength`
+/// strong, its top corners rounded by `corner`. The last one made is kept: the sleep nudge's moon moves once a
+/// minute, and every redraw in between (the pointer over a button) shows the same light.
+pub fn light_image(w: f32, h: f32, source: (f32, f32), color: [u8; 3], strength: f32, corner: f32) -> Retained<NSImage> {
+    type Key = ([u32; 6], [u8; 3]);
+    thread_local! {
+        static LIGHT: RefCell<Option<(Key, Retained<NSImage>)>> = const { RefCell::new(None) };
+    }
+    let key = ([w, h, source.0, source.1, strength, corner].map(f32::to_bits), color);
+    LIGHT.with(|c| {
+        let mut kept = c.borrow_mut();
+        match &*kept {
+            Some((k, img)) if *k == key => img.clone(),
+            _ => {
+                let draw = |scale: f32| paint::light(w, h, scale, source, color, strength, corner);
+                let img = image([draw(1.0), draw(2.0)], NSSize::new(w as f64, h as f64));
+                *kept = Some((key, img.clone()));
+                img
+            }
+        }
     })
 }
 
