@@ -1,27 +1,24 @@
 //! Late-evening Sleep Nudge: a calm glass card that comes at a chosen bedtime and returns every N minutes (23:00,
-//! every 15 min by default) until the user sleeps, pushes it back or turns it off for the night.
+//! every 15 min by default) while the device is still awake.
 //!
 //! Shared across macOS and Windows: scheduling (`SleepSchedule`, `SleepTracker`) and layout (`Face::lay` -> `Scene`)
 //! live here once, so both apps draw the same card. The card is one drawing: the night as a half circle standing on
 //! the horizon (the card's hairline), bedtime at its left foot and 05:00 (where the nudge's night ends) at its
-//! right, a moon at now that is the sky's one light, the clock inside; under the horizon one calm line and the
-//! footer.
+//! right, a moon at now that is the sky's one light, the clock inside; under the horizon one Snooze pill.
 
 pub use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 
-use crate::games::view::{
-    Action, Align, Color, Scene, Style, Weight, ACTION, INK, LINE_STRONG, SECONDARY, SURFACE, SURFACE_HOVER, TEXT,
-};
+use crate::games::view::{Action, Align, Color, Scene, Style, Weight, ACTION, INK, SECONDARY, TEXT};
 use crate::icons::Icon;
 
 /// A sleep-nudge night ends at 05:00 local time: nudges after midnight belong to the evening before, and at 05:00
 /// any "Off tonight" dismissal or nudge count resets cleanly for the coming evening.
 pub const NIGHT_ENDS_HOUR: u32 = 5;
 
-/// Panel dimensions in logical points (Livae's centred glass card family: the same 32 pt sides, 40 pt footer pills
-/// and 24 pt bottom as the evening journal).
+/// Panel dimensions in logical points (Livae's centred glass card family: the same 32 pt sides and 40 pt pill as
+/// the evening journal, tightened around the dial and its single Snooze action).
 pub const W: f32 = 520.0;
-pub const H: f32 = 352.0;
+pub const H: f32 = 292.0;
 const SIDE: f32 = 32.0;
 const INNER: f32 = W - 2.0 * SIDE;
 /// The horizon: the card's one hairline (DESIGN rule 7). The night's arch stands on it, so the dial and the line
@@ -40,36 +37,17 @@ const MOON_COVERS: f32 = 2.5;
 /// From an arch foot out to its time, and that time's box.
 const ANCHOR_GAP: f32 = 16.0;
 const ANCHOR_W: f32 = 48.0;
-/// Footer pills are 40 pt tall like the journal's; a press counts on the full 44 pt target around them.
+/// Footer pill is 40 pt tall like the journal's; a press counts on the full 44 pt target around it.
 const FOOTER_H: f32 = 40.0;
 const HIT_H: f32 = 44.0;
-const BOTTOM: f32 = 24.0;
-/// Left and right of a footer label: the quiet text button, then the two pills.
-const QUIET_PAD: f32 = 12.0;
-const PILL_PAD: f32 = 20.0;
-const PILL_GAP: f32 = 8.0;
-/// "Sleep now" and "Press again" share one width, so arming never moves the footer.
-const PRIMARY_W: f32 = 120.0;
-const SNOOZE_MIN_W: f32 = 96.0;
+const BOTTOM: f32 = 26.0;
+const PILL_PAD: f32 = 24.0;
+const SNOOZE_MIN_W: f32 = 140.0;
 
 /// Cool moonlit silver-blue for early bedtime nudges (< 60 min past bedtime).
 pub const MOONLIGHT: Color = Color::rgb([0x98, 0xb6, 0xeb]);
 /// Soft warm lunar amber once past an hour overdue (>= 60 min past bedtime).
 pub const LATE_AMBER: Color = Color::rgb([0xe8, 0xb8, 0x7e]);
-
-/// Curated calm, non-preachy evening lines (zero em dashes, sized for one clean balanced line).
-pub const LINES: [&str; 10] = [
-    "Nothing left tonight is worth tomorrow morning.",
-    "Close the lid. Everything stays clear until morning.",
-    "Your best work tomorrow starts by stopping now.",
-    "The screen stays bright after the mind is done.",
-    "Leave a clean edge for tomorrow. Rest now.",
-    "One more scroll never pays back an hour of sleep.",
-    "Everything still open can wait until morning.",
-    "Step away while the night is still quiet.",
-    "Deep work tomorrow is built tonight.",
-    "Let the day end here.",
-];
 
 /// Local wall-clock time.
 pub fn now() -> NaiveDateTime {
@@ -311,12 +289,11 @@ impl SleepTracker {
     }
 }
 
-/// Interactive actions on the Sleep Nudge card (`Action::Sleep`).
+/// Interactive action on the Sleep Nudge card (`Action::Sleep`). If the device is still awake, you are not sleeping,
+/// so the card offers only Snooze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
-    DismissTonight,
     Snooze,
-    SleepNow,
 }
 
 /// All visual state rendered into the Sleep Nudge `Scene`.
@@ -326,9 +303,6 @@ pub struct Face {
     pub after: NaiveTime,
     pub every_min: u32,
     pub nudges_tonight: u32,
-    /// When `true`, keyboard Enter already armed "Sleep now" once -> shows "Press again" so an accidental
-    /// mid-typing Enter never suspends the computer.
-    pub armed: bool,
     pub hover: Option<Action>,
     pub focus: Option<Action>,
 }
@@ -340,7 +314,6 @@ impl Face {
             after: s.after,
             every_min: s.every_min,
             nudges_tonight,
-            armed: false,
             hover: None,
             focus: None,
         }
@@ -359,13 +332,6 @@ impl Face {
         let night = night_day(self.now);
         let ends = (night + TimeDelta::days(1)).and_hms_opt(NIGHT_ENDS_HOUR, 0, 0).unwrap_or(self.now);
         (ends - sched.bedtime(night)).num_minutes().clamp(1, 24 * 60) as u32
-    }
-
-    /// Deterministic calm line for tonight and this nudge index.
-    pub fn line(&self) -> &'static str {
-        let night = night_day(self.now);
-        let idx = (night.num_days_from_ce().unsigned_abs() as usize + self.nudges_tonight as usize) % LINES.len();
-        LINES[idx]
     }
 
     /// The line under the clock: "Bedtime", "30 min past bedtime", "1 h 15 min past bedtime"; "Before bedtime"
@@ -473,44 +439,16 @@ impl Face {
             }
         }
 
-        // 4. Below the horizon: the one calm line, then the footer.
-        s.text(self.line(), SIDE, 232.0, INNER, 24.0, PROMPT, TEXT, Align::Center);
-
-        // 5. The footer: quiet "Off tonight" on the left; ordinary "In N min" and the one primary "Sleep now" on the
-        // right. Each press counts 2 pt above and below its 40 pt pill.
+        // 4. Below the horizon: one centred Snooze pill. If the device is awake, you are not sleeping.
         let fy = H - BOTTOM - FOOTER_H;
         let hy = fy - (HIT_H - FOOTER_H) / 2.0;
         let round = FOOTER_H / 2.0;
-
-        let off = Action::Sleep(Press::DismissTonight);
-        let off_label = "Off tonight";
-        let off_w = BUTTON.width(off_label).ceil() + 2.0 * QUIET_PAD;
-        let off_x = SIDE - QUIET_PAD;
-        if self.hot(off) {
-            s.fill(off_x, fy, off_w, FOOTER_H, round, SURFACE);
-        }
-        s.text(off_label, off_x, fy, off_w, FOOTER_H, BUTTON, if self.hot(off) { TEXT } else { SECONDARY }, Align::Center);
-        self.ring(&mut s, off, off_x, fy, off_w, FOOTER_H, round);
-        s.hit(off_x, hy, off_w, HIT_H, off);
-
-        let sleep = Action::Sleep(Press::SleepNow);
-        let sleep_label = if self.armed { "Press again" } else { "Sleep now" };
-        let sleep_x = W - SIDE - PRIMARY_W;
-        s.fill(sleep_x, fy, PRIMARY_W, FOOTER_H, round, if self.hot(sleep) { ACTION.alpha(0.90) } else { ACTION });
-        s.text(sleep_label, sleep_x, fy, PRIMARY_W, FOOTER_H, BUTTON, INK, Align::Center);
-        self.ring(&mut s, sleep, sleep_x, fy, PRIMARY_W, FOOTER_H, round);
-        s.hit(sleep_x, hy, PRIMARY_W, HIT_H, sleep);
-
-        // Ordinary: transparent with the stronger edge; the pointer over it is a surface change, nothing more.
         let snooze = Action::Sleep(Press::Snooze);
-        let snooze_label = format!("In {} min", self.every_min.max(1));
+        let snooze_label = format!("Snooze {} min", self.every_min.max(1));
         let snooze_w = (BUTTON.width(&snooze_label).ceil() + 2.0 * PILL_PAD).max(SNOOZE_MIN_W);
-        let snooze_x = sleep_x - PILL_GAP - snooze_w;
-        if self.hot(snooze) {
-            s.fill(snooze_x, fy, snooze_w, FOOTER_H, round, SURFACE_HOVER);
-        }
-        s.stroke(snooze_x, fy, snooze_w, FOOTER_H, round, 1.0, LINE_STRONG);
-        s.text(snooze_label, snooze_x, fy, snooze_w, FOOTER_H, BUTTON, TEXT, Align::Center);
+        let snooze_x = ((W - snooze_w) / 2.0).round();
+        s.fill(snooze_x, fy, snooze_w, FOOTER_H, round, if self.hot(snooze) { ACTION.alpha(0.90) } else { ACTION });
+        s.text(snooze_label, snooze_x, fy, snooze_w, FOOTER_H, BUTTON, INK, Align::Center);
         self.ring(&mut s, snooze, snooze_x, fy, snooze_w, FOOTER_H, round);
         s.hit(snooze_x, hy, snooze_w, HIT_H, snooze);
 
@@ -518,83 +456,15 @@ impl Face {
     }
 }
 
-/// The card's four text styles (the system's limit for one screen): the clock, the 14 pt line and times, the calm
-/// sentence, and the buttons. Tabular figures on the live clock keep hours and colon steady as minutes tick.
+/// The card's three text styles: the live clock (tabular figures so minutes never shift), the 14 pt labels/anchors,
+/// and the single Snooze pill.
 const CLOCK: Style = Style::new(56.0, Weight::Medium, 64.0).figures();
 const LABEL: Style = Style::new(14.0, Weight::Regular, 20.0);
-const PROMPT: Style = Style::new(16.0, Weight::Regular, 24.0);
 const BUTTON: Style = Style::new(14.0, Weight::Medium, 20.0);
 
-/// Duration a keyboard-armed "Sleep now" ("Press again") stays live before auto-disarming.
-pub const ARM_WINDOW_MS: i64 = 3_000;
-/// Brief settle window after the popup opens so an in-flight keystroke cannot arm sleep.
-pub const OPEN_GRACE_MS: i64 = 500;
-
-/// Outcome of a keyboard activation targeting `Press::SleepNow`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SleepKey {
-    /// Within open grace period: ignore the keystroke.
-    Ignored,
-    /// First deliberate Enter/Space on focused SleepNow: show "Press again" for 3 s.
-    Armed,
-    /// Second deliberate press within `ARM_WINDOW_MS` with no intervening keys: run `System::Sleep`.
-    Confirmed,
-}
-
-/// Anti-accidental-sleep keyboard arming state shared across macOS and Windows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArmGuard {
-    opened_ms: Option<i64>,
-    armed_at_ms: Option<i64>,
-}
-
-impl ArmGuard {
-    pub fn opened(&mut self, now_ms: i64) {
-        self.opened_ms = Some(now_ms);
-        self.armed_at_ms = None;
-    }
-
-    pub fn reset(&mut self) {
-        self.opened_ms = None;
-        self.armed_at_ms = None;
-    }
-
-    pub fn is_armed(&self, now_ms: i64) -> bool {
-        self.armed_at_ms.is_some_and(|t| now_ms >= t && now_ms - t < ARM_WINDOW_MS)
-    }
-
-    /// Clear armed state (called on any non-activation key, hover away, focus move, or 3 s timeout).
-    /// Returns `true` if the guard was armed and the UI should repaint "Sleep now".
-    pub fn disarm(&mut self) -> bool {
-        self.armed_at_ms.take().is_some()
-    }
-
-    pub fn activate_sleep(&mut self, now_ms: i64) -> SleepKey {
-        if self.opened_ms.is_some_and(|t| now_ms >= t && now_ms - t < OPEN_GRACE_MS) {
-            return SleepKey::Ignored;
-        }
-        if self.is_armed(now_ms) {
-            self.armed_at_ms = None;
-            SleepKey::Confirmed
-        } else {
-            self.armed_at_ms = Some(now_ms);
-            SleepKey::Armed
-        }
-    }
-}
-
-/// Keyboard Tab stops across the Sleep Nudge footer.
-pub fn stops() -> [Action; 3] {
-    [Action::Sleep(Press::DismissTonight), Action::Sleep(Press::Snooze), Action::Sleep(Press::SleepNow)]
-}
-
-/// Move keyboard focus forward or backward across footer controls.
-pub fn tab(current: Option<Action>, back: bool) -> Action {
-    let all = stops();
-    match current.and_then(|a| all.iter().position(|x| *x == a)) {
-        Some(i) => all[if back { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() }],
-        None => if back { all[all.len() - 1] } else { all[0] },
-    }
+/// Keyboard Tab stops on the Sleep Nudge footer.
+pub fn stops() -> [Action; 1] {
+    [Action::Sleep(Press::Snooze)]
 }
 
 #[cfg(test)]
@@ -713,22 +583,20 @@ mod tests {
     }
 
     #[test]
-    fn every_sleep_line_and_state_fits_scene_with_zero_em_dashes() {
+    fn every_sleep_state_fits_scene_with_single_snooze_action_and_zero_em_dashes() {
         let s = SleepSchedule::new("23:00", 15);
-        for (i, &line) in LINES.iter().enumerate() {
-            assert!(!line.contains('\u{2014}'), "em dash in sleep line: {line}");
+        for i in 0..8usize {
             let mins = (i as u32) * 20;
             let now = dt(20, 23, 0) + TimeDelta::minutes(mins.into());
             let mut face = Face::new(&s, now, i as u32);
-            face.armed = i % 2 == 1;
-            face.focus = Some(stops()[i % 3]);
+            face.focus = (i % 2 == 1).then_some(Action::Sleep(Press::Snooze));
             let scene = face.lay();
             assert_eq!((scene.w, scene.h), (W, H));
-            for action in stops() {
-                let hit = scene.hit_of(action).expect("footer button hit");
-                assert!(hit.x >= 0.0 && hit.y >= 0.0 && hit.x + hit.w <= W && hit.y + hit.h <= H);
-                assert!(hit.w >= 44.0 && hit.h >= 44.0, "a footer press counts on the full 44 pt target");
-            }
+            assert_eq!(stops(), [Action::Sleep(Press::Snooze)]);
+            let hit = scene.hit_of(Action::Sleep(Press::Snooze)).expect("snooze button hit");
+            assert!(hit.x >= 0.0 && hit.y >= 0.0 && hit.x + hit.w <= W && hit.y + hit.h <= H);
+            assert!(hit.w >= 44.0 && hit.h >= 44.0, "snooze press counts on the full 44 pt target");
+            assert!((hit.x + hit.w / 2.0 - W / 2.0).abs() <= 1.0, "snooze pill must stay centred");
             for item in &scene.items {
                 if let Item::Text { text, w, h, size, weight, wrap, line: lh, tabular, caps, .. } = item {
                     assert!(!text.contains('\u{2014}'), "em dash in scene text: {text}");
@@ -743,16 +611,10 @@ mod tests {
                 }
             }
         }
-        for line in LINES {
-            assert!(!line.contains('\u{2014}'), "em dash in sleep copy: {line}");
-            let w = metrics::width(line, 16.0, Weight::Regular, false, false);
-            assert!(w <= INNER, "sleep line overflows single balanced line: {line:?} ({w:.1} > {INNER:.1})");
-        }
     }
 
     #[test]
     fn card_keeps_the_design_rules_at_every_hour() {
-        let footer_x = |scene: &Scene| stops().map(|a| scene.hit_of(a).unwrap().x);
         // Every bedtime Settings offers, the shortest and longest repeat, from a daytime preview to the last minute.
         for after in ["21:00", "23:00", "00:30", "01:00"] {
             for every in [1, 15, 60] {
@@ -788,13 +650,11 @@ mod tests {
                             _ => {}
                         }
                     }
-                    // Arming "Sleep now" changes its word, never the footer's layout.
-                    let armed = Face { armed: true, focus: Some(Action::Sleep(Press::SleepNow)), ..face.clone() }.lay();
-                    assert_eq!(footer_x(&scene), footer_x(&armed));
                     // The bedtime is written once: at the arch's left foot, not again under the clock.
                     let at = s.after.format("%H:%M").to_string();
                     assert!(!face.subtitle().contains(&at), "{}", face.subtitle());
                     assert!(scene.texts().contains(&at.as_str()));
+                    assert!(scene.texts().contains(&format!("Snooze {every} min").as_str()));
                 }
             }
         }
@@ -846,30 +706,6 @@ mod tests {
         assert_eq!(marks(&Face::new(&SleepSchedule::new("18:00", 15), dt(20, 18, 10), 0).lay()), 10);
     }
 
-    #[test]
-    fn arm_guard_blocks_mid_sentence_typing_and_expires_after_three_seconds() {
-        let mut g = ArmGuard::default();
-        g.opened(1_000);
-        // Enter arriving inside the 500 ms open grace period is ignored.
-        assert_eq!(g.activate_sleep(1_200), SleepKey::Ignored);
-        assert!(!g.is_armed(1_200));
-        // First deliberate Enter arms.
-        assert_eq!(g.activate_sleep(2_000), SleepKey::Armed);
-        assert!(g.is_armed(2_000));
-        // Any intervening keystroke (e.g. typing a word or unfocused Space) disarms immediately.
-        assert!(g.disarm());
-        assert!(!g.is_armed(2_100));
-        assert_eq!(g.activate_sleep(2_200), SleepKey::Armed);
-        // Waiting past ARM_WINDOW_MS (3 s) expires the arm rather than confirming.
-        assert!(!g.is_armed(2_200 + ARM_WINDOW_MS));
-        assert_eq!(g.activate_sleep(2_200 + ARM_WINDOW_MS), SleepKey::Armed);
-        // Second immediate Enter with no intervening keystroke confirms.
-        assert_eq!(g.activate_sleep(2_200 + ARM_WINDOW_MS + 400), SleepKey::Confirmed);
-        assert!(!g.is_armed(2_200 + ARM_WINDOW_MS + 400));
-        // Tab from unfocused starts at the leftmost control ("Off tonight").
-        assert_eq!(tab(None, false), Action::Sleep(Press::DismissTonight));
-    }
-
     /// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored sleep_proof`: renders five Sleep Nudge states
     /// with the real Livae Sans font so they can be checked visually.
     #[test]
@@ -893,7 +729,7 @@ mod tests {
             ("sleep-1-bedtime", Face::new(&sched, dt(20, 23, 0), 0)),
             ("sleep-2-nudge-3", Face::new(&sched, dt(20, 23, 45), 3)),
             ("sleep-3-late-amber", Face::new(&sched, dt(21, 0, 30), 5)),
-            ("sleep-4-armed", Face { armed: true, focus: Some(Action::Sleep(Press::SleepNow)), ..Face::new(&sched, dt(21, 1, 15), 6) }),
+            ("sleep-4-focused", Face { focus: Some(Action::Sleep(Press::Snooze)), ..Face::new(&sched, dt(21, 1, 15), 6) }),
             ("sleep-5-hover-snooze", Face { hover: Some(Action::Sleep(Press::Snooze)), ..Face::new(&sched, dt(20, 23, 15), 1) }),
         ];
 
@@ -902,13 +738,13 @@ mod tests {
             let scene = face.lay();
             let svg = render_proof_svg(&scene, name);
             let single = format!(
-                "<!doctype html><meta charset=utf-8><style>{all_fonts}\nbody{{margin:0;padding:48px;background:radial-gradient(circle at 50% 25%, #121722 0%, #050608 65%, #000 100%);display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}}</style>{svg}",
+                "<!doctype html><meta charset=utf-8><style>{all_fonts}\nbody{{margin:0;padding:48px;background:#000;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box}}</style>{svg}",
             );
             std::fs::write(dir.join(format!("{name}.html")), single).unwrap();
             figures.push_str(&format!("<figure><figcaption>{name}</figcaption>{svg}</figure>"));
         }
         let index = format!(
-            "<!doctype html><meta charset=utf-8><style>{all_fonts}\nbody{{margin:0;padding:32px;background:#07080b;color:#cdd0d6;font:13px 'Livae Sans';display:flex;flex-wrap:wrap;gap:32px}}figure{{margin:0}}figcaption{{margin:0 0 10px;opacity:.7}}</style>{figures}",
+            "<!doctype html><meta charset=utf-8><style>{all_fonts}\nbody{{margin:0;padding:32px;background:#000;color:#cdd0d6;font:13px 'Livae Sans';display:flex;flex-wrap:wrap;gap:32px}}figure{{margin:0}}figcaption{{margin:0 0 10px;opacity:.7}}</style>{figures}",
         );
         std::fs::write(dir.join("sleep-proof.html"), index).unwrap();
     }
@@ -986,7 +822,7 @@ mod tests {
 <defs>
 <clipPath id="{id_prefix}-clip"><rect width="{w}" height="{h}" rx="{r}"/></clipPath>
 <linearGradient id="{id_prefix}-hair" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity=".17"/><stop offset=".45" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
-<linearGradient id="{id_prefix}-glass" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#050609" stop-opacity=".95"/><stop offset="1" stop-color="#000" stop-opacity=".86"/></linearGradient>
+<linearGradient id="{id_prefix}-glass" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#000" stop-opacity=".92"/><stop offset="1" stop-color="#000" stop-opacity=".72"/></linearGradient>
 </defs>
 <rect width="{w}" height="{h}" rx="{r}" fill="url(#{id_prefix}-glass)"/>
 <g clip-path="url(#{id_prefix}-clip)">{inner}</g>

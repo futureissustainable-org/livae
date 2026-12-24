@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use livae_core::commands::System;
 use livae_core::games::view::{Action, Scene};
 use livae_core::sleep::{self as core, Face, Press, SleepSchedule, SleepTracker, TimeDelta, H, W};
 use livae_core::tokens;
@@ -20,18 +19,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
-    VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, Surface};
 use crate::motion::Family;
-use crate::{app, breaks, config, journal, liquid, shell, system};
+use crate::{app, breaks, config, journal, liquid, shell};
 
 const BACKDROP_WASH: f32 = 0.72;
 const CLOCK_TIMER: usize = 31;
-const ARM_TIMER: usize = 32;
 
 struct Ui {
     panel: Surface,
@@ -40,7 +37,6 @@ struct Ui {
     scene: Scene,
     hover: Option<Action>,
     focus: Option<Action>,
-    arm: core::ArmGuard,
     showing: bool,
     is_preview: bool,
     shown_night: Option<core::NaiveDate>,
@@ -118,7 +114,6 @@ fn build() -> Ui {
         scene: Scene::default(),
         hover: None,
         focus: None,
-        arm: core::ArmGuard::default(),
         showing: false,
         is_preview: false,
         shown_night: None,
@@ -137,17 +132,9 @@ impl Ui {
         let now = self.current_now();
         let nudges = SCHED.with(|x| x.borrow().tracker.nudges_tonight(now));
         let mut face = Face::new(&s, now, nudges);
-        face.armed = self.arm.is_armed(core::now_utc_ms());
         face.hover = self.hover;
         face.focus = self.focus;
         self.scene = face.lay();
-    }
-
-    fn disarm(&mut self) -> bool {
-        unsafe {
-            let _ = KillTimer(Some(self.panel.hwnd), ARM_TIMER);
-        }
-        self.arm.disarm()
     }
 
     fn draw(&mut self) {
@@ -192,10 +179,6 @@ impl Ui {
         // Simulated `--sleep-nudge` previews never mutate the real schedule; daytime manual previews do not either.
         let tracks_real = self.preview_now.is_none() && (!self.is_preview || schedule().active(real_now));
         self.shown_night = tracks_real.then(|| core::night_day(real_now));
-        unsafe {
-            let _ = KillTimer(Some(self.panel.hwnd), ARM_TIMER);
-        }
-        self.arm.reset();
         self.hover = None;
         self.focus = None;
         self.rebuild_scene();
@@ -238,8 +221,6 @@ impl Ui {
                 let _ = SetTimer(Some(self.panel.hwnd), CLOCK_TIMER, 30_000, None);
             }
         }
-        // Start the 500 ms open grace only after backdrop rendering finishes and the panel is interactive.
-        self.arm.opened(core::now_utc_ms());
         self.panel.keep_lit();
         self.draw();
     }
@@ -248,11 +229,9 @@ impl Ui {
         self.showing = false;
         self.is_preview = false;
         self.shown_night = None;
-        self.arm.reset();
         self.preview_now = None;
         unsafe {
             let _ = KillTimer(Some(self.panel.hwnd), CLOCK_TIMER);
-            let _ = KillTimer(Some(self.panel.hwnd), ARM_TIMER);
             if !self.veil.is_invalid() {
                 let veil = self.veil;
                 self.veil = HWND::default();
@@ -263,61 +242,16 @@ impl Ui {
     }
 }
 
-fn handle_press(press: Press, from_keyboard: bool) {
-    match press {
-        Press::Snooze => {
-            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            let shown_night = with(|u| u.shown_night).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
-            }
-            with(|u| u.dismiss());
-            app::reschedule_sleep();
-            if !config::test_mode() {
-                crate::tray::update(app::main_hwnd());
-            }
-        }
-        Press::DismissTonight => {
-            let shown_night = with(|u| u.shown_night).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.dismiss_night(night));
-            }
-            with(|u| u.dismiss());
-            app::reschedule_sleep();
-            if !config::test_mode() {
-                crate::tray::update(app::main_hwnd());
-            }
-        }
-        Press::SleepNow => {
-            if from_keyboard {
-                let outcome = with(|u| {
-                    let o = u.arm.activate_sleep(core::now_utc_ms());
-                    if o == core::SleepKey::Armed {
-                        u.focus = Some(Action::Sleep(Press::SleepNow));
-                        unsafe {
-                            let _ = SetTimer(Some(u.panel.hwnd), ARM_TIMER, core::ARM_WINDOW_MS as u32, None);
-                        }
-                        u.rebuild_scene();
-                        u.draw();
-                    }
-                    o
-                });
-                if outcome != Some(core::SleepKey::Confirmed) {
-                    return;
-                }
-            }
-            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            let shown_night = with(|u| u.shown_night).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
-            }
-            with(|u| u.dismiss());
-            app::reschedule_sleep();
-            // Never actually sleep the machine from a daytime preview or simulated `--sleep-nudge`.
-            if shown_night.is_some() {
-                app::on_main(|| system::run(System::Sleep, HWND::default()));
-            }
-        }
+fn handle_snooze() {
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    let shown_night = with(|u| u.shown_night).flatten();
+    if let Some(night) = shown_night {
+        SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
+    }
+    with(|u| u.dismiss());
+    app::reschedule_sleep();
+    if !config::test_mode() {
+        crate::tray::update(app::main_hwnd());
     }
 }
 
@@ -441,7 +375,7 @@ pub fn settings_changed() {
 pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_CLOSE => {
-            handle_press(Press::Snooze, true);
+            handle_snooze();
             Some(LRESULT(0))
         }
         WM_PAINT => {
@@ -477,15 +411,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             }
             Some(LRESULT(0))
         }
-        WM_TIMER if wparam.0 == ARM_TIMER => {
-            with(|u| {
-                if u.disarm() && u.showing {
-                    u.rebuild_scene();
-                    u.draw();
-                }
-            });
-            Some(LRESULT(0))
-        }
         WM_MOUSEMOVE => {
             let (px, py) = ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
             with(|u| {
@@ -497,9 +422,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 let over = u.scene.action_at(px / u.scale, py / u.scale);
                 if over != u.hover {
                     u.hover = over;
-                    if over != Some(Action::Sleep(Press::SleepNow)) {
-                        u.disarm();
-                    }
                     u.rebuild_scene();
                     u.draw();
                 }
@@ -519,98 +441,44 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         WM_LBUTTONUP => {
             let (px, py) = ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
             let act = with(|u| u.scene.action_at(px / u.scale, py / u.scale)).flatten();
-            if let Some(Action::Sleep(press)) = act {
-                handle_press(press, false);
+            if matches!(act, Some(Action::Sleep(Press::Snooze))) {
+                handle_snooze();
             }
             Some(LRESULT(0))
         }
-        WM_SYSKEYDOWN => {
-            // Alt-modified shortcuts (e.g. Alt+Enter, Alt+F4) arrive via WM_SYSKEYDOWN; disarm so a following Enter
-            // cannot sleep, and return None so Windows still handles system shortcuts normally.
-            disarm_on_key(!is_modifier_vk(wparam.0 as u16));
-            None
-        }
         WM_KEYDOWN => {
-            // Bit 30 of lParam is set on autorepeat: never let held Enter/Space arm and immediately sleep.
             if (lparam.0 & (1 << 30)) != 0 {
                 return Some(LRESULT(0));
             }
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                handle_press(Press::Snooze, true);
+                handle_snooze();
                 return Some(LRESULT(0));
             }
             if vk == VK_TAB.0 {
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 with(|u| {
-                    let next = core::tab(u.focus, shift);
-                    u.focus = Some(next);
-                    if next != Action::Sleep(Press::SleepNow) {
-                        u.disarm();
-                    }
+                    u.focus = Some(Action::Sleep(Press::Snooze));
                     u.rebuild_scene();
                     u.draw();
                 });
                 return Some(LRESULT(0));
             }
-            // Space activates ONLY an explicitly focused button so mid-sentence typing never arms SleepNow.
+            // Space activates Snooze only when explicitly focused so mid-sentence typing does not instantly dismiss it.
             if vk == VK_SPACE.0 {
-                let target = with(|u| u.focus).flatten();
-                if let Some(Action::Sleep(p)) = target {
-                    handle_press(p, true);
-                } else {
-                    with(|u| {
-                        if u.disarm() {
-                            u.focus = None;
-                            u.rebuild_scene();
-                            u.draw();
-                        }
-                    });
+                if with(|u| u.focus).flatten() == Some(Action::Sleep(Press::Snooze)) {
+                    handle_snooze();
                 }
                 return Some(LRESULT(0));
             }
             let modified = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 || GetKeyState(VK_CONTROL.0 as i32) < 0 || GetKeyState(VK_MENU.0 as i32) < 0 };
             if vk == VK_RETURN.0 && !modified {
-                let press = match with(|u| u.focus).flatten() {
-                    Some(Action::Sleep(p)) => p,
-                    _ => Press::SleepNow,
-                };
-                handle_press(press, true);
+                handle_snooze();
                 return Some(LRESULT(0));
             }
-            // Bare modifier presses (e.g. Shift before Shift+Tab) disarm without dropping focus; any other keystroke
-            // (including Shift/Ctrl+Enter or typing) disarms and clears Enter-assigned SleepNow focus.
-            disarm_on_key(!is_modifier_vk(vk));
             Some(LRESULT(0))
         }
         _ => None,
     }
-}
-
-fn disarm_on_key(clear_focus: bool) {
-    with(|u| {
-        let disarmed = u.disarm();
-        let cleared = clear_focus && u.focus == Some(Action::Sleep(Press::SleepNow));
-        if cleared {
-            u.focus = None;
-        }
-        if disarmed || cleared {
-            u.rebuild_scene();
-            u.draw();
-        }
-    });
-}
-
-fn is_modifier_vk(vk: u16) -> bool {
-    vk == VK_SHIFT.0
-        || vk == VK_LSHIFT.0
-        || vk == VK_RSHIFT.0
-        || vk == VK_CONTROL.0
-        || vk == VK_LCONTROL.0
-        || vk == VK_RCONTROL.0
-        || vk == VK_MENU.0
-        || vk == VK_LMENU.0
-        || vk == VK_RMENU.0
 }
 
 pub fn dump() -> String {

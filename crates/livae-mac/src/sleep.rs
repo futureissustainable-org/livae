@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use livae_core::commands::System;
 use livae_core::games::view::Action;
 use livae_core::sleep::{self as core, Face, Press, SleepSchedule, SleepTracker, TimeDelta, H, W};
 use livae_core::tokens;
@@ -80,12 +79,10 @@ struct Ui {
     canvas: Retained<Canvas>,
     hover: Cell<Option<Action>>,
     focus: Cell<Option<Action>>,
-    arm: Cell<core::ArmGuard>,
-    arm_timer: RefCell<Option<Retained<NSTimer>>>,
     showing: Cell<bool>,
     /// True when opened explicitly via Settings Preview or `--sleep-nudge` rather than the nightly schedule.
     is_preview: Cell<bool>,
-    /// Night (`night_day`) when this popup opened, so "Off tonight" after 05:00 can never mute the coming evening.
+    /// Night (`night_day`) when this popup opened, so snoozing after 05:00 can never arm a morning nudge.
     shown_night: Cell<Option<core::NaiveDate>>,
     /// Fixed simulated clock for `--sleep-nudge [minutes_past]` test previews.
     preview_now: Cell<Option<core::NaiveDateTime>>,
@@ -213,8 +210,6 @@ fn build(mtm: MainThreadMarker) -> Ui {
         canvas,
         hover: Cell::new(None),
         focus: Cell::new(None),
-        arm: Cell::new(core::ArmGuard::default()),
-        arm_timer: RefCell::new(None),
         showing: Cell::new(false),
         is_preview: Cell::new(false),
         shown_night: Cell::new(None),
@@ -234,37 +229,9 @@ impl Ui {
         let now = self.current_now();
         let nudges = SCHED.with(|x| x.borrow().tracker.nudges_tonight(now));
         let mut f = Face::new(&s, now, nudges);
-        f.armed = self.arm.get().is_armed(core::now_utc_ms());
         f.hover = self.hover.get();
         f.focus = self.focus.get();
         f
-    }
-
-    fn cancel_arm_timer(&self) {
-        if let Some(old) = self.arm_timer.borrow_mut().take() {
-            old.invalidate();
-        }
-    }
-
-    fn disarm(&self) -> bool {
-        self.cancel_arm_timer();
-        let mut g = self.arm.get();
-        let was = g.disarm();
-        self.arm.set(g);
-        was
-    }
-
-    fn start_arm_timer(&self) {
-        self.cancel_arm_timer();
-        let block = RcBlock::new(|_t: NonNull<NSTimer>| {
-            with_ui(|u| {
-                if u.disarm() && u.showing.get() {
-                    u.refresh();
-                }
-            });
-        });
-        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(core::ARM_WINDOW_MS as f64 / 1000.0, false, &block) };
-        *self.arm_timer.borrow_mut() = Some(timer);
     }
 
     fn refresh(&self) {
@@ -281,10 +248,6 @@ impl Ui {
         // Simulated `--sleep-nudge` previews never mutate the real schedule; daytime manual previews do not either.
         let tracks_real = self.preview_now.get().is_none() && (!self.is_preview.get() || schedule().active(real_now));
         self.shown_night.set(tracks_real.then(|| core::night_day(real_now)));
-        self.cancel_arm_timer();
-        let mut g = self.arm.get();
-        g.reset();
-        self.arm.set(g);
         self.hover.set(None);
         self.focus.set(None);
         self.refresh();
@@ -305,10 +268,6 @@ impl Ui {
         }
         let view: &NSResponder = &self.canvas;
         self.window.makeFirstResponder(Some(view));
-        // Start the 500 ms open grace once the panel is actually interactive on screen.
-        let mut g = self.arm.get();
-        g.opened(core::now_utc_ms());
-        self.arm.set(g);
         self.start_clock();
     }
 
@@ -348,10 +307,6 @@ impl Ui {
         self.showing.set(false);
         self.is_preview.set(false);
         self.shown_night.set(None);
-        self.cancel_arm_timer();
-        let mut g = self.arm.get();
-        g.reset();
-        self.arm.set(g);
         self.preview_now.set(None);
         if let Some(t) = self.clock_timer.borrow_mut().take() {
             t.invalidate();
@@ -369,9 +324,6 @@ fn on_pointer(p: Pointer) {
             let over = u.canvas.action_at(x, y);
             if over != u.hover.get() {
                 u.hover.set(over);
-                if over != Some(Action::Sleep(Press::SleepNow)) {
-                    u.disarm();
-                }
                 u.refresh();
             }
         }
@@ -385,8 +337,8 @@ fn on_pointer(p: Pointer) {
         }
         Pointer::Focus => u.refresh(),
     });
-    if let Some(Action::Sleep(press)) = act {
-        handle_press(press, false);
+    if matches!(act, Some(Action::Sleep(Press::Snooze))) {
+        handle_snooze();
     }
 }
 
@@ -397,134 +349,51 @@ fn on_key_down(ev: &NSEvent) -> bool {
         return false;
     }
     let flags = ev.modifierFlags();
-    let cmd = flags.contains(NSEventModifierFlags::Command);
-    let shift = flags.contains(NSEventModifierFlags::Shift);
-    let other = flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
-    if cmd || other {
-        // Modified shortcuts (e.g. Option+2, Cmd+C) must disarm an armed SleepNow before passing through.
-        with_ui(|u| {
-            if u.disarm() {
-                u.focus.set(None);
-                u.refresh();
-            }
-        });
+    if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option) {
         return false;
     }
-    // Never let a held Enter/Space autorepeat arm and immediately trigger System::Sleep.
     if ev.isARepeat() {
         return true;
     }
+    let shift = flags.contains(NSEventModifierFlags::Shift);
     match ev.keyCode() {
-        // Esc -> snooze for configured interval.
+        // Esc or unmodified Return/Enter -> snooze for configured interval.
         53 => {
-            handle_press(Press::Snooze, true);
+            handle_snooze();
             true
         }
-        // Tab / Shift+Tab -> move focus across footer buttons.
+        36 | 76 if !shift => {
+            handle_snooze();
+            true
+        }
+        // Tab -> focus Snooze pill.
         48 => {
             with_ui(|u| {
-                let next = core::tab(u.focus.get(), shift);
-                u.focus.set(Some(next));
-                if next != Action::Sleep(Press::SleepNow) {
-                    u.disarm();
-                }
+                u.focus.set(Some(Action::Sleep(Press::Snooze)));
                 u.refresh();
             });
             true
         }
-        // Space activates ONLY an explicitly focused button (never defaults to SleepNow while unfocused, so typing
-        // mid-sentence when the nudge opens can never sleep the computer).
+        // Space activates Snooze only when explicitly focused so mid-sentence typing does not instantly dismiss it.
         49 => {
-            let target = with_ui(|u| u.focus.get()).flatten();
-            if let Some(Action::Sleep(p)) = target {
-                handle_press(p, true);
-            } else {
-                with_ui(|u| {
-                    if u.disarm() {
-                        u.focus.set(None);
-                        u.refresh();
-                    }
-                });
+            if with_ui(|u| u.focus.get()).flatten() == Some(Action::Sleep(Press::Snooze)) {
+                handle_snooze();
             }
             true
         }
-        // Return / Enter (unshifted: Shift+Enter is a chat newline) -> activate focused control or arm SleepNow.
-        36 | 76 if !shift => {
-            let target = with_ui(|u| u.focus.get()).flatten();
-            let press = match target {
-                Some(Action::Sleep(p)) => p,
-                _ => Press::SleepNow,
-            };
-            handle_press(press, true);
-            true
-        }
-        // Any other key (including Shift+Enter or mid-sentence typing) disarms and clears Enter-assigned focus.
-        _ => {
-            with_ui(|u| {
-                if u.disarm() || u.focus.get() == Some(Action::Sleep(Press::SleepNow)) {
-                    u.focus.set(None);
-                    u.refresh();
-                }
-            });
-            true
-        }
+        _ => true,
     }
 }
 
-fn handle_press(press: Press, from_keyboard: bool) {
-    match press {
-        Press::Snooze => {
-            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            let shown_night = with_ui(|u| u.shown_night.get()).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
-            }
-            with_ui(|u| u.dismiss());
-            reschedule();
-            changed();
-        }
-        Press::DismissTonight => {
-            let shown_night = with_ui(|u| u.shown_night.get()).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.dismiss_night(night));
-            }
-            with_ui(|u| u.dismiss());
-            reschedule();
-            changed();
-        }
-        Press::SleepNow => {
-            if from_keyboard {
-                let outcome = with_ui(|u| {
-                    let mut g = u.arm.get();
-                    let o = g.activate_sleep(core::now_utc_ms());
-                    u.arm.set(g);
-                    if o == core::SleepKey::Armed {
-                        u.focus.set(Some(Action::Sleep(Press::SleepNow)));
-                        u.start_arm_timer();
-                        u.refresh();
-                    }
-                    o
-                });
-                if outcome != Some(core::SleepKey::Confirmed) {
-                    return;
-                }
-            }
-            let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
-            let shown_night = with_ui(|u| u.shown_night.get()).flatten();
-            if let Some(night) = shown_night {
-                SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
-            }
-            with_ui(|u| u.dismiss());
-            reschedule();
-            changed();
-            // Never actually sleep the machine from a daytime Settings preview or simulated `--sleep-nudge`.
-            if shown_night.is_some() {
-                dispatch2::DispatchQueue::main().exec_async(|| {
-                    crate::system::run(System::Sleep, "sleep", None);
-                });
-            }
-        }
+fn handle_snooze() {
+    let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
+    let shown_night = with_ui(|u| u.shown_night.get()).flatten();
+    if let Some(night) = shown_night {
+        SCHED.with(|x| x.borrow_mut().tracker.snooze_night_at(&s, night, now, utc));
     }
+    with_ui(|u| u.dismiss());
+    reschedule();
+    changed();
 }
 
 /// Dynamic one-shot deadline timer: 0 wakeups/hr when disabled or locked/away; sleeps straight to bedtime or next nudge.
