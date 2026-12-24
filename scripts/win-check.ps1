@@ -38,6 +38,10 @@ history = 500
 file_search = ['$files']
 recent_apps = false
 
+# A break on a copy with breaks off ends at once.
+[breaks]
+enabled = true
+
 [[journal.habits]]
 label = "Worked out"
 key = "Exercise"
