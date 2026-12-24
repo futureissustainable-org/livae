@@ -59,7 +59,7 @@ impl Desk {
 struct Lamp(Arc<Desk>);
 
 impl Lamp {
-    /// `wake` is called on the lamp's thread after each frame.
+    /// `wake` is called on the lamp's thread after each frame, and once when there will be no more.
     fn new(wake: impl Fn() + Send + 'static) -> Self {
         let desk = Arc::new(Desk { shared: Mutex::default(), bell: Condvar::new() });
         let theirs = desk.clone();
@@ -128,8 +128,10 @@ fn work(desk: &Desk, wake: &dyn Fn()) {
                 }
             }
             None => {
-                s.failed = true;
+                (s.failed, s.frame) = (true, None);
                 s.said += " (failed)";
+                drop(s);
+                wake();
                 return;
             }
         }
@@ -200,6 +202,7 @@ impl Window {
         if self.begun {
             let s = self.lamp.0.lock();
             if s.failed || s.frame.is_none() {
+                self.rested = s.failed;
                 return !s.failed;
             }
         }
@@ -240,5 +243,34 @@ impl Window {
         let (n, all, worst) = s.moved;
         let frame = s.frame.as_ref().map_or("none".into(), |f| format!("{} ({}x{})", f.serial, f.w, f.h));
         format!("{}, frame {frame}, {n} moving in {:.1} ms each, {worst:.1} at most, hour {:.2} cover {:.2} glow {:.2} lag {:.3}", if s.said.is_empty() { "starting" } else { &s.said }, all / n.max(1) as f32, m.hour, m.cover, m.glow, m.lag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// With a graphics card or without one, the light comes to rest and its clock can stop.
+    #[test]
+    fn it_always_comes_to_rest() {
+        let (woke, wakes) = mpsc::channel();
+        let clock = Clock { year: 2026, day: 358, hour: 20.0, utc: 2.0 };
+        let mut w = Window::new(Pane::Nudge, 480.0, 1.0, clock, Sky::default(), move || {
+            let _ = woke.send(());
+        });
+        w.enter();
+        let start = Instant::now();
+        while w.tick(60) {
+            let _ = wakes.recv_timeout(Duration::from_millis(200));
+            assert!(start.elapsed() < Duration::from_secs(60), "{}", w.describe());
+        }
+        while !w.at_rest() {
+            wakes.recv_timeout(Duration::from_secs(10)).expect("the last picture, or word that there is none");
+        }
+        assert_eq!(w.frame().is_none(), w.describe().contains("failed"), "{}", w.describe());
+        assert!(!w.tick(16));
     }
 }

@@ -463,9 +463,10 @@ impl Ui {
     fn present(&mut self) {
         let offscreen = config::offscreen();
         if self.panel.visible() {
-            // Reopened while it was still fading out.
+            // Reopened while it was still fading out: the light goes on where it stopped.
             self.showing = true;
             self.panel.enter(Family::Dusk);
+            self.beat.start(self.panel.hwnd);
             self.changed();
         } else {
             let m = glass::monitor_at(glass::cursor());
@@ -475,6 +476,8 @@ impl Ui {
             self.scale = m.scale * (room / tall).clamp(0.5, 1.0);
             self.note.rescale(self.scale);
             self.motion = if motion::animations() { face::Motion::opening(self.draft.day) } else { face::Motion::settled(self.draft.day) };
+            // Its width breaks the thought's lines; then the face knows how many there are.
+            self.note.place(self.laid.note, self.scale);
             self.laid = self.face().lay();
             self.note.place(self.laid.note, self.scale);
             let (w, h) = (self.px(W), self.px(tall));
@@ -533,6 +536,7 @@ impl Ui {
         if let Some(g) = &mut self.game {
             g.pause();
         }
+        self.note.pointer_up();
         self.beat.stop(self.panel.hwnd);
         unsafe {
             for timer in [NAG_TIMER, REFRONT_TIMER] {
@@ -587,6 +591,7 @@ impl Ui {
                 }
                 self.game_input(|g| g.pointer_up(x, y));
             }
+            WM_CAPTURECHANGED => self.game_input(Session::pointer_lost),
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.game_input(Session::pointer_leave);
@@ -653,6 +658,10 @@ impl Ui {
                 } else if let Some(run) = self.laid.scene.action_at(x, y).and_then(|a| self.press(a)) {
                     app::on_main(run);
                 }
+            }
+            // Alt+Tab in the middle of a drag: it ends there.
+            WM_CAPTURECHANGED => {
+                self.note.pointer_up();
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;

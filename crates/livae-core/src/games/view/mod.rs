@@ -625,6 +625,15 @@ impl Session {
         Outcome::Redraw
     }
 
+    /// The pointer went to another window in the middle of a press: the press is off.
+    pub fn pointer_lost(&mut self) -> Outcome {
+        if self.pressed.take().is_none() && self.pull.is_none() {
+            return Outcome::None;
+        }
+        (self.pull, self.lean) = (None, None);
+        Outcome::Redraw
+    }
+
     /// The pointer came up at (x, y): a press counts when it comes up on what it went down on.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Outcome {
         self.pull = None;

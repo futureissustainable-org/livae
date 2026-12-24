@@ -234,6 +234,11 @@ fn the_number_is_pulled_or_typed() {
     s.pointer_up(260.0, h.y + 40.0);
     let pulled = s.run_mut().number;
     assert!(pulled > from * 1.2 && pulled < from * 1.5, "{from} to {pulled}");
+    // Alt+Tab in the middle of a pull: moving on without the button pulls nothing.
+    s.pointer_down(200.0, h.y + 40.0);
+    s.pointer_lost();
+    s.pointer_move(400.0, h.y + 40.0);
+    assert_eq!((s.run_mut().number, s.pointer_lost()), (pulled, Outcome::None));
     for c in "12k".chars() {
         s.key(Key::Char(c));
     }

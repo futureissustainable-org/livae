@@ -394,6 +394,7 @@ impl Ui {
             return;
         }
         let laid = self.face().lay();
+        self.height.set(laid.height);
         let (x, y, w, h) = laid.note;
         let (share, below) = laid.note_arrives;
         let top = (y + below) as f64 + NOTE_DROP;
@@ -724,6 +725,9 @@ fn build(mtm: MainThreadMarker) -> Ui {
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
     stage.canvas.addSubview(&scroll);
+    // As wide as the thought from the start: its width breaks the lines the first height is counted from.
+    let (x, y, w, h) = Face::default().lay().note;
+    scroll.setFrame(rect(x as f64, y as f64, w as f64, h as f64));
     let note = scroll.documentView().and_then(|d| d.downcast::<NSTextView>().ok()).expect("scrollable text view");
     note.setDrawsBackground(false);
     note.setRichText(false);

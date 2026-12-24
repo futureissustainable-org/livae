@@ -45,6 +45,9 @@ pub struct Round {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sure: Option<u8>,
     pub ok: bool,
+    /// What else a round from before 0.3.0 says (its points, its day): written back as it was.
+    #[serde(flatten)]
+    pub older: BTreeMap<String, serde_json::Value>,
 }
 
 pub(super) fn key(date: NaiveDate) -> String {
@@ -144,7 +147,7 @@ mod tests {
     }
 
     fn round(d: u32, q: &str, ok: bool) -> Round {
-        Round { day: key(day(d)), game: run::ID.into(), q: q.into(), sure: Some(80), ok }
+        Round { day: key(day(d)), game: run::ID.into(), q: q.into(), sure: Some(80), ok, ..Round::default() }
     }
 
     #[test]
@@ -183,6 +186,7 @@ mod tests {
         record_round(&path, day(2), round(2, "1", true)).unwrap();
         let s = GamesState::load(&path);
         assert_eq!((s.result(day(1), "lexis"), s.rounds.len(), s.run(day(2)).len()), (Some("3/6"), 2, 1));
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""points":60"#), "an old round is written back whole");
 
         let mut s = GamesState::default();
         s.set(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(), "run", "6/7");

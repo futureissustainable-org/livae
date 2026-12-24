@@ -120,7 +120,7 @@ impl Run {
         };
         self.answer = Some(answer);
         self.told.push(Told { ok, sure });
-        Some(Round { day: key(self.date), game: ID.into(), q: self.told.len().to_string(), sure, ok })
+        Some(Round { day: key(self.date), game: ID.into(), q: self.told.len().to_string(), sure, ok, ..Round::default() })
     }
 
     /// On to the next card, once this one is answered. False when there is none.

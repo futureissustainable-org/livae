@@ -232,7 +232,18 @@ impl Stage {
     pub fn picture(&self) {
         let mut light = self.light.borrow_mut();
         let Some(l) = light.as_mut() else { return };
-        let Some((frame, h)) = l.window.frame().filter(|(f, _)| f.serial != l.shown) else { return };
+        let Some((frame, h)) = l.window.frame() else {
+            // The graphics card is gone: the head is black, not the last picture.
+            if std::mem::take(&mut l.shown) != 0
+                && let Some(layer) = self.lit.layer()
+            {
+                unsafe { layer.setContents(None) };
+            }
+            return;
+        };
+        if frame.serial == l.shown {
+            return;
+        }
         l.shown = frame.serial;
         let reach = h as f64 * self.zoom.get();
         let at = self.lit.frame();
