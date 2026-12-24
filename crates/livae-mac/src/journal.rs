@@ -1,61 +1,51 @@
-//! The evening popup: one calm screen at a time (Mateus, 07.12.2026), the journal or today's drill, never both.
-//! The journal's face (date, the day's five words, each habit's check and cross, the hairline that fills to the
-//! 90-character floor, More, the dismiss text and Save) is laid out once in `livae_core::games::view::note` and drawn
-//! here on a `Canvas`; the note's text is AppKit's own text view on the place the core gives it. Drills are the
-//! core's `Session`, drawn on the same glass; `livae_core::evening` says what comes first and what follows Save and
-//! the drill. It asks at the hour set in Settings (checked every 30 s and on wake), snoozes, comes back to the front
-//! until the evening is done, and edits today's entry. Entries are written by `livae_core::journal` in Vesper's exact
-//! format, so a Vesper journal stays one file. While Vesper still runs, Livae never asks on its own; opening it by
-//! hand still works.
+//! The evening popup: one calm screen at a time (Mateus, 07.12.2026), the journal or tonight's game, never both. The
+//! panel is pure black with the window's light on its head (`crate::pane::Stage`); the journal's face is laid out once
+//! in `livae_core::games::view::note` and drawn here on the stage's `Canvas`; the thought is AppKit's own text view on
+//! the place the core gives it. Games are the core's `Session` on the same canvas; `livae_core::evening` says what
+//! comes first and what follows Save and the game. It asks at the hour set in Settings (checked every 30 s and on
+//! wake), snoozes, comes back to the front until the evening is done, and edits today's entry. Entries are written by
+//! `livae_core::journal` in Vesper's exact format, so a Vesper journal stays one file. While Vesper still runs, Livae
+//! never asks on its own; opening it by hand still works.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::time::Instant;
 
 use block2::RcBlock;
 use livae_core::evening::{self, Role, Step};
 use livae_core::games;
 use livae_core::games::state::GamesState;
 use livae_core::games::view::note::{self as face, Face, Press};
-use livae_core::games::view::{Action, Key as GameKey, Outcome, Place, Session};
+use livae_core::games::view::{Action, Clock, Key as GameKey, Outcome, Place, Session, Sky, TALLEST, W};
 use livae_core::journal::{self as core, Draft, Entry, Mode, NaiveDate, NaiveDateTime, Schedule, Tracker};
 use livae_core::settings::EveningFlow;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSBorderType,
-    NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFloatingWindowLevel, NSFontAttributeName, NSForegroundColorAttributeName, NSMenu, NSMenuItem,
-    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSRunningApplication, NSScreen, NSScrollView, NSTextDelegate, NSTextInputClient,
-    NSTextView, NSTextViewDelegate, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSAccessibility, NSApplication, NSBackingStoreType, NSBeep, NSBorderType, NSEvent, NSEventMask, NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSKernAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSRunningApplication, NSScrollView, NSTextDelegate,
+    NSTextInputClient, NSTextView, NSTextViewDelegate, NSView, NSWindow, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{ns_string, MainThreadMarker, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer};
 
 use crate::config::{self, Habit};
-use crate::games::{Canvas, Pointer};
-use crate::glass::Glass;
+use crate::games::Pointer;
+use crate::pane::{panel_like, rect, screen_frames, veil, Stage};
 use crate::ui::{self, TERTIARY, TEXT};
 
-const W: f64 = face::W as f64;
-const PANEL_RADIUS: f64 = 30.0;
-/// Black over the full-screen blur, so the desktop behind stays quiet on an OLED screen.
-const BACKDROP_WASH: f64 = 0.3;
+/// Livae Sans rises 1.015 and falls 0.315 of its size: the lines of the thought stand in the middle of theirs.
+const NOTE_DROP: f64 = (face::NOTE_LINE as f64 - 1.33 * face::NOTE_SIZE as f64) / 2.0;
 /// A due prompt that lost the keyboard comes back after this many seconds (Vesper: 25).
 const REFRONT_S: i64 = 25;
 /// Test runs and `--journal` write here, inside `config::support_dir()`, never in the vault.
 const TEST_FILE: &str = "journal-test.md";
 /// A test copy's finished games, beside its `journal-test.md`: never the real `games-state.json`.
 const GAMES_TEST_FILE: &str = "games-state-test.json";
-/// A drill's clock: ten ticks a second, and every frame while a card glides to its place (`Session::animating`).
-const GAME_TICK: f64 = 0.1;
-const GAME_FRAME: f64 = 1.0 / 60.0;
-/// The More menu's items, by tag.
-const MORE_YEAR: isize = 1;
-const MORE_HABITS: isize = 2;
-const MORE_DRILL: isize = 3;
-const MORE_ALL: isize = 4;
+/// The evening menu's items, by tag; from `MENU_GAMES` one for each of `Place::ALL`.
+const MENU_YEAR: isize = 1;
+const MENU_HABITS: isize = 2;
+const MENU_GAMES: isize = 3;
 
 /// For the menu bar: ✷ pending, ✦ done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,22 +68,17 @@ struct Sched {
 struct Ui {
     backdrop: Retained<NSPanel>,
     window: Retained<Prompt>,
-    glass: Glass,
-    /// The journal: its face and the note's text view; hidden as a whole while a drill shows, so nothing typed is lost.
-    form: Retained<NSView>,
-    face: Retained<Canvas>,
+    /// The black panel: its light, and the canvas the face and the games are drawn on.
+    stage: Stage,
+    /// The thought's text view, on the canvas; hidden while a game shows, so nothing typed is lost.
     scroll: Retained<NSScrollView>,
     note: Retained<NSTextView>,
     placeholder: Retained<objc2_app_kit::NSTextField>,
-    /// The drill in place of the journal, and why it is there.
-    game_view: Retained<Canvas>,
+    /// The evening's games, once opened, and why one shows in place of the journal.
     session: RefCell<Option<Session>>,
     role: Cell<Option<Role>>,
-    game_clock: Cell<Instant>,
-    game_timer: RefCell<Option<Retained<NSTimer>>>,
-    game_fast: Cell<bool>,
     mode: Cell<Mode>,
-    /// The rating, the habit answers and the entry they edit, until Save.
+    /// The day, the habit answers and the entry they edit, until Save.
     draft: RefCell<Draft>,
     error: Cell<bool>,
     /// Under the pointer on the face, and where the keyboard is when the face has it (None: the note).
@@ -101,6 +86,9 @@ struct Ui {
     focus: Cell<Option<Action>>,
     saving: Cell<bool>,
     showing: Cell<bool>,
+    /// The face's own motion, and the height it settles at.
+    motion: Cell<face::Motion>,
+    height: Cell<f32>,
     /// Changes on every open and close, so late callbacks can tell they are stale.
     ticket: Cell<u64>,
     nag: RefCell<Option<Retained<NSTimer>>>,
@@ -131,14 +119,14 @@ fn flow() -> EveningFlow {
     config::get().journal.evening
 }
 
-/// Today's drill, from the pool in Settings.
-fn todays_drill(day: NaiveDate) -> Place {
-    config::get().journal.drills.today(day)
+/// Tonight's game, from Settings.
+fn tonights_game(day: NaiveDate) -> Place {
+    config::get().journal.game.on(day)
 }
 
-/// Today's drill is over: played to its end, skipped, or played anyway.
-fn drill_done(day: NaiveDate) -> bool {
-    evening::drill_done(&GamesState::load(&games_store()), day, todays_drill(day))
+/// Tonight's game is over: played to its end, left, or played anyway.
+fn game_done(day: NaiveDate) -> bool {
+    evening::game_done(&GamesState::load(&games_store()), day, tonights_game(day))
 }
 
 define_class!(
@@ -152,7 +140,7 @@ define_class!(
     unsafe impl NSTextDelegate for Target {
         #[unsafe(method(textDidChange:))]
         fn text_did_change(&self, _n: &NSNotification) {
-            with_ui(|u| u.refresh());
+            with_ui(Ui::changed);
         }
     }
 
@@ -166,11 +154,11 @@ define_class!(
     }
 
     impl Target {
-        #[unsafe(method(more:))]
-        fn more(&self, sender: Option<&AnyObject>) {
+        #[unsafe(method(menuPicked:))]
+        fn menu_picked(&self, sender: Option<&AnyObject>) {
             let Some(tag) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()).map(|m| m.tag()) else { return };
             // After the menu has closed.
-            dispatch2::DispatchQueue::main().exec_async(move || more_picked(tag));
+            dispatch2::DispatchQueue::main().exec_async(move || picked(tag));
         }
 
         #[unsafe(method(wake:))]
@@ -231,15 +219,11 @@ define_class!(
     }
 );
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-}
-
 fn regular(size: f64) -> Retained<objc2_app_kit::NSFont> {
     crate::font::regular(size)
 }
 
-/// The note's lines: 20 regular, 30 apart (the space a line lacks to 30 is added under it).
+/// The thought's lines, `NOTE_LINE` apart (the space a line lacks to it is added under it).
 fn note_paragraph() -> Retained<NSMutableParagraphStyle> {
     let font = regular(face::NOTE_SIZE as f64);
     let para = NSMutableParagraphStyle::new();
@@ -251,8 +235,9 @@ fn note_attributes() -> Retained<NSDictionary<NSString, AnyObject>> {
     let font = regular(face::NOTE_SIZE as f64);
     let para = note_paragraph();
     let color = ui::rgb(TEXT);
-    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName, NSParagraphStyleAttributeName] };
-    let values: [&AnyObject; 3] = [&color, &font, &para];
+    let kern = NSNumber::new_f64((face::NOTE_TRACK * face::NOTE_SIZE) as f64);
+    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName, NSParagraphStyleAttributeName, NSKernAttributeName] };
+    let values: [&AnyObject; 4] = [&color, &font, &para, &kern];
     NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values)
 }
 
@@ -262,8 +247,8 @@ fn same(a: &AnyObject, b: &AnyObject) -> bool {
 
 /// What a key press in the prompt does.
 enum Key {
-    /// A key for the drill on screen.
-    Game(GameKey, bool),
+    /// A key for the game on screen.
+    Game(GameKey),
     /// A key nothing on screen uses: swallowed, so it never types into the hidden note or beeps.
     Swallow,
     Escape,
@@ -300,10 +285,10 @@ impl Ui {
         self.mode.set(mode);
         self.saving.set(false);
         self.error.set(false);
-        self.face.setToolTip(None);
+        self.stage.canvas.setToolTip(None);
         self.focus.set(None);
         self.hover.set(None);
-        // A prompt opens on its first step; a drill half played today goes on when it is opened again.
+        // A prompt opens on its first step; a game half played today goes on when it is opened again.
         if self.in_game() {
             self.leave_game();
         }
@@ -315,47 +300,114 @@ impl Ui {
         if let Some(note) = self.draft.borrow_mut().prepare(saved, today, &keys) {
             self.set_note(&note);
         }
-        self.refresh();
     }
 
     fn dismiss_title(&self) -> String {
         self.mode.get().dismiss_label(config::get().journal.snooze_min)
     }
 
+    /// How many lines the thought takes in its text view.
+    fn lines(&self) -> usize {
+        let laid = unsafe { self.note.layoutManager() }.zip(unsafe { self.note.textContainer() });
+        let Some((layout, container)) = laid else { return 1 };
+        layout.ensureLayoutForTextContainer(&container);
+        let bottom = |r: NSRect| r.origin.y + r.size.height;
+        // An empty last line has a rectangle of its own.
+        let h = bottom(layout.usedRectForTextContainer(&container)).max(bottom(layout.extraLineFragmentRect()));
+        ((h / face::NOTE_LINE as f64).round() as usize).max(1)
+    }
+
     /// The face as it stands.
-    fn face(&self) -> face::Laid {
+    fn face(&self) -> Face {
         Face {
             saving: self.saving.get(),
             error: self.error.get(),
             dismiss: self.dismiss_title(),
             hover: self.hover.get(),
-            focus: self.focus.get().filter(|_| self.face.focused()),
+            focus: self.focus.get().filter(|_| self.stage.canvas.focused()),
+            lines: self.lines(),
+            motion: self.motion.get(),
             ..Face::of(&self.draft.borrow(), &habits(), self.note.string().to_string(), core::day(core::now()))
         }
-        .lay()
     }
 
-    /// Draw the face, place the note on it, and size the panel to it (keeping its top edge).
-    fn refresh(&self) {
-        let laid = self.face();
-        let h = laid.scene.h as f64;
-        let (x, y, w, nh) = laid.note;
-        let (x, y, w, nh) = (x as f64, y as f64, w as f64, nh as f64);
-        self.face.setFrame(rect(0.0, 0.0, W, h));
-        self.face.show(laid.scene);
-        // The form is not flipped: the core's top-down places count from the bottom here.
-        self.scroll.setFrame(rect(x, h - y - nh, w, nh));
-        self.placeholder.setFrame(rect(x - 2.0, h - y - face::NOTE_LINE as f64, w + 4.0, face::NOTE_LINE as f64));
-        self.placeholder.setHidden(self.note.string().length() > 0);
-        let f = self.window.frame();
-        if !self.in_game() && ((f.size.height - h).abs() > 0.5 || (f.size.width - W).abs() > 0.5) {
-            self.window.setFrame_display(rect(f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height - h, W, h), true);
+    /// What the screen asks of the light.
+    fn sky(&self) -> Sky {
+        if self.in_game()
+            && let Some(g) = self.session.borrow().as_ref()
+        {
+            return g.sky();
         }
+        face::sky(self.draft.borrow().day)
+    }
+
+    /// After anything changed: the light goes where the screen wants it, and whatever moves starts to.
+    fn changed(&self) {
+        let mut moves = self.stage.aim(self.sky());
+        if self.in_game() {
+            moves |= self.session.borrow().as_ref().is_some_and(Session::animating);
+        } else {
+            let day = self.draft.borrow().day;
+            if crate::motion::reduce() {
+                self.motion.set(face::Motion::settled(day));
+            }
+            self.height.set(self.face().lay().height);
+            moves |= self.motion.get().tick(0, day, self.height.get());
+        }
+        if moves && self.showing.get() {
+            self.stage.start();
+        }
+        self.draw();
+    }
+
+    /// One frame of everything that moves: the light, the face's lines or the game. The clock stops when all of it rests.
+    fn step(&self) {
+        let (ms, mut moves) = self.stage.step();
+        if ms == 0 {
+            return;
+        }
+        if self.in_game() {
+            if let Some(g) = self.session.borrow_mut().as_mut() {
+                g.tick(ms);
+                moves |= g.animating();
+            }
+        } else {
+            let mut motion = self.motion.get();
+            moves |= motion.tick(ms, self.draft.borrow().day, self.height.get());
+            self.motion.set(motion);
+        }
+        if !moves {
+            self.stage.stop();
+        }
+        self.draw();
+    }
+
+    /// Draw the face with the thought on it, or the game, the panel as high as what it shows.
+    fn draw(&self) {
+        self.scroll.setHidden(self.in_game());
+        if self.in_game() {
+            self.placeholder.setHidden(true);
+            let scene = self.session.borrow().as_ref().map(Session::scene);
+            if let Some(scene) = scene {
+                self.stage.show(&self.window, scene);
+            }
+            return;
+        }
+        let laid = self.face().lay();
+        self.height.set(laid.height);
+        let (x, y, w, h) = laid.note;
+        let (share, below) = laid.note_arrives;
+        let top = (y + below) as f64 + NOTE_DROP;
+        self.scroll.setFrame(rect(x as f64, top, w as f64, h as f64));
+        self.scroll.setAlphaValue(share as f64);
+        self.placeholder.setFrame(rect(x as f64 - 2.0, top, w as f64 + 4.0, face::NOTE_LINE as f64));
+        self.placeholder.setAlphaValue(share as f64);
+        self.placeholder.setHidden(self.note.string().length() > 0);
+        self.stage.show(&self.window, laid.scene);
     }
 
     fn press(&self, a: Action) {
         match a {
-            Action::Note(Press::More) => self.more_menu(),
             Action::Note(Press::Save) => {
                 dispatch2::DispatchQueue::main().exec_async(save);
             }
@@ -366,22 +418,26 @@ impl Ui {
             Action::Note(p) => {
                 let changed = p.apply(&mut self.draft.borrow_mut(), &habits());
                 if changed {
-                    self.refresh();
+                    self.changed();
                 }
             }
             _ => {}
         }
     }
 
-    /// The pointer on the face: what is under it lights up; a click presses it.
+    fn pointer(&self, p: Pointer) {
+        if self.in_game() { self.game_pointer(p) } else { self.face_pointer(p) }
+    }
+
+    /// The pointer on the face: what is under it lights up; a click presses it, the other button opens the menu.
     fn face_pointer(&self, p: Pointer) {
-        let at = |x: f32, y: f32| self.face.action_at(x, y);
+        let at = |x: f32, y: f32| self.stage.canvas.action_at(x, y);
         match p {
             Pointer::Move(x, y) | Pointer::Down(x, y) => {
                 let over = at(x, y);
                 if over != self.hover.get() {
                     self.hover.set(over);
-                    self.refresh();
+                    self.changed();
                 }
             }
             Pointer::Up(x, y) => {
@@ -391,123 +447,53 @@ impl Ui {
             }
             Pointer::Leave => {
                 if self.hover.take().is_some() {
-                    self.refresh();
+                    self.changed();
                 }
             }
-            Pointer::Focus => self.refresh(),
+            Pointer::Menu(x, y) => self.menu(x, y),
+            Pointer::Focus => self.changed(),
         }
     }
 
-    /// Year view, Edit habits and the drills, under the More button.
-    fn more_menu(&self) {
+    /// The evening's menu at the pointer: Year view, Edit habits and the games.
+    fn menu(&self, x: f32, y: f32) {
         let mtm = MainThreadMarker::new().unwrap();
         let menu = NSMenu::new(mtm);
         let t = target(mtm);
         let t: &AnyObject = &t;
-        let drill = evening::title(todays_drill(core::day(core::now())));
-        for (title, tag) in [("Year view", MORE_YEAR), ("Edit habits…", MORE_HABITS), (&format!("Today's drill: {drill}") as &str, MORE_DRILL), ("All drills", MORE_ALL)] {
-            let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(sel!(more:)), ns_string!("")) };
+        let games = Place::ALL.iter().enumerate().map(|(i, p)| (p.title(), MENU_GAMES + i as isize));
+        for (title, tag) in [("Year view", MENU_YEAR), ("Edit habits…", MENU_HABITS)].into_iter().chain(games) {
+            let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(sel!(menuPicked:)), ns_string!("")) };
             unsafe { item.setTarget(Some(t)) };
             item.setTag(tag);
             menu.addItem(&item);
         }
-        let Some(hit) = self.face().scene.hit_of(Action::Note(Press::More)) else { return };
-        // The canvas is flipped: the menu hangs from under the button.
-        let at = NSPoint::new(hit.x as f64, (hit.y + hit.h) as f64 + 4.0);
-        let view: &NSView = &self.face;
-        menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(view));
+        let view: &NSView = &self.stage.canvas;
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x as f64, y as f64), Some(view));
     }
 
-    /// Show `place` in place of the journal. The note's text, rating and answers stay as they are, behind it; a drill
+    /// Show `place` in place of the journal. The thought, the day and the answers stay as they are, behind it; a game
     /// of today that was left unfinished goes on where it stopped.
     fn open_game(&self, place: Place, role: Role) {
         let today = core::day(core::now());
         match &mut *self.session.borrow_mut() {
             Some(g) if g.date() == today => g.open(place),
-            session => *session = Some(Session::new(place, today, Some(games_store()))),
-        }
-        if let Some(g) = self.session.borrow_mut().as_mut() {
-            g.set_exits(role.exits(flow(), self.dismiss_title()));
+            session => {
+                let g = session.insert(Session::new(place, today, Some(games_store())));
+                if crate::motion::reduce() {
+                    g.hold_still();
+                }
+            }
         }
         self.role.set(Some(role));
         self.hover.set(None);
-        self.form.setHidden(true);
-        self.game_view.setHidden(false);
-        self.fit_game();
-        self.redraw_game();
-        let view: &NSResponder = &self.game_view;
+        self.stage.canvas.take_clicks(true);
+        let view: &NSResponder = &self.stage.canvas;
         self.window.makeFirstResponder(Some(view));
-        // Its clock, its fading lines and Pulse's steps: ten times a second while it shows.
-        self.game_clock.set(Instant::now());
-        self.game_fast.set(false);
-        self.run_game_clock(GAME_TICK);
+        self.changed();
     }
 
-    /// Start the drill's clock at one tick every `every` seconds, in place of the one that ran.
-    fn run_game_clock(&self, every: f64) {
-        let tick = RcBlock::new(|_t: NonNull<NSTimer>| {
-            with_ui(|u| u.tick_game());
-        });
-        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(every, true, &tick) };
-        if let Some(old) = self.game_timer.replace(Some(timer)) {
-            old.invalidate();
-        }
-    }
-
-    /// Set the drill's clock to what it needs now: the frame pace while a card glides, else ten a second.
-    fn pace_game(&self) {
-        if !(self.showing.get() && self.in_game()) {
-            return;
-        }
-        let fast = self.session.borrow().as_ref().is_some_and(Session::animating);
-        if fast != self.game_fast.get() {
-            self.game_fast.set(fast);
-            self.run_game_clock(if fast { GAME_FRAME } else { GAME_TICK });
-        }
-    }
-
-    /// The visible part of the screen the prompt is on.
-    fn visible_frame(&self) -> NSRect {
-        let mtm = MainThreadMarker::new().unwrap();
-        self.window.screen().filter(|_| !crate::app::offscreen()).map(|s| s.visibleFrame()).unwrap_or_else(|| screen_frames(mtm).1)
-    }
-
-    /// Centre a panel `w` × `h` on the screen.
-    fn centre(&self, w: f64, h: f64) {
-        let visible = self.visible_frame();
-        let x = visible.origin.x + ((visible.size.width - w) / 2.0).max(0.0);
-        let y = visible.origin.y + ((visible.size.height - h) / 2.0).max(0.0);
-        self.window.setFrame_display(rect(x.round(), y.round(), w, h), true);
-    }
-
-    /// Size the window for the drill, in the screen: smaller on a screen too low for it (never larger, never under
-    /// half), the canvas scaling its drawing to match.
-    fn fit_game(&self) {
-        let Some((w, h)) = self.session.borrow().as_ref().map(Session::size) else { return };
-        let zoom = ((self.visible_frame().size.height - 16.0) / h as f64).clamp(0.5, 1.0);
-        let (w, h) = ((w as f64 * zoom).round(), (h as f64 * zoom).round());
-        self.centre(w, h);
-        self.game_view.setFrame(rect(0.0, 0.0, w, h));
-    }
-
-    fn redraw_game(&self) {
-        let scene = self.session.borrow().as_ref().map(Session::scene);
-        if let Some(scene) = scene {
-            self.game_view.show(scene);
-        }
-    }
-
-    fn tick_game(&self) {
-        let ms = self.game_clock.get().elapsed().as_millis().min(1000) as u32;
-        self.game_clock.set(Instant::now());
-        let changed = self.session.borrow_mut().as_mut().is_some_and(|g| g.tick(ms));
-        if changed && self.in_game() && self.showing.get() {
-            self.redraw_game();
-        }
-        self.pace_game();
-    }
-
-    /// The pointer on the drill.
+    /// The pointer on the game.
     fn game_pointer(&self, p: Pointer) {
         let outcome = {
             let mut session = self.session.borrow_mut();
@@ -517,68 +503,70 @@ impl Ui {
                 Pointer::Move(x, y) => g.pointer_move(x, y),
                 Pointer::Up(x, y) => g.pointer_up(x, y),
                 Pointer::Leave => g.pointer_leave(),
-                Pointer::Focus => Outcome::None,
+                Pointer::Menu(..) | Pointer::Focus => Outcome::None,
             }
         };
         self.after_game(outcome);
     }
 
-    fn game_key(&self, key: GameKey, shift: bool) {
-        let outcome = self.session.borrow_mut().as_mut().map_or(Outcome::None, |g| g.key(key, shift));
+    fn game_key(&self, key: GameKey) {
+        let outcome = self.session.borrow_mut().as_mut().map_or(Outcome::None, |g| g.key(key));
         self.after_game(outcome);
     }
 
-    /// What an input to the drill came to.
+    /// What an input to the game came to.
     fn after_game(&self, outcome: Outcome) {
         match outcome {
             Outcome::None => {}
-            Outcome::Redraw => self.redraw_game(),
-            // Another page, perhaps of another height.
-            Outcome::Resize => {
-                self.fit_game();
-                self.redraw_game();
+            Outcome::Redraw => self.changed(),
+            Outcome::Leave if self.role.get() == Some(Role::Flow) => {
+                dispatch2::DispatchQueue::main().exec_async(game_over);
             }
-            Outcome::Back | Outcome::Dismiss if self.role.get() == Some(Role::Flow) => {
-                dispatch2::DispatchQueue::main().exec_async(drill_over);
-            }
-            Outcome::Back => self.close_game(),
-            Outcome::Dismiss => {
-                dispatch2::DispatchQueue::main().exec_async(escape);
-            }
+            Outcome::Leave => self.close_game(),
         }
-        self.pace_game();
     }
 
-    /// The drill's view and clock go; the journal's controls are back.
+    /// The game's clock stops; the journal's face comes back, its lines arriving as when it opened.
     fn leave_game(&self) {
         if let Some(g) = self.session.borrow_mut().as_mut() {
             g.pause();
         }
-        if let Some(t) = self.game_timer.take() {
-            t.invalidate();
-        }
         self.role.set(None);
-        self.game_view.setHidden(true);
-        self.form.setHidden(false);
+        self.stage.canvas.take_clicks(false);
+        self.motion.set(face::Motion::opening(self.draft.borrow().day));
     }
 
-    /// The journal, exactly as it was left, centred again.
+    /// The journal, exactly as it was left.
     fn close_game(&self) {
         self.leave_game();
-        self.refresh();
-        let f = self.window.frame();
-        self.centre(f.size.width, f.size.height);
+        self.changed();
         let note: &NSResponder = &self.note;
         self.window.makeFirstResponder(Some(note));
     }
 
     fn present(&self, mtm: MainThreadMarker) {
-        let (frame, _) = screen_frames(mtm);
+        let (frame, visible) = screen_frames(mtm);
         self.backdrop.setFrame_display(frame, false);
         unsafe { self.backdrop.addChildWindow_ordered(&self.window, NSWindowOrderingMode::Above) };
         self.showing.set(true);
         self.ticket.set(self.ticket.get() + 1);
         let was = crate::motion::shown(&self.window);
+        if !was {
+            // As high as the panel can get, whatever it shows: from here on only its lower edge moves.
+            let day = self.draft.borrow().day;
+            self.motion.set(if crate::motion::reduce() { face::Motion::settled(day) } else { face::Motion::opening(day) });
+            let face = self.face();
+            let opens = self.session.borrow().as_ref().filter(|_| self.in_game()).map_or_else(|| face.lay().height, |g| g.size().1);
+            self.stage.place(&self.window, visible, opens, TALLEST.max(face.tallest()));
+            let scale = self.window.screen().map_or(self.window.backingScaleFactor(), |s| s.backingScaleFactor());
+            self.stage.light_up(livae_light::Pane::Evening, scale, Clock::at(core::now()), self.sky(), || {
+                dispatch2::DispatchQueue::main().exec_async(|| {
+                    with_ui(|u| u.stage.picture());
+                });
+            });
+            self.stage.start();
+        }
+        self.changed();
         self.backdrop.orderFrontRegardless();
         ui::test_backdrop(&self.backdrop);
         if crate::app::offscreen() {
@@ -586,22 +574,14 @@ impl Ui {
         } else {
             self.window.makeKeyAndOrderFront(None);
         }
-        if self.in_game() {
-            self.fit_game();
-        } else {
-            let f = self.window.frame();
-            self.centre(W, f.size.height);
-        }
         if !was {
             crate::motion::show_passthrough(&self.backdrop, crate::motion::Kind::Fade);
-            crate::motion::show(&self.window, crate::motion::Kind::Bloom);
+            // The black fades in where it stands; what is on it arrives by itself.
+            crate::motion::show(&self.window, crate::motion::Kind::Fade);
         }
-        if self.in_game() {
-            let view: &NSResponder = &self.game_view;
-            self.window.makeFirstResponder(Some(view));
-        } else {
-            let note: &NSResponder = &self.note;
-            self.window.makeFirstResponder(Some(note));
+        let first: &NSResponder = if self.in_game() { &self.stage.canvas } else { &self.note };
+        self.window.makeFirstResponder(Some(first));
+        if !self.in_game() {
             let end = NSRange::new(self.note.string().length(), 0);
             self.note.setSelectedRange(end);
             self.note.scrollRangeToVisible(end);
@@ -627,30 +607,34 @@ impl Ui {
         if let Some(t) = self.nag.take() {
             t.invalidate();
         }
-        // A drill on screen stops its clock and fades out as it is.
+        // A game on screen stops its clock and fades out as it is; then the graphics card is let go.
         if let Some(g) = self.session.borrow_mut().as_mut() {
             g.pause();
         }
-        if let Some(t) = self.game_timer.take() {
-            t.invalidate();
-        }
+        self.stage.stop();
         self.backdrop.removeChildWindow(&self.window);
-        crate::motion::hide(&self.window, crate::motion::Kind::Bloom);
+        crate::motion::hide_then(&self.window, crate::motion::Kind::Bloom, || {
+            with_ui(|u| {
+                if !u.showing.get() {
+                    u.stage.light_off();
+                }
+            });
+        });
         crate::motion::hide(&self.backdrop, crate::motion::Kind::Fade);
     }
 
-    /// Tab: the day, each habit, the note, More, the dismiss text, Save.
+    /// Tab: the note, the day, each habit, the left cell, Save.
     fn tab(&self, back: bool) {
-        let at = if self.face.focused() { self.focus.get() } else { None };
+        let at = if self.stage.canvas.focused() { self.focus.get() } else { None };
         let next = face::tab(at, self.draft.borrow().day, habits().len(), back);
         self.focus.set(next);
-        let view: &NSResponder = if next.is_some() { &self.face } else { &self.note };
+        let view: &NSResponder = if next.is_some() { &self.stage.canvas } else { &self.note };
         self.window.makeFirstResponder(Some(view));
-        self.refresh();
+        self.changed();
     }
 
     /// Left and Right: along the day's words, or Yes and No on a habit.
-    fn step(&self, by: isize) {
+    fn arrow(&self, by: isize) {
         let Some(a) = face::arrow(self.focus.get(), by) else { return };
         if matches!(a, Action::Note(Press::Day(_))) {
             self.focus.set(Some(a));
@@ -667,7 +651,7 @@ impl Ui {
         let cmd = flags.contains(NSEventModifierFlags::Command);
         let shift = flags.contains(NSEventModifierFlags::Shift);
         let other = flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
-        // A drill on screen takes every key (the note behind it must not be typed into); ⌘ shortcuts pass.
+        // A game on screen takes every key (the note behind it must not be typed into); ⌘ shortcuts pass.
         if self.in_game() {
             if cmd {
                 return None;
@@ -684,7 +668,7 @@ impl Ui {
                 48 => None,
                 _ => ev.charactersIgnoringModifiers().and_then(|s| s.to_string().chars().next()).filter(|c| !c.is_control() && *c != ' ' && !other).map(GameKey::Char),
             };
-            return Some(key.map_or(Key::Swallow, |k| Key::Game(k, shift)));
+            return Some(key.map_or(Key::Swallow, Key::Game));
         }
         let focus = self.window.firstResponder();
         let focus: Option<&AnyObject> = focus.as_deref().map(|r| r as &AnyObject);
@@ -692,7 +676,7 @@ impl Ui {
         if in_note && self.note.hasMarkedText() {
             return None; // an accent or IME composition owns Esc, Return and Tab
         }
-        let on_face = self.face.focused().then(|| self.focus.get()).flatten();
+        let on_face = self.stage.canvas.focused().then(|| self.focus.get()).flatten();
         match ev.keyCode() {
             53 => Some(Key::Escape),
             48 if !cmd && !other => Some(Key::Tab(shift)),
@@ -708,66 +692,10 @@ impl Ui {
     }
 }
 
-/// The screen with the mouse: whole frame for the blur, visible frame to centre the prompt.
-fn screen_frames(mtm: MainThreadMarker) -> (NSRect, NSRect) {
-    let p = NSEvent::mouseLocation();
-    let screens = NSScreen::screens(mtm);
-    let screen = screens.iter().find(|s| {
-        let f = s.frame();
-        p.x >= f.origin.x && p.x <= f.origin.x + f.size.width && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height
-    });
-    let fallback = rect(0.0, 0.0, W, 400.0);
-    let (frame, visible) = screen.or_else(|| NSScreen::mainScreen(mtm)).map(|s| (s.frame(), s.visibleFrame())).unwrap_or((fallback, fallback));
-    if crate::app::offscreen() {
-        let away = NSRect::new(NSPoint::new(ui::OFFSCREEN, ui::OFFSCREEN), frame.size);
-        (away, away)
-    } else {
-        (frame, visible)
-    }
-}
-
-fn panel_like(window: &NSWindow) {
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setHasShadow(false);
-    window.setLevel(NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::Stationary,
-    );
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-}
-
 fn build(mtm: MainThreadMarker) -> Ui {
     let target = target(mtm);
-    let fill = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
-    let start = rect(0.0, 0.0, W, 400.0);
-
-    // Full-screen blur behind the prompt; clicks pass through it (Vesper).
-    let backdrop = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        start,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel_like(&backdrop);
-    backdrop.setIgnoresMouseEvents(true);
-    backdrop.setHidesOnDeactivate(false);
-    let blur = objc2_app_kit::NSVisualEffectView::new(mtm);
-    blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
-    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    blur.setState(NSVisualEffectState::Active);
-    let wash = NSView::initWithFrame(NSView::alloc(mtm), start);
-    wash.setAutoresizingMask(fill);
-    wash.setWantsLayer(true);
-    if let Some(l) = wash.layer() {
-        l.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, BACKDROP_WASH).CGColor()));
-    }
-    backdrop.setContentView(Some(&blur));
-    wash.setFrame(blur.bounds());
-    blur.addSubview(&wash);
-
+    let start = rect(0.0, 0.0, W as f64, 400.0);
+    let backdrop = veil(mtm);
     let this = Prompt::alloc(mtm).set_ivars(());
     let window: Retained<Prompt> = unsafe {
         msg_send![super(this), initWithContentRect: start,
@@ -779,32 +707,27 @@ fn build(mtm: MainThreadMarker) -> Ui {
     // A see-through window lets clicks fall through to the app behind; take every click (panel.rs).
     window.setIgnoresMouseEvents(false);
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-    let glass = Glass::new(mtm, PANEL_RADIUS, config::get().glass.max(0.85));
-    window.setContentView(Some(&glass.root));
-    // The journal lives in one view, so a drill can take its place and give it back untouched.
-    let form = NSView::initWithFrame(NSView::alloc(mtm), start);
-    form.setAutoresizingMask(fill);
-    glass.content.addSubview(&form);
-    form.setFrame(glass.content.bounds());
-    let game_view = Canvas::new(mtm, game_pointer, true);
-    game_view.setHidden(true);
-    glass.content.addSubview(&game_view);
-    let face = Canvas::new(mtm, face_pointer, false);
-    face.setAccessibilityLabel(Some(ns_string!("Today's journal")));
-    form.addSubview(&face);
+    let stage = Stage::new(mtm, W, pointer, false, || {
+        with_ui(Ui::step);
+    });
+    window.setContentView(Some(&stage.root));
+    stage.canvas.setAccessibilityLabel(Some(ns_string!("Today's journal")));
 
-    // The note: open on the glass, no box; the placeholder behind the text view (which draws no background), so a
+    // The thought: open on the black, no box; the placeholder behind the text view (which draws no background), so a
     // click on it still lands in the note.
     let placeholder = ui::label(mtm, face::NOTE_SIZE as f64, TERTIARY);
     placeholder.setFont(Some(&regular(face::NOTE_SIZE as f64)));
     placeholder.setStringValue(&NSString::from_str(face::PLACEHOLDER));
-    form.addSubview(&placeholder);
+    stage.canvas.addSubview(&placeholder);
     let scroll = NSTextView::scrollableTextView(mtm);
     scroll.setDrawsBackground(false);
     scroll.setBorderType(NSBorderType::NoBorder);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
-    form.addSubview(&scroll);
+    stage.canvas.addSubview(&scroll);
+    // As wide as the thought from the start: its width breaks the lines the first height is counted from.
+    let (x, y, w, h) = Face::default().lay().note;
+    scroll.setFrame(rect(x as f64, y as f64, w as f64, h as f64));
     let note = scroll.documentView().and_then(|d| d.downcast::<NSTextView>().ok()).expect("scrollable text view");
     note.setDrawsBackground(false);
     note.setRichText(false);
@@ -830,18 +753,12 @@ fn build(mtm: MainThreadMarker) -> Ui {
     Ui {
         backdrop,
         window,
-        glass,
-        form,
-        face,
+        stage,
         scroll,
         note,
         placeholder,
-        game_view,
         session: RefCell::new(None),
         role: Cell::new(None),
-        game_clock: Cell::new(Instant::now()),
-        game_timer: RefCell::new(None),
-        game_fast: Cell::new(false),
         mode: Cell::new(Mode::Early),
         draft: RefCell::new(Draft::default()),
         error: Cell::new(false),
@@ -849,18 +766,16 @@ fn build(mtm: MainThreadMarker) -> Ui {
         focus: Cell::new(None),
         saving: Cell::new(false),
         showing: Cell::new(false),
+        motion: Cell::new(face::Motion::default()),
+        height: Cell::new(0.0),
         ticket: Cell::new(0),
         nag: RefCell::new(None),
         _monitor: monitor,
     }
 }
 
-fn face_pointer(p: Pointer) {
-    with_ui(|u| u.face_pointer(p));
-}
-
-fn game_pointer(p: Pointer) {
-    with_ui(|u| u.game_pointer(p));
+fn pointer(p: Pointer) {
+    with_ui(|u| u.pointer(p));
 }
 
 /// Where finished games are recorded: `games-state.json` in the support folder; a test copy (and anything opened
@@ -875,8 +790,8 @@ fn key_down(ev: &NSEvent) -> bool {
     let mtm = MainThreadMarker::new().unwrap();
     let Some(key) = with_ui(|u| u.key(ev, mtm)).flatten() else { return false };
     match key {
-        Key::Game(k, shift) => {
-            with_ui(|u| u.game_key(k, shift));
+        Key::Game(k) => {
+            with_ui(|u| u.game_key(k));
         }
         Key::Swallow => {}
         Key::Escape => escape(),
@@ -888,32 +803,29 @@ fn key_down(ev: &NSEvent) -> bool {
             with_ui(|u| u.press(a));
         }
         Key::Step(by) => {
-            with_ui(|u| u.step(by));
+            with_ui(|u| u.arrow(by));
         }
     }
     true
 }
 
-/// An item of the More menu. Year view and Edit habits put the prompt away first (as its dismiss button does).
-fn more_picked(tag: isize) {
-    let day = core::day(core::now());
+/// An item of the evening's menu. Year view and Edit habits put the prompt away first (as its left cell does).
+fn picked(tag: isize) {
     match tag {
-        MORE_YEAR => {
+        MENU_YEAR => {
             escape();
             crate::year::show();
         }
-        MORE_HABITS => {
+        MENU_HABITS => {
             escape();
             crate::settings::show();
             crate::settings::show_pane("journal");
         }
-        MORE_DRILL => {
-            with_ui(|u| u.open_game(todays_drill(day), Role::Browse));
+        _ => {
+            if let Some(place) = usize::try_from(tag - MENU_GAMES).ok().and_then(|i| Place::ALL.get(i)) {
+                with_ui(|u| u.open_game(*place, Role::Browse));
+            }
         }
-        MORE_ALL => {
-            with_ui(|u| u.open_game(Place::Drills, Role::Browse));
-        }
-        _ => {}
     }
 }
 
@@ -942,9 +854,9 @@ fn done_on(day: NaiveDate) -> bool {
     SCHED.with(|s| s.borrow_mut().done.get(&path, day))
 }
 
-/// The evening of `day` is over: the journal is saved, or with the drill alone, the drill is over.
+/// The evening of `day` is over: the journal is saved, or with the game alone, the game is over.
 fn evening_done(day: NaiveDate) -> bool {
-    if flow().asks_journal() { done_on(day) } else { drill_done(day) }
+    if flow().asks_journal() { done_on(day) } else { game_done(day) }
 }
 
 /// Vesper (`com.mateus.vesper`) still running: it owns the evening prompt until the owner retires it.
@@ -964,7 +876,7 @@ fn changed() {
     }
 }
 
-/// The journal (or a drill) is on screen.
+/// The journal (or a game) is on screen.
 pub fn showing() -> bool {
     with_ui(|u| u.showing.get()).unwrap_or(false)
 }
@@ -1034,10 +946,10 @@ fn open(mode: Mode) {
     }
     let now = core::now();
     let day = core::day(now);
-    let first = flow().first(todays_drill(day), drill_done(day));
+    let first = flow().first(tonights_game(day), game_done(day));
     with_ui(|u| {
         u.prepare(mode, now);
-        if let Step::Drill(place) = first {
+        if let Step::Game(place) = first {
             u.open_game(place, Role::Flow);
         }
         u.present(mtm);
@@ -1073,12 +985,12 @@ fn resigned() {
     });
 }
 
-/// Esc and the dismiss text: snooze when due, close until the hour when early, cancel an edit. On a drill that is
-/// a step of the evening, it skips the drill.
+/// Esc and the left cell: snooze when due, close until the hour when early, cancel an edit. On a game that is a step
+/// of the evening, it leaves the game.
 fn escape() {
     let Some((mode, role)) = with_ui(|u| (u.showing.get() && !u.saving.get()).then(|| (u.mode.get(), u.role.get()))).flatten() else { return };
     if role == Some(Role::Flow) {
-        return drill_over();
+        return game_over();
     }
     let (s, now) = (schedule(), core::now());
     SCHED.with(|x| {
@@ -1097,15 +1009,15 @@ fn escape() {
     changed();
 }
 
-/// The evening's drill was played to its end or skipped: kept, so it is not dealt again today; then the journal
-/// when it follows, else the popup closes.
-fn drill_over() {
+/// The evening's game was played to its end or left: kept, so it is not dealt again today; then the journal when it
+/// follows, else the popup closes.
+fn game_over() {
     let day = core::day(core::now());
     let played = with_ui(|u| u.session.borrow().as_ref().is_some_and(Session::finished)).unwrap_or(false);
     if let Err(e) = games::state::record_evening(&games_store(), day, played) {
-        eprintln!("livae: drill not recorded: {e}");
+        eprintln!("livae: game not recorded: {e}");
     }
-    match flow().after_drill() {
+    match flow().after_game() {
         Some(Step::Journal) => {
             with_ui(|u| u.close_game());
         }
@@ -1119,8 +1031,8 @@ fn drill_over() {
     changed();
 }
 
-/// Save on a background thread; on failure the form stays as typed and the day stays pending. Save is quiet
-/// (45%) until the entry is complete; a press then only beeps.
+/// Save on a background thread; on failure the form stays as typed and the day stays pending. Save is quiet until the
+/// entry is complete; a press then only beeps.
 fn save() {
     let keys = keys(&habits());
     let entry = with_ui(|u| (u.showing.get() && !u.saving.get() && !u.in_game()).then(|| u.entry())).flatten();
@@ -1135,8 +1047,8 @@ fn save() {
     with_ui(|u| {
         u.saving.set(true);
         u.error.set(false);
-        u.face.setToolTip(None);
-        u.refresh();
+        u.stage.canvas.setToolTip(None);
+        u.changed();
     });
     std::thread::spawn(move || {
         let result = core::save(&path, &entry, snoozes, now).map_err(|e| format!("{}: {e}", path.display()));
@@ -1153,14 +1065,14 @@ fn saved(result: Result<(), String>) {
                 s.done.clear();
             });
             let day = core::day(core::now());
-            let next = flow().after_journal(todays_drill(day), drill_done(day));
+            let next = flow().after_journal(tonights_game(day), game_done(day));
             let centre = with_ui(|u| {
                 u.saving.set(false);
                 u.draft.borrow_mut().forget();
                 // The evening is written: what follows never snoozes or nags.
                 u.mode.set(Mode::Edit);
                 u.nag_while_due();
-                if let Some(Step::Drill(place)) = next {
+                if let Some(Step::Game(place)) = next {
                     u.open_game(place, Role::Flow);
                     return None;
                 }
@@ -1181,8 +1093,8 @@ fn saved(result: Result<(), String>) {
             with_ui(|u| {
                 u.saving.set(false);
                 u.error.set(true);
-                u.face.setToolTip(Some(&NSString::from_str(&e)));
-                u.refresh();
+                u.stage.canvas.setToolTip(Some(&NSString::from_str(&e)));
+                u.changed();
             });
         }
     }
@@ -1235,7 +1147,7 @@ pub fn show_test(fixture_file: Option<PathBuf>) {
     show();
 }
 
-/// `--game <id>` with `--journal`: the test popup opens straight on that page, as from More.
+/// `--game <id>` with `--journal`: the test popup opens straight on that game, as from the menu.
 pub fn show_game_test(place: Place) {
     with_ui(|u| {
         if u.showing.get() {
@@ -1313,11 +1225,6 @@ pub fn written_today() -> bool {
 /// Called after the prompt opens, closes or saves, so the menu bar can redraw ✷ / ✦ at once.
 pub fn on_change(f: fn()) {
     SCHED.with(|s| s.borrow_mut().listener = Some(f));
-}
-
-/// The Settings glass slider, live.
-pub fn set_glass(darkness: f64) {
-    with_ui(|u| u.glass.set_darkness(darkness.max(0.85)));
 }
 
 /// A habit was removed in Settings: its answer leaves the kept draft, unless the entry being edited holds it.

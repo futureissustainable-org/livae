@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 livae-core.workspace = true
+livae-light.workspace = true
 global-hotkey.workspace = true
 windows-numerics = "0.3"
 windows-core = "0.62"

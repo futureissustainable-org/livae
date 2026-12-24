@@ -75,7 +75,7 @@ define_class!(
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(8.0, y - 3.0), NSSize::new(DOT + 6.0, DOT + 6.0))).fill();
             dot.setFill();
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(11.0, y), NSSize::new(DOT, DOT))).fill();
-            let text = crate::games::styled(&minutes_seconds(iv.left.get()), 13.0, Weight::Medium, ink, Align::Left, false, 0.0, true, false);
+            let text = crate::games::styled(&minutes_seconds(iv.left.get()), 13.0, Weight::Medium, ink, Align::Left, true, 0.0);
             let th = text.size().height;
             text.drawInRect(NSRect::new(NSPoint::new(25.0, ((H - th) / 2.0).round()), NSSize::new(W - 25.0 - 8.0, th)));
         }

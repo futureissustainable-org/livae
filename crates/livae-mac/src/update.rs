@@ -109,12 +109,12 @@ define_class!(
 
 impl Face {
     fn title(&self) -> Retained<NSAttributedString> {
-        crate::games::styled(&self.ivars().text.borrow(), tokens::text::BODY.size as f32, Weight::SemiBold, Color::rgb(ui::TEXT), Align::Left, false, 0.0, false, false)
+        crate::games::styled(&self.ivars().text.borrow(), tokens::text::BODY.size as f32, Weight::SemiBold, Color::rgb(ui::TEXT), Align::Left, false, 0.0)
     }
 
     fn label(&self) -> Option<Retained<NSAttributedString>> {
         let action = self.ivars().action.get()?;
-        Some(crate::games::styled(action.title(), tokens::text::LABEL.size as f32, Weight::SemiBold, Color::rgb([0, 0, 0]), Align::Center, false, 0.0, false, false))
+        Some(crate::games::styled(action.title(), tokens::text::LABEL.size as f32, Weight::SemiBold, Color::rgb([0, 0, 0]), Align::Center, false, 0.0))
     }
 
     /// The pill, at the right end; empty when there is nothing to press.

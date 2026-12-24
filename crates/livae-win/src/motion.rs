@@ -14,7 +14,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const FRAME_TIMER: usize = 0x4D01;
 pub const BAND_TIMER: usize = 0x4D02;
 
+/// Windows' "Animation effects" setting; `LIVAE_TEST_STILL` turns it off for an offscreen test copy.
 pub fn animations() -> bool {
+    if crate::config::offscreen() && std::env::var_os("LIVAE_TEST_STILL").is_some() {
+        return false;
+    }
     let mut on = BOOL(1);
     let ok = unsafe {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
@@ -43,17 +47,19 @@ pub enum Family {
     Card,
     /// Every other window: its contents grow from `BLOOM_FROM` inside a glass that stays put.
     Bloom,
+    /// The evening's panels: black fades in where it stands, and what is on it arrives by itself.
+    Dusk,
 }
 
 impl Family {
     fn spring(self) -> motion::Spring {
-        if self == Self::Bloom { motion::BLOOM } else { motion::DROP }
+        if matches!(self, Self::Bloom | Self::Dusk) { motion::BLOOM } else { motion::DROP }
     }
 
     /// Where it comes from (`entering`) or goes: clear and blurred; a panel above its place, a bloom smaller.
     fn pose(self, spatial: bool, entering: bool) -> Frame {
         let mut frame = Frame { opacity: 0.0, ..Frame::IDENTITY };
-        if !spatial {
+        if !spatial || (self == Self::Dusk && entering) {
             return frame;
         }
         frame.blur = if entering { motion::FOCUS_BLUR } else { motion::EXIT_BLUR } as f32;
@@ -61,7 +67,7 @@ impl Family {
             (Self::Drop, true) => frame.y = -motion::DROP_Y as f32,
             (Self::Clipboard, true) => frame.y = -motion::CLIP_DROP_Y as f32,
             (Self::Drop | Self::Clipboard, false) => frame.y = -motion::EXIT_LIFT as f32,
-            (Self::Bloom, _) => frame.scale = if entering { motion::BLOOM_FROM } else { motion::EXIT_SCALE } as f32,
+            (Self::Bloom | Self::Dusk, _) => frame.scale = if entering { motion::BLOOM_FROM } else { motion::EXIT_SCALE } as f32,
             (Self::Card, _) => {}
         }
         frame

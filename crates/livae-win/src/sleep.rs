@@ -1,5 +1,6 @@
-//! Late-evening Sleep Nudge on Windows: Liquid Glass card over a click-through nocturnal blurred veil, drawn from
-//! `livae_core::sleep::Face` via `crate::games::draw` so Windows and macOS render identically.
+//! The late-evening sleep nudge on Windows: the time by the night's own light, "Time for sleep" and Snooze on a pure
+//! black panel (`crate::pane`) over the dimmed, blurred screen, laid out once in `livae_core::sleep::Face` and drawn
+//! via `crate::games::draw`, so Windows and macOS show the same.
 //!
 //! Zero idle polling: `next_check_ms()` returns `None` when disabled, or the exact milliseconds to bedtime / next
 //! snooze so `app.rs` schedules a single `T_SLEEP` deadline timer instead of polling.
@@ -7,16 +8,11 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use livae_core::games::view::{Action, Scene};
+use livae_core::games::view::{Action, Clock, Scene, CORNER, SETTLED_MS};
 use livae_core::sleep::{self as core, Face, Press, SleepSchedule, SleepTracker, TimeDelta, H, W};
-use livae_core::tokens;
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, AC_SRC_ALPHA, AC_SRC_OVER,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use livae_light::{Pane, Window};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
@@ -24,15 +20,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, Surface};
-use crate::motion::Family;
-use crate::{app, breaks, config, journal, liquid, shell};
+use crate::motion::{self, Family};
+use crate::pane::{self, Beat, Veil, BEAT_TIMER};
+use crate::{app, breaks, config, journal};
 
-const BACKDROP_WASH: f32 = 0.72;
 const CLOCK_TIMER: usize = 31;
 
 struct Ui {
     panel: Surface,
-    veil: HWND,
+    /// The blurred screen behind the panel and the light on its head, while it shows.
+    veil: Option<Veil>,
+    light: Option<Window>,
+    beat: Beat,
+    /// How long the panel has shown, in ms: its lines arrive.
+    since: u32,
     scale: f32,
     scene: Scene,
     hover: Option<Action>,
@@ -62,54 +63,13 @@ fn schedule() -> SleepSchedule {
     config::get().sleep.schedule()
 }
 
-fn show_veil(r: RECT, px: &[u8]) -> HWND {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let Ok(hwnd) = CreateWindowExW(ex, w!("LivaePanel"), w!("Livae"), WS_POPUP, r.left, r.top, w, h, None, None, Some(instance.into()), None) else {
-            return HWND::default();
-        };
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, glass::SLEEP_VEIL);
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        if let Ok(dib) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
-                std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len().min(w as usize * h as usize * 4));
-                let old = SelectObject(mem, dib.into());
-                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 0, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let (at, size, from) = (POINT { x: r.left, y: r.top }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
-                let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&at), Some(&size), Some(mem), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
-                SelectObject(mem, old);
-            }
-            let _ = DeleteObject(dib.into());
-        }
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        hwnd
-    }
-}
-
 fn build() -> Ui {
-    let mut panel = Surface::new(glass::SLEEP, None, true);
-    panel.look = Some(liquid::Look::new(tokens::radius::PANEL as f32, liquid::Tint::Frosted));
     Ui {
-        panel,
-        veil: HWND::default(),
+        panel: Surface::new(glass::SLEEP, None, true),
+        veil: None,
+        light: None,
+        beat: Beat::default(),
+        since: 0,
         scale: 1.0,
         scene: Scene::default(),
         hover: None,
@@ -127,48 +87,50 @@ impl Ui {
         self.preview_now.unwrap_or_else(core::now)
     }
 
-    fn rebuild_scene(&mut self) {
-        let s = schedule();
-        let now = self.current_now();
-        let nudges = SCHED.with(|x| x.borrow().tracker.nudges_tonight(now));
-        let mut face = Face::new(&s, now, nudges);
-        face.hover = self.hover;
-        face.focus = self.focus;
-        self.scene = face.lay();
+    fn face(&self) -> Face {
+        let mut face = Face::new(&schedule(), self.current_now());
+        (face.hover, face.focus, face.since) = (self.hover, self.focus, self.since);
+        face
     }
 
+    /// Lay the panel out again and draw it.
     fn draw(&mut self) {
-        let darkness = config::get().glass.max(0.90) as f32;
-        let scene = self.scene.clone();
-        let scale = self.scale;
-        self.panel.draw(scale, |c| {
-            c.glass(darkness);
-            crate::games::draw(c, &scene, 0.0, 0.0, 1.0);
+        self.scene = self.face().lay();
+        self.panel.busy = self.beat.running() || self.light.as_ref().is_some_and(|l| !l.at_rest());
+        let light = self.light.as_ref().and_then(Window::frame);
+        let scene = &self.scene;
+        self.panel.draw(self.scale, |c| {
+            c.solid(scene.h, CORNER);
+            crate::games::draw(c, scene, light.as_ref());
         });
-        if !self.veil.is_invalid() {
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: (self.panel.frame().opacity * 255.0).round() as u8,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            unsafe {
-                let _ = UpdateLayeredWindow(self.veil, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA);
-            }
-            if !self.panel.moving() && !self.showing {
-                unsafe {
-                    let _ = DestroyWindow(self.veil);
-                }
-                self.veil = HWND::default();
-            }
+        if let Some(veil) = &self.veil {
+            veil.fade(self.panel.frame().opacity);
         }
+        if !self.showing && !self.panel.moving() {
+            (self.veil, self.light) = (None, None);
+        }
+    }
+
+    /// One step of the light and of the lines that still arrive.
+    fn step(&mut self) {
+        let ms = self.beat.step();
+        if ms == 0 {
+            return;
+        }
+        self.since = (self.since + ms).min(SETTLED_MS);
+        let moves = self.light.as_mut().is_some_and(|l| l.tick(ms)) || self.since < SETTLED_MS;
+        if !moves {
+            self.beat.stop(self.panel.hwnd);
+        }
+        self.draw();
     }
 
     fn present(&mut self) {
         let m = glass::monitor_at(glass::cursor());
         self.scale = m.scale;
         let (pw, ph) = ((W * m.scale).round() as i32, (H * m.scale).round() as i32);
-        let (x, y) = if config::offscreen() {
+        let offscreen = config::offscreen();
+        let (x, y) = if offscreen {
             glass::offscreen_origin()
         } else {
             ((m.work.left + m.work.right - pw) / 2, (m.work.top + m.work.bottom - ph) / 2)
@@ -181,47 +143,24 @@ impl Ui {
         self.shown_night = tracks_real.then(|| core::night_day(real_now));
         self.hover = None;
         self.focus = None;
-        self.rebuild_scene();
-
-        // Capture screen before showing so both the nocturnal veil and Liquid Glass see the clean desktop.
-        let offscreen = config::offscreen();
-        let panel_rect = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
         if fresh {
-            let (bx, by, bw, bh) = if offscreen {
-                let r = glass::with_liquid_margin(panel_rect, m.scale);
-                (r.left, r.top, r.right - r.left, r.bottom - r.top)
-            } else {
-                (m.full.left, m.full.top, m.full.right - m.full.left, m.full.bottom - m.full.top)
-            };
-            let backdrop = glass::screen_copy(bx, by, bw, bh).map(|p| glass::blurred_keeping(&p, bx, by, m.scale, glass::DIM, panel_rect));
-            let liquid_on = glass::liquid_wanted();
-            let veil = backdrop.as_ref().filter(|_| !offscreen || liquid_on).map(|b| b.full_size(bw as usize, bh as usize, BACKDROP_WASH));
-            if !offscreen && let Some(px) = &veil {
-                if !self.veil.is_invalid() {
-                    unsafe { let _ = DestroyWindow(self.veil); }
-                }
-                self.veil = show_veil(m.full, px);
-            }
-            self.panel.backdrop = match veil.filter(|_| liquid_on) {
-                Some(px) => glass::liquid_over(&shell::Pixels { w: bw as u32, h: bh as u32, data: px }, bx, by, panel_rect, m.scale),
-                None => backdrop,
-            };
-        }
-        self.panel.rest = Some(POINT { x, y });
-        if fresh {
-            self.panel.enter(Family::Bloom);
+            // Blur the monitor before anything of ours is on it.
+            self.veil = if offscreen { None } else { Veil::over(&m, glass::SLEEP_VEIL) };
+            self.light = Some(pane::light(Pane::Nudge, W, m.scale, self.panel.hwnd, Clock::at(self.current_now()), self.face().sky()));
+            self.since = if motion::animations() { 0 } else { SETTLED_MS };
+            self.panel.enter(Family::Dusk);
         }
         unsafe {
-            let flags = if config::offscreen() { SWP_SHOWWINDOW | SWP_NOACTIVATE } else { SWP_SHOWWINDOW };
+            let flags = if offscreen { SWP_SHOWWINDOW | SWP_NOACTIVATE } else { SWP_SHOWWINDOW };
             let _ = SetWindowPos(self.panel.hwnd, Some(HWND_TOPMOST), x, y, pw, ph, flags);
-            if !config::offscreen() {
+            if !offscreen {
                 glass::bring_to_front(self.panel.hwnd);
             }
             if self.preview_now.is_none() {
                 let _ = SetTimer(Some(self.panel.hwnd), CLOCK_TIMER, 30_000, None);
             }
         }
-        self.panel.keep_lit();
+        self.beat.start(self.panel.hwnd);
         self.draw();
     }
 
@@ -232,13 +171,10 @@ impl Ui {
         self.preview_now = None;
         unsafe {
             let _ = KillTimer(Some(self.panel.hwnd), CLOCK_TIMER);
-            if !self.veil.is_invalid() {
-                let veil = self.veil;
-                self.veil = HWND::default();
-                let _ = DestroyWindow(veil);
-            }
         }
+        self.beat.stop(self.panel.hwnd);
         self.panel.exit();
+        self.draw();
     }
 }
 
@@ -366,7 +302,6 @@ pub fn settings_changed() {
                     return;
                 }
             }
-            u.rebuild_scene();
             u.draw();
         }
     });
@@ -380,11 +315,16 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
         }
         WM_PAINT => {
             with(|u| {
+                // While something moves, every picture asks for the next: the screen's own pace.
                 if u.panel.hwnd == hwnd {
-                    u.draw();
+                    if u.beat.running() { u.step() } else { u.draw() }
                 }
             });
             unsafe { let _ = ValidateRect(Some(hwnd), None); }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wparam.0 == BEAT_TIMER => {
+            with(Ui::step);
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == CLOCK_TIMER => {
@@ -399,7 +339,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                     u.dismiss();
                     auto_closed = true;
                 } else {
-                    u.rebuild_scene();
                     u.draw();
                 }
             });
@@ -422,7 +361,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                 let over = u.scene.action_at(px / u.scale, py / u.scale);
                 if over != u.hover {
                     u.hover = over;
-                    u.rebuild_scene();
                     u.draw();
                 }
             });
@@ -432,7 +370,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             with(|u| {
                 u.tracking = false;
                 if u.hover.take().is_some() {
-                    u.rebuild_scene();
                     u.draw();
                 }
             });
@@ -458,7 +395,6 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             if vk == VK_TAB.0 {
                 with(|u| {
                     u.focus = Some(Action::Sleep(Press::Snooze));
-                    u.rebuild_scene();
                     u.draw();
                 });
                 return Some(LRESULT(0));
@@ -481,11 +417,17 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     }
 }
 
+/// `--dump` waits for this: everything has arrived.
+pub fn settled() -> bool {
+    with(|u| !u.beat.running() && u.light.as_ref().is_some_and(Window::at_rest)).unwrap_or(false)
+}
+
 pub fn dump() -> String {
     let mut s = String::new();
     let _ = writeln!(s, "panel sleep");
     with(|u| {
         let _ = writeln!(s, "showing {}", u.showing);
+        let _ = writeln!(s, "light {}", u.light.as_ref().map_or("none".into(), Window::describe));
         for t in u.scene.texts() {
             let _ = writeln!(s, "text {t}");
         }

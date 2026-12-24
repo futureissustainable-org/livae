@@ -31,6 +31,8 @@ Written in Rust, native on macOS (Liquid Glass) and Windows 11, true black and q
   waits while you are away, presenting or in Do Not Disturb.
 - **Journal** (off until you turn it on): one short note a day, a day rating and your own habit check-ins with streaks,
   written to a plain Markdown file you choose. Compatible with Vesper's format.
+  After it, tonight's game: seven quick cards of history, philosophy and science, or a board of twenty words. Each right
+  answer moves the sun on in the window at the top of the panel.
 - **Year view**: every day of the year as a square, by mood or by habits done; point at a day or a colour to
   light the matching days.
 - **Livae for Zen** (optional browser extension in `extensions/livae-for-zen`): a short wait and a quote before distracting
@@ -111,8 +113,8 @@ cargo build --release -p livae-win --target x86_64-pc-windows-gnu
 ```
 
 `livae-core` holds the shared logic (search ranking, clipboard history, break scheduler, journal format, settings);
-`livae-mac` (objc2) and `livae-win` (windows-rs, Direct2D, wgpu for the glass) are the native front ends. Design
-rules: `DESIGN.md`.
+`livae-light` (wgpu) draws the window light on the evening's panels; `livae-mac` (objc2) and `livae-win` (windows-rs,
+Direct2D, wgpu for the glass) are the native front ends. Design rules: `DESIGN.md`.
 
 ## Credits
 

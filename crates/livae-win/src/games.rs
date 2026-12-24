@@ -1,51 +1,25 @@
-//! Draws a game's `Scene` (`livae_core::games::view`) with Direct2D and DirectWrite: the layout comes from the
-//! core, the same on the Mac; here each shape, text and icon is drawn on the panel's canvas, over its glass.
+//! Draws the evening's `Scene` (`livae_core::games::view`) with Direct2D and DirectWrite: the layout comes from the
+//! core, the same on the Mac; here each shape, text and icon is drawn on the panel's canvas.
 
 use std::cell::OnceCell;
 
-use livae_core::games::view::{Align, Color, Item, Scene, Weight};
+use livae_core::games::view::{metrics, Align, Color, Item, Scene, Style, Weight, CORNER};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D_SIZE_F,
-};
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
-    D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-};
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextLayout, IDWriteTextLayout1, IDWriteTypography, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
+    IDWriteTextLayout, IDWriteTextLayout1, IDWriteTypography, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
 };
-use windows_numerics::Vector2;
 
 use crate::glass::{gfx, Canvas, Font, Rgba};
+use crate::pane::Picture;
 
-fn rgba(c: Color) -> Rgba {
+pub fn rgba(c: Color) -> Rgba {
     Rgba(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a)
 }
 
-fn brush(c: &Canvas, color: Color) -> Option<ID2D1SolidColorBrush> {
-    let Rgba(r, g, b, a) = rgba(color);
-    unsafe { c.t.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None).ok() }
-}
-
 thread_local! {
-    /// Round ends for lines and curves.
-    static ROUND: OnceCell<Option<ID2D1StrokeStyle>> = const { OnceCell::new() };
-    /// The font's figures of one width, for clocks and scores that change in place.
+    /// The font's figures of one width, for clocks and numbers that change in place.
     static TABULAR: OnceCell<Option<IDWriteTypography>> = const { OnceCell::new() };
-}
-
-fn round_ends() -> Option<ID2D1StrokeStyle> {
-    ROUND.with(|cell| {
-        cell.get_or_init(|| {
-            let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, miterLimit: 10.0, ..Default::default() };
-            unsafe { gfx().d2d.CreateStrokeStyle(&props, None).ok() }
-        })
-        .clone()
-    })
 }
 
 fn tabular() -> Option<IDWriteTypography> {
@@ -59,116 +33,65 @@ fn tabular() -> Option<IDWriteTypography> {
     })
 }
 
-fn path(build: impl FnOnce(&windows::Win32::Graphics::Direct2D::ID2D1GeometrySink)) -> Option<ID2D1PathGeometry> {
-    unsafe {
-        let path = gfx().d2d.CreatePathGeometry().ok()?;
-        let sink = path.Open().ok()?;
-        build(&sink);
-        sink.Close().ok()?;
-        Some(path)
-    }
-}
-
-/// A text layout in a `w` x `h` box: one line centred vertically and cut with an ellipsis, or wrapped lines from the
-/// top, `line` apart; tabular figures and caps tracking where the scene asks for them.
-#[allow(clippy::too_many_arguments)]
-pub fn text_layout(text: &str, w: f32, h: f32, size: f32, weight: Weight, align: Align, wrap: bool, line: f32, tabular_figures: bool, caps: bool) -> Option<IDWriteTextLayout> {
+/// One line of text in a `w` x `h` box, centred vertically and cut with an ellipsis; tabular figures, and `track` ems
+/// between letters.
+#[allow(clippy::too_many_arguments)] // a box, a style
+pub fn text_layout(text: &str, w: f32, h: f32, size: f32, weight: Weight, align: Align, tabular_figures: bool, track: f32) -> Option<IDWriteTextLayout> {
     let weight = match weight {
         Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
         Weight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
         Weight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        Weight::Bold => DWRITE_FONT_WEIGHT_BOLD,
     };
-    let fmt = gfx().format(Font::Sans, size, weight, wrap, align == Align::Right);
+    let fmt = gfx().format(Font::Sans, size, weight, false, align == Align::Right);
     let layout = gfx().layout(text, &fmt, w, h)?;
     let all = DWRITE_TEXT_RANGE { startPosition: 0, length: text.encode_utf16().count() as u32 };
     unsafe {
         if align == Align::Center {
             let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-        if wrap {
-            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            if line > 0.0 {
-                let _ = layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.78);
-            }
-        }
         if tabular_figures && let Some(t) = tabular() {
             let _ = layout.SetTypography(&t, all);
         }
-        if caps && let Ok(l1) = layout.cast::<IDWriteTextLayout1>() {
-            let _ = l1.SetCharacterSpacing(0.0, 0.05 * size, 0.0, all);
+        if track != 0.0 && let Ok(l1) = layout.cast::<IDWriteTextLayout1>() {
+            let _ = l1.SetCharacterSpacing(0.0, track * size, 0.0, all);
         }
     }
     Some(layout)
 }
 
-/// Draw `scene` with its top left at (dx, dy) DIPs, every measure times `zoom` (1 unless the panel had to shrink to
-/// fit a small screen).
-pub fn draw(c: &mut Canvas, scene: &Scene, dx: f32, dy: f32, zoom: f32) {
-    let z = zoom;
-    let at = |x: f32, y: f32| Vector2::new(dx + x * z, dy + y * z);
-    for item in &scene.items {
+/// Draw `scene` from the panel's top left; `light` is what falls through the window on its head.
+pub fn draw(c: &mut Canvas, scene: &Scene, light: Option<&Picture>) {
+    items(c, &scene.items, scene, light);
+}
+
+fn items(c: &mut Canvas, list: &[Item], scene: &Scene, light: Option<&Picture>) {
+    for item in list {
         match item {
-            Item::Fill { x, y, w, h, radius, color } => c.round(dx + x * z, dy + y * z, w * z, h * z, radius.min(w.min(*h) / 2.0) * z, rgba(*color)),
-            Item::Stroke { x, y, w, h, radius, width, color } => c.outline(dx + x * z, dy + y * z, w * z, h * z, radius.min(w.min(*h) / 2.0) * z, width * z, rgba(*color), None),
-            Item::Line { x1, y1, x2, y2, width, color } => {
-                if let Some(b) = brush(c, *color) {
-                    unsafe { c.t.DrawLine(at(*x1, *y1), at(*x2, *y2), &b, width * z, round_ends().as_ref()) };
+            Item::Window => {
+                if let Some((frame, h)) = light {
+                    c.draw_bgra_cached("window:", frame.serial, &frame.bgra, frame.w, frame.h, 0.0, 0.0, scene.w, *h, 1.0);
                 }
             }
-            Item::Curve { from, c1, c2, to, width, color } => {
-                let geometry = path(|sink| unsafe {
-                    sink.BeginFigure(at(from.0, from.1), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(c1.0, c1.1), point2: at(c2.0, c2.1), point3: at(to.0, to.1) });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                });
-                if let (Some(g), Some(b)) = (geometry, brush(c, *color)) {
-                    unsafe { c.t.DrawGeometry(&g, &b, width * z, round_ends().as_ref()) };
+            Item::Edge => c.edge(scene.w, scene.h, CORNER),
+            Item::Fill { x, y, w, h, radius, color } if *radius <= 0.0 => c.fill(*x, *y, *w, *h, rgba(*color)),
+            Item::Fill { x, y, w, h, radius, color } => c.round(*x, *y, *w, *h, radius.min(w.min(*h) / 2.0), rgba(*color)),
+            Item::Stroke { x, y, w, h, radius, width, color } => c.outline(*x, *y, *w, *h, radius.min(w.min(*h) / 2.0), *width, rgba(*color), None),
+            Item::Text { x, y, w, h, text, size, weight, color, align, wrap, line, tabular, track } => {
+                let style = Style { size: *size, weight: *weight, line: *line, tabular: *tabular, track: *track };
+                // A little room on the right keeps the last letter from being cut where the font's widths round up.
+                let (rows, h, spare) = if *wrap { (metrics::broken(text, *w, style), *line, 12.0) } else { (vec![text.as_str()], *h, 1.0) };
+                for (i, row) in rows.into_iter().enumerate() {
+                    if let Some(l) = text_layout(row, w + spare, h, *size, *weight, *align, *tabular, *track) {
+                        c.layout(&l, *x, y + i as f32 * h, rgba(*color));
+                    }
                 }
             }
-            Item::Triangle { a, b, c: third, color } => {
-                let geometry = path(|sink| unsafe {
-                    sink.BeginFigure(at(a.0, a.1), D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLines(&[at(b.0, b.1), at(third.0, third.1)]);
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                });
-                if let (Some(g), Some(b)) = (geometry, brush(c, *color)) {
-                    unsafe { c.t.FillGeometry(&g, &b, None) };
-                }
-            }
-            Item::Text { x, y, w, h, text, size, weight, color, align, wrap, line, tabular, caps } => {
-                // A point of room on the right keeps the last letter from being cut where the font's widths round up.
-                if let Some(l) = text_layout(text, w * z + 1.0, h * z, size * z, *weight, *align, *wrap, line * z, *tabular, *caps) {
-                    c.layout(&l, dx + x * z, dy + y * z, rgba(*color));
-                }
-            }
-            Item::Icon { icon, x, y, size, color } => c.icon(*icon, size * z, dx + x * z, dy + y * z, rgba(*color)),
-            Item::Lane { x, y, w, h } => c.lane(dx + x * z, dy + y * z, w * z, h * z, h * z),
-            Item::Hairline { x, y, w } => c.hairline(dx + x * z, dy + y * z, w * z),
-            Item::Light { x, y, w, h, sx, sy, corner, color } => c.light(dx + x * z, dy + y * z, w * z, h * z, ((sx - x) * z, (sy - y) * z), corner * z, rgba(*color)),
-            Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color: col } => {
-                let sr = start_deg.to_radians();
-                let er = (start_deg + sweep_deg).to_radians();
-                let start = at(cx + r * sr.cos(), cy + r * sr.sin());
-                let end = at(cx + r * er.cos(), cy + r * er.sin());
-                let rad = r * z;
-                let geometry = path(|sink| unsafe {
-                    sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: end,
-                        size: D2D_SIZE_F { width: rad, height: rad },
-                        rotationAngle: 0.0,
-                        sweepDirection: if *sweep_deg >= 0.0 {
-                            D2D1_SWEEP_DIRECTION_CLOCKWISE
-                        } else {
-                            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
-                        },
-                        arcSize: if sweep_deg.abs() > 180.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                });
-                if let (Some(g), Some(b)) = (geometry, brush(c, *col)) {
-                    unsafe { c.t.DrawGeometry(&g, &b, width * z, round_ends().as_ref()) };
-                }
+            Item::Icon { icon, x, y, size, color } => c.icon(*icon, *size, *x, *y, rgba(*color)),
+            Item::Clip { x, y, w, h, items: inside } => {
+                c.push_clip(*x, *y, *w, *h);
+                items(c, inside, scene, light);
+                c.pop_clip();
             }
         }
     }

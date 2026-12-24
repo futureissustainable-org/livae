@@ -1,71 +1,59 @@
-//! The evening popup: one calm screen at a time (Mateus, 07.12.2026), the journal or today's drill, never both, as
-//! on the Mac. The journal's face (date, the day's five words, each habit's check and cross, the hairline that fills
-//! to the 90-character floor, More, the dismiss text and Save) is laid out once in `livae_core::games::view::note` and
-//! drawn here with Direct2D by `crate::games`; drills are the core's `Session` on the same glass, and
-//! `livae_core::evening` says what comes first and what follows Save and the drill. It asks at the hour in the
-//! settings (checked every 30 s and on wake), snoozes, comes back to the front until the evening is done, and edits
-//! today's entry. Entries are written by `livae_core::journal` in Vesper's format, so the Obsidian file stays one
-//! journal. While Vesper still runs, Livae never asks on its own; opening it from the tray still works.
+//! The evening popup: one calm screen at a time (Mateus, 07.12.2026), the journal or tonight's game, never both, as on
+//! the Mac. The panel is pure black with the window's light on its head (`crate::pane`); the journal's face is laid
+//! out once in `livae_core::games::view::note` and drawn here with Direct2D by `crate::games`; games are the core's
+//! `Session` on the same panel, and `livae_core::evening` says what comes first and what follows Save and the game. It
+//! asks at the hour in the settings (checked every 30 s and on wake), snoozes, comes back to the front until the
+//! evening is done, and edits today's entry. Entries are written by `livae_core::journal` in Vesper's format, so the
+//! Obsidian file stays one journal. While Vesper still runs, Livae never asks on its own; opening it from the tray
+//! still works.
 //!
-//! The note is a native multi-line EDIT (IME, selection, undo) on a black page: GDI controls draw opaque only outside
-//! DWM's glass, so this one window gives up the glass frame. Behind the panel, a click-through blur of the monitor
-//! (a layered window, so clicks reach the apps under it, as on the Mac).
+//! The thought is a native multi-line EDIT that never shows: it keeps the text, the keys, the undo and the input
+//! methods and breaks the lines, and the panel draws what it holds (`crate::note`). The window is as high as the panel
+//! can get; its region follows the panel, so the rest of it is not there.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Instant;
 
 use livae_core::evening::{self, Role, Step};
 use livae_core::games;
 use livae_core::games::state::GamesState;
 use livae_core::games::view::note::{self as face, Face, Press};
-use livae_core::games::view::{self as gview, Action, Key as GameKey, Outcome, Place, Session};
+use livae_core::games::view::{Action, Clock, Key as GameKey, Outcome, Place, Session, Sky, CORNER, TALLEST, W};
 use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS, MIN_CHARS};
 use livae_core::settings::{EveningFlow, Habit};
-use livae_core::tokens::{self, color::dark};
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    AddFontMemResourceEx, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush, GetDC, GetStockObject, GetTextFaceW, InvalidateRect,
-    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateRectRgn, SetWindowRgn, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_NOPREFIX,
-    DT_WORDBREAK, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
-};
+use livae_light::{Pane, Window};
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{WM_MOUSELEAVE, EM_EMPTYUNDOBUFFER, EM_GETRECT, EM_GETSEL, EM_REPLACESEL, EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::glass::{self, Rgba, Surface};
+use crate::glass::{self, Surface};
+use crate::motion::{self, Family};
+use crate::note::Note;
+use crate::pane::{self, Beat, Veil, BEAT_TIMER};
 use crate::{app, config, shell};
 
-const W: f32 = face::W;
-/// The black page the note sits on reaches this far past its text.
-const PAGE_PAD: f32 = 12.0;
-/// Black over the full-screen blur, so the desktop behind stays quiet on an OLED screen.
-const BACKDROP_WASH: f32 = 0.3;
+/// Air the panel keeps to the screen's edges, in DIPs.
+const MARGIN: f32 = 8.0;
 /// A due prompt that lost the keyboard comes back after this long (Vesper: 25 s).
 const REFRONT_MS: u32 = 25_000;
 /// `--journal` and test copies write here, inside the data folder, never in the vault.
 const TEST_FILE: &str = "journal-test.md";
-const NOTE_ID: usize = 1;
 const NAG_TIMER: usize = 1;
 const REFRONT_TIMER: usize = 2;
-/// While a drill shows: its clock, its fading lines and Pulse's steps, ten times a second; every frame while a
-/// card glides to its place (`Session::animating`).
-const GAME_TIMER: usize = 3;
-const GAME_TICK_MS: u32 = 100;
-const GAME_FRAME_MS: u32 = 16;
+/// The note's caret blinks.
+const CARET_TIMER: usize = 3;
 /// A test copy's finished games, beside its `journal-test.md`: never the real `games-state.json`.
 const GAMES_TEST_FILE: &str = "games-state-test.json";
-/// The More menu's items.
-const MORE_YEAR: u32 = 1;
-const MORE_HABITS: u32 = 2;
-const MORE_DRILL: u32 = 3;
-const MORE_ALL: u32 = 4;
+/// The menu's items.
+const MENU_YEAR: u32 = 1;
+const MENU_HABITS: u32 = 2;
+/// And from here one for each of `Place::ALL`.
+const MENU_GAMES: u32 = 3;
 
 #[derive(Default)]
 struct Sched {
@@ -77,17 +65,16 @@ struct Sched {
 
 struct Ui {
     panel: Surface,
-    note: HWND,
-    note_frame: Option<shell::Pixels>,
-    note_clipped: bool,
-    font: HFONT,
-    font_scale: f32,
-    /// The click-through blur behind the panel while it shows.
-    veil: HWND,
+    note: Note,
+    /// The blurred screen behind the panel and the light on its head, while it shows.
+    veil: Option<Veil>,
+    light: Option<Window>,
+    beat: Beat,
+    /// Pixels to one of the panel's points: the monitor's scale, less where the screen is too low for the panel.
     scale: f32,
     mode: Mode,
     date: NaiveDate,
-    /// The rating, the habit answers and the entry they edit, until Save.
+    /// The day, the habit answers and the entry they edit, until Save.
     draft: Draft,
     /// The last Save failed: its path and reason.
     error: Option<String>,
@@ -95,34 +82,26 @@ struct Ui {
     showing: bool,
     /// Where the keyboard is on the face; None: the note.
     focus: Option<Action>,
-    note_empty: bool,
     /// The window in front before the prompt; it gets the keyboard back when the prompt closes.
     prev: HWND,
-    h: f32,
-    /// The day's drills, once opened, and why one shows in place of the journal.
+    /// The evening's games, once opened, and why one shows in place of the journal.
     game: Option<Session>,
     role: Option<Role>,
-    game_clock: Instant,
-    /// The drill's clock runs at the frame pace now.
-    game_fast: bool,
     /// What of the face is under the pointer.
     hover: Option<Action>,
     /// WM_MOUSELEAVE is asked for.
     tracking: bool,
-    /// Where the journal's panel rests (pixels), and the work area it was centred in: a drill's panel is centred there too.
-    origin: POINT,
-    work: RECT,
-    /// Last painted face scene, cached so `WM_MOUSEMOVE` / `WM_LBUTTONUP` hit-test in O(hits) without rebuilding layout.
-    last_scene: gview::Scene,
+    /// The thought has the keyboard: its caret's timer runs.
+    blinking: bool,
+    motion: face::Motion,
+    /// The face as last drawn, for the pointer.
+    laid: face::Laid,
 }
 
 thread_local! {
     static SCHED: RefCell<Sched> = RefCell::new(Sched::default());
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
-
-/// The EDIT's own window procedure, which ours passes everything else to.
-static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 
 /// Runs `f` on the prompt. Re-entrant calls (Windows calling back while we hold it) are skipped.
 fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -145,18 +124,14 @@ fn flow() -> EveningFlow {
     config::get().journal.evening
 }
 
-/// Today's drill, from the pool in the settings.
-fn todays_drill(day: NaiveDate) -> Place {
-    config::get().journal.drills.today(day)
+/// Tonight's game, from the settings.
+fn tonights_game(day: NaiveDate) -> Place {
+    config::get().journal.game.on(day)
 }
 
-/// Today's drill is over: played to its end, skipped, or played anyway.
-fn drill_done(day: NaiveDate) -> bool {
-    evening::drill_done(&GamesState::load(&games_store()), day, todays_drill(day))
-}
-
-fn colorref(c: [u8; 3]) -> COLORREF {
-    COLORREF(c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16)
+/// Tonight's game is over: played to its end, left, or played anyway.
+fn game_done(day: NaiveDate) -> bool {
+    evening::game_done(&GamesState::load(&games_store()), day, tonights_game(day))
 }
 
 /// The journal file: the test file under `--test` or after `show_test`, else the one in the settings.
@@ -183,9 +158,9 @@ fn done_on(day: NaiveDate) -> bool {
     SCHED.with(|s| s.borrow_mut().done.get(&path, day))
 }
 
-/// The evening of `day` is over: the journal is saved, or with the drill alone, the drill is over.
+/// The evening of `day` is over: the journal is saved, or with the game alone, the game is over.
 fn evening_done(day: NaiveDate) -> bool {
-    if flow().asks_journal() { done_on(day) } else { drill_done(day) }
+    if flow().asks_journal() { done_on(day) } else { game_done(day) }
 }
 
 /// Vesper still running: it owns the evening prompt until the owner retires it.
@@ -193,265 +168,20 @@ fn vesper_running() -> bool {
     shell::running("Vesper.exe")
 }
 
-/// The journal (or a drill in its place) is on screen.
+/// The journal (or a game in its place) is on screen.
 pub fn showing() -> bool {
     with(|u| u.showing).unwrap_or(false)
 }
 
-/// The note's font: the panel's sans at the face's note size, in the monitor's pixels.
-fn note_font(scale: f32) -> HFONT {
-    let make = |face: &str| unsafe {
-        let face = HSTRING::from(face);
-        CreateFontW(
-            -((face::NOTE_SIZE * scale).round() as i32),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH.0 as u32,
-            &face,
-        )
-    };
-    // Livae Sans (added to this process only, from the exe), else Windows 11's Segoe UI Variable, else Segoe UI.
-    static ADDED: std::sync::Once = std::sync::Once::new();
-    ADDED.call_once(|| unsafe {
-        let regular = crate::glass::LIVAE_SANS[0];
-        let count = 0u32;
-        let _ = AddFontMemResourceEx(regular.as_ptr() as *const std::ffi::c_void, regular.len() as u32, None, &count);
-    });
-    for face in ["Livae Sans", "Segoe UI Variable Text"] {
-        let font = make(face);
-        unsafe {
-            let dc = GetDC(None);
-            let old = SelectObject(dc, HGDIOBJ(font.0));
-            let mut name = [0u16; 64];
-            let n = GetTextFaceW(dc, Some(&mut name)).max(0) as usize;
-            SelectObject(dc, old);
-            ReleaseDC(None, dc);
-            if String::from_utf16_lossy(&name[..n.min(64)]).trim_end_matches('\0') == face {
-                return font;
-            }
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
-    }
-    make("Segoe UI")
-}
-
-/// The black page and the note's text field; Tab, Esc, Ctrl+Enter, Ctrl+A and Ctrl+Backspace are the prompt's.
-extern "system" fn note_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let original = EDIT_PROC.load(Ordering::SeqCst);
-    let pass = || unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(original), hwnd, msg, wparam, lparam) };
-    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) < 0 };
-    match msg {
-        WM_KEYDOWN => {
-            let ctrl = down(VK_CONTROL) && !down(VK_MENU);
-            match VIRTUAL_KEY(wparam.0 as u16) {
-                VK_TAB => tab(down(VK_SHIFT)),
-                VK_ESCAPE => escape(),
-                VK_RETURN if ctrl => save(),
-                VK_BACK if ctrl => delete_word_before(hwnd),
-                k if ctrl && k.0 == b'A' as u16 => unsafe {
-                    SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-                },
-                _ => return pass(),
-            }
-            LRESULT(0)
-        }
-        // The characters those keys type (Tab, Esc, Ctrl+Enter, Ctrl+A, Ctrl+Backspace) are not text.
-        WM_CHAR if matches!(wparam.0, 0x09 | 0x1B | 0x0A | 0x01 | 0x7F) => LRESULT(0),
-        WM_SETFOCUS => {
-            with(|u| {
-                u.focus = None;
-                u.paint();
-            });
-            pass()
-        }
-        WM_PAINT => {
-            let r = pass();
-            unsafe {
-                if GetWindowTextLengthW(hwnd) == 0 {
-                    let dc = GetDC(Some(hwnd));
-                    draw_placeholder(hwnd, dc);
-                    ReleaseDC(Some(hwnd), dc);
-                }
-            }
-            r
-        }
-        WM_PRINTCLIENT => {
-            let result = pass();
-            unsafe {
-                if GetWindowTextLengthW(hwnd) == 0 {
-                    draw_placeholder(hwnd, HDC(wparam.0 as _));
-                }
-            }
-            result
-        }
-        _ => pass(),
-    }
-}
-
-/// "What did today teach you?" where the empty note's text starts.
-unsafe fn draw_placeholder(hwnd: HWND, dc: HDC) {
-    unsafe {
-        let font = SendMessageW(hwnd, WM_GETFONT, None, None);
-        let old = SelectObject(dc, HGDIOBJ(font.0 as *mut _));
-        SetTextColor(dc, colorref(tokens::color::dark::TEXT_TERTIARY));
-        SetBkMode(dc, TRANSPARENT);
-        let mut r = RECT::default();
-        SendMessageW(hwnd, EM_GETRECT, None, Some(LPARAM(&mut r as *mut RECT as isize)));
-        let mut text: Vec<u16> = face::PLACEHOLDER.encode_utf16().collect();
-        let _ = HideCaret(Some(hwnd));
-        DrawTextW(dc, &mut text, &mut r, DT_NOPREFIX | DT_WORDBREAK);
-        let _ = ShowCaret(Some(hwnd));
-        SelectObject(dc, old);
-    }
-}
-
-/// Ctrl+Backspace: the selection, or the word before the caret (and the spaces after it).
-fn delete_word_before(note: HWND) {
-    unsafe {
-        let (mut start, mut end) = (0u32, 0u32);
-        SendMessageW(note, EM_GETSEL, Some(WPARAM(&mut start as *mut u32 as usize)), Some(LPARAM(&mut end as *mut u32 as isize)));
-        if start == end {
-            let text = edit_text(note);
-            let space = |c: u16| matches!(c, 0x20 | 0x09 | 0x0D | 0x0A);
-            let mut i = (end as usize).min(text.len());
-            while i > 0 && space(text[i - 1]) {
-                i -= 1;
-            }
-            while i > 0 && !space(text[i - 1]) {
-                i -= 1;
-            }
-            SendMessageW(note, EM_SETSEL, Some(WPARAM(i)), Some(LPARAM(end as isize)));
-        }
-        let empty = [0u16];
-        SendMessageW(note, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(empty.as_ptr() as isize)));
-    }
-}
-
-/// The EDIT's text as UTF-16, line breaks as "\r\n".
-fn edit_text(note: HWND) -> Vec<u16> {
-    unsafe {
-        let n = GetWindowTextLengthW(note).max(0) as usize;
-        let mut buf = vec![0u16; n + 1];
-        let got = GetWindowTextW(note, &mut buf).max(0) as usize;
-        buf.truncate(got);
-        buf
-    }
-}
-
-/// The click-through blur behind the prompt: `px`, the monitor's blurred copy under a black wash (`veil`), as a
-/// layered window.
-fn show_veil(r: RECT, px: &[u8]) -> HWND {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let Ok(hwnd) = CreateWindowExW(ex, w!("LivaePanel"), w!("Livae"), WS_POPUP, r.left, r.top, w, h, None, None, Some(instance.into()), None) else {
-            return HWND::default();
-        };
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, glass::JOURNAL_VEIL);
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        if let Ok(dib) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
-                std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len().min(w as usize * h as usize * 4));
-                let old = SelectObject(mem, dib.into());
-                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 0, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let (at, size, from) = (POINT { x: r.left, y: r.top }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
-                let _ = UpdateLayeredWindow(hwnd, Some(screen), Some(&at), Some(&size), Some(mem), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
-                SelectObject(mem, old);
-            }
-            let _ = DeleteObject(dib.into());
-        }
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        hwnd
-    }
-}
-
-/// WM_PRINTCLIENT keeps the native note's scroll, selection and font in the moving frame.
-fn note_frame(note: HWND) -> Option<shell::Pixels> {
-    unsafe {
-        let mut r = RECT::default();
-        GetClientRect(note, &mut r).ok()?;
-        let (w, h) = (r.right.max(1), r.bottom.max(1));
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            return None;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let mut result = None;
-        if let Ok(dib) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            if !bits.is_null() {
-                let len = w as usize * h as usize * 4;
-                std::ptr::write_bytes(bits, 0, len);
-                let old = SelectObject(dc, dib.into());
-                SendMessageW(note, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), Some(LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize)));
-                let _ = GdiFlush();
-                let mut data = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-                for pixel in data.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
-                }
-                SelectObject(dc, old);
-                result = Some(shell::Pixels { w: w as u32, h: h as u32, data });
-            }
-            let _ = DeleteObject(dib.into());
-        }
-        let _ = DeleteDC(dc);
-        result
-    }
-}
-
 fn build() -> Ui {
-    let mut panel = Surface::new(glass::JOURNAL, None, true);
-    panel.host_controls();
-    // The Mac's frosted glass with 30 pt corners.
-    panel.look = Some(crate::liquid::Look::new(30.0, crate::liquid::Tint::Frosted));
-    let note = unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
-        let note = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR::null(), style, 0, 0, 10, 10, Some(panel.hwnd), Some(HMENU(NOTE_ID as _)), Some(instance.into()), None)
-            .unwrap_or_default();
-        let original = SetWindowLongPtrW(note, GWLP_WNDPROC, note_proc as *const () as isize);
-        EDIT_PROC.store(original, Ordering::SeqCst);
-        SendMessageW(note, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM(0)));
-        SendMessageW(note, EM_SETLIMITTEXT, Some(WPARAM(0)), Some(LPARAM(0)));
-        note
-    };
+    let panel = Surface::new(glass::JOURNAL, None, true);
+    let note = Note::new(panel.hwnd);
     Ui {
         panel,
         note,
-        note_frame: None,
-        note_clipped: false,
-        font: HFONT::default(),
-        font_scale: 0.0,
-        veil: HWND::default(),
+        veil: None,
+        light: None,
+        beat: Beat::default(),
         scale: 1.0,
         mode: Mode::Early,
         date: core::day(core::now()),
@@ -460,83 +190,34 @@ fn build() -> Ui {
         saving: false,
         showing: false,
         focus: None,
-        note_empty: true,
         prev: HWND::default(),
-        h: 400.0,
         game: None,
         role: None,
-        game_clock: Instant::now(),
-        game_fast: false,
         hover: None,
         tracking: false,
-        origin: POINT::default(),
-        work: RECT::default(),
-        last_scene: gview::Scene::default(),
+        blinking: false,
+        motion: face::Motion::default(),
+        laid: Face::default().lay(),
     }
 }
 
 impl Ui {
-    fn freeze_note(&mut self) {
-        self.note_frame = note_frame(self.note);
-        if !self.note_clipped {
-            unsafe {
-                let region = CreateRectRgn(0, 0, 0, 0);
-                if SetWindowRgn(self.note, Some(region), false) == 0 {
-                    let _ = DeleteObject(region.into());
-                }
-            }
-            self.note_clipped = true;
-        }
-        self.panel.animate_controls();
-    }
-
-    fn finish_motion(&mut self) {
-        if !self.veil.is_invalid() {
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (self.panel.frame().opacity * 255.0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
-            unsafe {
-                let _ = UpdateLayeredWindow(self.veil, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA);
-            }
-        }
-        if !self.panel.moving() && self.note_clipped {
-            self.panel.host_controls();
-            unsafe {
-                SetWindowRgn(self.note, None, false);
-                let _ = InvalidateRect(Some(self.note), None, false);
-            }
-            self.note_clipped = false;
-            self.note_frame = None;
-            if self.showing {
-                self.paint();
-            } else {
-                unsafe {
-                    if !self.veil.is_invalid() {
-                        let _ = DestroyWindow(self.veil);
-                        self.veil = HWND::default();
-                    }
-                }
-            }
-        }
-    }
-
     fn px(&self, dip: f32) -> i32 {
         (dip * self.scale).round() as i32
     }
 
-    fn note_text(&self) -> String {
-        String::from_utf16_lossy(&edit_text(self.note)).replace("\r\n", "\n")
+    /// A message's pointer place in the panel's own points.
+    fn point(&self, l: LPARAM) -> (f32, f32) {
+        ((l.0 & 0xFFFF) as i16 as f32 / self.scale, ((l.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale)
     }
 
     fn entry(&self) -> Entry {
-        self.draft.entry(self.note_text())
+        self.draft.entry(self.note.text())
     }
 
-    fn set_note(&mut self, text: &str) {
-        unsafe {
-            let _ = SetWindowTextW(self.note, &HSTRING::from(text.replace('\n', "\r\n")));
-            SendMessageW(self.note, EM_EMPTYUNDOBUFFER, None, None);
-            let _ = InvalidateRect(Some(self.note), None, true);
-        }
-        self.note_empty = text.is_empty();
+    /// The game on screen, if one is.
+    fn playing(&self) -> Option<&Session> {
+        self.game.as_ref().filter(|_| self.role.is_some())
     }
 
     /// Fill the journal for `mode`: today's entry once it is written, the kept draft after a snooze, else empty.
@@ -548,7 +229,7 @@ impl Ui {
         self.error = None;
         self.focus = None;
         self.hover = None;
-        // A prompt opens on its first step; a drill half played today goes on when it is opened again.
+        // A prompt opens on its first step; a game half played today goes on when it is opened again.
         if self.role.is_some() {
             self.leave_game();
         }
@@ -558,7 +239,7 @@ impl Ui {
         let keys = keys(&habits());
         let saved = done_on(today).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
         if let Some(note) = self.draft.prepare(saved, today, &keys) {
-            self.set_note(&note);
+            self.note.set(&note);
         }
     }
 
@@ -571,100 +252,123 @@ impl Ui {
     }
 
     /// The face as it stands.
-    fn face(&self) -> face::Laid {
+    fn face(&self) -> Face {
         Face {
             saving: self.saving,
             error: self.error.is_some(),
             dismiss: self.dismiss_title(),
             hover: self.hover,
             focus: self.focus.filter(|_| self.panel_focused()),
-            ..Face::of(&self.draft, &habits(), self.note_text(), self.date)
+            lines: self.note.lines(),
+            motion: self.motion,
+            ..Face::of(&self.draft, &habits(), self.note.text(), self.date)
         }
-        .lay()
     }
 
-    /// Size the panel and the note for the face, then draw.
-    fn place(&mut self) {
-        let laid = self.face();
-        self.h = laid.scene.h;
-        if self.panel.visible() {
-            // The journal keeps its top left and grows downwards; a drill's panel is centred where the journal's was.
-            let (x, y, w, h) = self.frame();
-            let mut now = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(self.panel.hwnd, &mut now);
-                if (now.left, now.top, now.right - now.left, now.bottom - now.top) != (x, y, w, h) {
-                    self.panel.rest = Some(POINT { x, y });
-                    let _ = SetWindowPos(self.panel.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
+    /// What the screen asks of the light.
+    fn sky(&self) -> Sky {
+        self.playing().map_or_else(|| face::sky(self.draft.day), Session::sky)
+    }
+
+    /// After anything changed: the light goes where the screen wants it, and whatever moves starts to.
+    fn changed(&mut self) {
+        let sky = self.sky();
+        let mut moves = self.light.as_mut().is_some_and(|l| l.aim(sky, !motion::animations()));
+        if self.role.is_some() {
+            moves |= self.game.as_ref().is_some_and(Session::animating);
+        } else {
+            self.laid = self.face().lay();
+            self.note.place(self.laid.note, self.scale);
+            if !motion::animations() {
+                self.motion = face::Motion::settled(self.draft.day);
             }
+            let mut ahead = self.motion;
+            moves |= ahead.tick(0, self.draft.day, self.laid.height);
         }
-        let (nx, ny, nw, nh) = laid.note;
-        unsafe {
-            let _ = MoveWindow(self.note, self.px(nx), self.px(ny), self.px(nw), self.px(nh), true);
-        }
-        if self.note_clipped {
-            self.freeze_note();
+        if moves && self.showing {
+            self.beat.start(self.panel.hwnd);
         }
         self.paint();
     }
 
-    /// A drill in place of the journal: its scene from the core, drawn over the same glass.
-    fn paint_game(&mut self) {
-        let Some(scene) = self.game.as_ref().map(Session::scene) else { return };
-        let dark_glass = config::get().glass.max(0.85) as f32;
-        let zoom = self.zoom();
-        self.panel.draw(self.scale, |c| {
-            c.glass(dark_glass);
-            crate::games::draw(c, &scene, 0.0, 0.0, zoom);
-        });
-        self.finish_motion();
+    /// One step of everything that moves: the light, the face's lines or the game. The clock stops when all of it rests.
+    fn step(&mut self) {
+        let ms = self.beat.step();
+        if ms == 0 {
+            return;
+        }
+        let mut moves = self.light.as_mut().is_some_and(|l| l.tick(ms));
+        if self.role.is_some() {
+            if let Some(g) = &mut self.game {
+                g.tick(ms);
+                moves |= g.animating();
+            }
+        } else {
+            moves |= self.motion.tick(ms, self.draft.day, self.laid.height);
+        }
+        if !moves {
+            self.beat.stop(self.panel.hwnd);
+        }
+        self.paint();
+    }
+
+    /// The caret blinks while the thought has the keyboard, in Windows' own time.
+    fn blink(&mut self) {
+        let typing = self.showing && self.role.is_none() && self.note.focused();
+        if typing == std::mem::replace(&mut self.blinking, typing) {
+            return;
+        }
+        unsafe {
+            let every = GetCaretBlinkTime();
+            if typing && (1..u32::MAX).contains(&every) {
+                SetTimer(Some(self.panel.hwnd), CARET_TIMER, every, None);
+            } else {
+                let _ = KillTimer(Some(self.panel.hwnd), CARET_TIMER);
+            }
+        }
     }
 
     fn paint(&mut self) {
-        if self.role.is_some() {
-            return self.paint_game();
+        self.blink();
+        // Nor while more input waits: a test picture takes longer to save than a letter to type.
+        self.panel.busy = self.beat.running() || self.light.as_ref().is_some_and(|l| !l.at_rest()) || unsafe { GetQueueStatus(QS_INPUT | QS_POSTMESSAGE) } >> 16 != 0;
+        let light = self.light.as_ref().and_then(Window::frame);
+        if let Some(scene) = self.playing().map(Session::scene) {
+            self.panel.draw(self.scale, |c| {
+                c.solid(scene.h, CORNER);
+                crate::games::draw(c, &scene, light.as_ref());
+            });
+        } else {
+            self.laid = self.face().lay();
+            let (laid, note) = (&self.laid, &self.note);
+            self.panel.draw(self.scale, |c| {
+                c.solid(laid.scene.h, CORNER);
+                crate::games::draw(c, &laid.scene, light.as_ref());
+                note.draw(c, laid.note, laid.note_arrives);
+            });
         }
-        let laid = self.face();
-        let dark_glass = config::get().glass.max(0.85) as f32;
-        let note_frame = self.note_frame.as_ref();
-        let (nx, ny, nw, nh) = laid.note;
-        self.panel.draw(self.scale, |c| {
-            c.glass(dark_glass);
-            // The note's black page, no edge (the EDIT draws the text on it; GDI draws opaque).
-            c.round(nx - PAGE_PAD, ny - PAGE_PAD, nw + 2.0 * PAGE_PAD, nh + 2.0 * PAGE_PAD - 4.0, tokens::radius::CONTROL as f32, Rgba(0.0, 0.0, 0.0, 1.0));
-            if let Some(frame) = note_frame {
-                c.control(frame, nx, ny, nw, nh);
-            }
-            crate::games::draw(c, &laid.scene, 0.0, 0.0, 1.0);
-        });
-        self.last_scene = laid.scene;
-        self.finish_motion();
+        if let Some(veil) = &self.veil {
+            veil.fade(self.panel.frame().opacity);
+        }
+        // It has faded out: what stood behind it goes, and the graphics card is let go.
+        if !self.showing && !self.panel.moving() {
+            (self.veil, self.light) = (None, None);
+        }
     }
 
-    /// The placeholder and the face; on every keystroke in the note.
+    /// The thought changed, or its caret did.
     fn note_changed(&mut self) {
-        if self.note_clipped {
-            self.freeze_note();
-        }
-        let empty = unsafe { GetWindowTextLengthW(self.note) } == 0;
-        if empty != self.note_empty {
-            self.note_empty = empty;
-            unsafe {
-                let _ = InvalidateRect(Some(self.note), None, true);
-            }
-        }
-        self.paint();
+        self.note.awake();
+        self.changed();
     }
 
     /// A press on the face. Returns what to run once the prompt is let go.
     fn press(&mut self, a: Action) -> Option<fn()> {
         match a {
-            Action::Note(Press::More) => return Some(more_menu),
             Action::Note(Press::Save) => return Some(save),
             Action::Dismiss => return Some(escape),
             // The day and the habits.
-            Action::Note(p) if p.apply(&mut self.draft, &habits()) => self.place(),
+            Action::Note(p) if p.apply(&mut self.draft, &habits()) => self.changed(),
             _ => {}
         }
         None
@@ -672,102 +376,61 @@ impl Ui {
 
     fn set_focus(&mut self, f: Option<Action>) {
         self.focus = f;
+        let to = if f.is_none() { self.note.hwnd } else { self.panel.hwnd };
         unsafe {
-            let _ = SetFocus(Some(if f.is_none() { self.note } else { self.panel.hwnd }));
+            if GetFocus() != to {
+                let _ = SetFocus(Some(to));
+            }
         }
         self.paint();
     }
 
-    /// Tab: the day, each habit, the note, More, the dismiss text, Save.
     fn tab(&mut self, back: bool) {
-        let at = if self.panel_focused() { self.focus } else { None };
-        self.set_focus(face::tab(at, self.draft.day, habits().len(), back));
+        let next = face::tab(self.focus, self.draft.day, habits().len(), back);
+        self.set_focus(next);
     }
 
-    /// A drill's panel is shown smaller on a screen too low for it (never larger, never under half).
-    fn zoom(&self) -> f32 {
-        let Some(g) = self.game.as_ref().filter(|_| self.role.is_some()) else { return 1.0 };
-        self.zoom_for(g.size().1)
-    }
-
-    /// `zoom` for a drill panel `h` DIPs high.
-    fn zoom_for(&self, h: f32) -> f32 {
-        let room = (self.work.bottom - self.work.top) as f32 / self.scale - 16.0;
-        (room / h).clamp(0.5, 1.0)
-    }
-
-    /// Where the panel belongs, in pixels (x, y, width, height): the journal where it opened, as high as its face; a
-    /// drill centred on the journal's middle and in the work area.
-    fn frame(&self) -> (i32, i32, i32, i32) {
-        let note = (self.origin.x, self.origin.y, self.px(W), self.px(self.h));
-        let Some(g) = self.game.as_ref().filter(|_| self.role.is_some()) else { return note };
-        self.game_frame(g.size())
-    }
-
-    /// Where the panel of a drill `size` DIPs large belongs, in pixels.
-    fn game_frame(&self, size: (f32, f32)) -> (i32, i32, i32, i32) {
-        let z = self.zoom_for(size.1);
-        let (w, h) = (self.px(size.0 * z), self.px(size.1 * z));
-        let x = self.origin.x + (self.px(W) - w) / 2;
-        let y = if config::offscreen() { self.origin.y } else { self.work.top + ((self.work.bottom - self.work.top - h) / 2).max(0) };
-        (x, y, w, h)
-    }
-
-    /// Every pixel the panel may cover while this opening lasts: the journal (`note`, as it opens) and the tallest
-    /// drill's panel, which stands higher than the journal and so reaches past it above and below (every other drill
-    /// lies inside that one). The glass's copy of the screen is taken around all of it.
-    fn reach(&self, note: RECT) -> RECT {
-        let (x, y, w, h) = self.game_frame(gview::LARGEST);
-        RECT { left: note.left.min(x), top: note.top.min(y), right: note.right.max(x + w), bottom: note.bottom.max(y + h) }
-    }
-
-    /// Show `place` in place of the journal. The note's text, rating and answers stay as they are, behind it; a drill
+    /// Show `place` in place of the journal. The thought, the day and the answers stay as they are, behind it; a game
     /// of today that was left unfinished goes on where it stopped.
     fn open_game(&mut self, place: Place, role: Role) {
         let today = self.date;
         match &mut self.game {
             Some(g) if g.date() == today => g.open(place),
-            game => *game = Some(Session::new(place, today, Some(games_store()))),
-        }
-        let exits = role.exits(flow(), self.dismiss_title());
-        if let Some(g) = &mut self.game {
-            g.set_exits(exits);
+            game => {
+                let g = game.insert(Session::new(place, today, Some(games_store())));
+                if !motion::animations() {
+                    g.hold_still();
+                }
+            }
         }
         self.role = Some(role);
         self.focus = None;
         self.hover = None;
-        self.game_clock = Instant::now();
-        self.game_fast = false;
-        unsafe {
-            let _ = ShowWindow(self.note, SW_HIDE);
-            if !config::offscreen() {
+        if !config::offscreen() {
+            unsafe {
                 let _ = SetFocus(Some(self.panel.hwnd));
             }
-            SetTimer(Some(self.panel.hwnd), GAME_TIMER, GAME_TICK_MS, None);
         }
-        self.place();
+        self.changed();
     }
 
-    /// The drill's clock stops; the journal's controls are back.
+    /// The game's clock stops; the journal's face comes back, its lines arriving as when it opened.
     fn leave_game(&mut self) {
         if let Some(g) = &mut self.game {
             g.pause();
         }
         self.role = None;
         self.focus = None;
-        unsafe {
-            let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
-            let _ = ShowWindow(self.note, SW_SHOWNA);
-        }
+        self.motion = face::Motion::opening(self.draft.day);
     }
 
     /// Back to the journal, exactly as it was left.
     fn close_game(&mut self) {
         self.leave_game();
-        self.place();
+        self.changed();
         if !config::offscreen() {
             unsafe {
-                let _ = SetFocus(Some(self.note));
+                let _ = SetFocus(Some(self.note.hwnd));
             }
         }
     }
@@ -796,100 +459,60 @@ impl Ui {
         None
     }
 
-    /// Show the panel (and the blur behind it) on the monitor with the pointer, the keyboard in the note.
+    /// Show the panel (and the blur behind it) on the monitor with the pointer, the keyboard in the note or the game.
     fn present(&mut self) {
         let offscreen = config::offscreen();
         if self.panel.visible() {
+            // Reopened while it was still fading out: the light goes on where it stopped.
             self.showing = true;
-            self.panel.enter(crate::motion::Family::Bloom);
-            // Reopened while it was still fading out: on the note, whatever showed before.
-            if self.role.is_some() {
-                self.leave_game();
-            }
-            self.place();
-            if !offscreen {
-                glass::bring_to_front(self.panel.hwnd);
-                unsafe { let _ = SetFocus(Some(self.note)); }
-            }
-            if self.mode == Mode::Due {
-                let every = schedule().nag.num_milliseconds().clamp(60_000, u32::MAX as i64) as u32;
-                unsafe { SetTimer(Some(self.panel.hwnd), NAG_TIMER, every, None); }
-            }
-            return;
-        }
-        let m = glass::monitor_at(glass::cursor());
-        self.scale = m.scale;
-        if self.font_scale != m.scale {
-            let old = std::mem::replace(&mut self.font, note_font(m.scale));
-            self.font_scale = m.scale;
+            self.panel.enter(Family::Dusk);
+            self.beat.start(self.panel.hwnd);
+            self.changed();
+        } else {
+            let m = glass::monitor_at(glass::cursor());
+            // As high as the panel can get, whatever it shows: from here on only its lower edge moves.
+            let tall = TALLEST.max(self.face().tallest());
+            let room = if offscreen { tall } else { (m.work.bottom - m.work.top) as f32 / m.scale - 2.0 * MARGIN };
+            self.scale = m.scale * (room / tall).clamp(0.5, 1.0);
+            self.note.rescale(self.scale);
+            self.motion = if motion::animations() { face::Motion::opening(self.draft.day) } else { face::Motion::settled(self.draft.day) };
+            // Its width breaks the thought's lines; then the face knows how many there are.
+            self.note.place(self.laid.note, self.scale);
+            self.laid = self.face().lay();
+            self.note.place(self.laid.note, self.scale);
+            let (w, h) = (self.px(W), self.px(tall));
+            let (x, y) = if offscreen {
+                glass::offscreen_origin()
+            } else {
+                // Centred as it opens, and never so low that it could grow past the screen's edge.
+                let opens = self.playing().map_or(self.laid.height, |g| g.size().1);
+                let centred = m.work.top + (m.work.bottom - m.work.top - self.px(opens)) / 2;
+                (m.work.left + (m.work.right - m.work.left - w) / 2, centred.min(m.work.bottom - h - self.px(MARGIN)).max(m.work.top))
+            };
+            let fg = unsafe { GetForegroundWindow() };
+            self.prev = if fg.is_invalid() || app::is_ours(fg) { HWND::default() } else { fg };
+            // Blur the monitor before anything of ours is on it.
+            self.veil = if offscreen { None } else { Veil::over(&m, glass::JOURNAL_VEIL) };
+            self.light = Some(pane::light(Pane::Evening, W, self.scale, self.panel.hwnd, Clock::at(core::now()), self.sky()));
+            self.panel.enter(Family::Dusk);
             unsafe {
-                SendMessageW(self.note, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
-                if !old.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(old.0));
-                }
+                let flags = SWP_SHOWWINDOW | if offscreen { SWP_NOACTIVATE } else { SET_WINDOW_POS_FLAGS(0) };
+                let _ = SetWindowPos(self.panel.hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
             }
+            self.showing = true;
+            self.beat.start(self.panel.hwnd);
+            self.note.caret_to_end();
+            self.changed();
         }
-        self.h = self.face().scene.h;
-        let (w, h) = (self.px(W), self.px(self.h));
-        let (x, y) = if offscreen {
-            glass::offscreen_origin()
-        } else {
-            (m.work.left + (m.work.right - m.work.left - w) / 2, m.work.top + ((m.work.bottom - m.work.top - h) / 2).max(0))
-        };
-        self.origin = POINT { x, y };
-        self.work = if offscreen { RECT { left: x, top: y, right: x + w, bottom: y + self.px(900.0) } } else { m.work };
-        let fg = unsafe { GetForegroundWindow() };
-        self.prev = if fg.is_invalid() || app::is_ours(fg) { HWND::default() } else { fg };
-        // Blur the monitor before anything of ours is on it; the panel shows its part of the same copy. A check
-        // copy has no monitor under it: there the copy is what the note and any game cover, with the glass's margin.
-        let panel = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        let reach = self.reach(panel);
-        let (bx, by, bw, bh) = if offscreen {
-            let r = glass::with_liquid_margin(reach, m.scale);
-            (r.left, r.top, r.right - r.left, r.bottom - r.top)
-        } else {
-            (m.full.left, m.full.top, m.full.right - m.full.left, m.full.bottom - m.full.top)
-        };
-        let t = std::time::Instant::now();
-        let backdrop = glass::screen_copy(bx, by, bw, bh).map(|p| glass::blurred_keeping(&p, bx, by, m.scale, glass::DIM, panel));
-        glass::perf("journal_backdrop", t);
-        let liquid = glass::liquid_wanted();
-        let veil = backdrop.as_ref().filter(|_| !offscreen || liquid).map(|b| b.full_size(bw as usize, bh as usize, BACKDROP_WASH));
-        if !offscreen && let Some(px) = &veil {
-            self.veil = show_veil(m.full, px);
-        }
-        // Liquid Glass: the panel refracts the dimmed blur it sits on, as the Mac's glass does.
-        self.panel.backdrop = match veil.filter(|_| liquid) {
-            Some(px) => glass::liquid_over(&shell::Pixels { w: bw as u32, h: bh as u32, data: px }, bx, by, reach, m.scale),
-            None => backdrop,
-        };
-        self.panel.rest = Some(POINT { x, y });
-        self.place();
-        unsafe {
-            let end = GetWindowTextLengthW(self.note).max(0) as usize;
-            SendMessageW(self.note, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
-            SendMessageW(self.note, EM_SCROLLCARET, None, None);
-        }
-        self.freeze_note();
-        self.panel.enter(crate::motion::Family::Bloom);
-        unsafe {
-            let flags = SWP_SHOWWINDOW | if offscreen { SWP_NOACTIVATE } else { SET_WINDOW_POS_FLAGS(0) };
-            let _ = SetWindowPos(self.panel.hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
-        }
-        self.showing = true;
-        self.place();
-        unsafe {
-            // An offscreen check copy never takes the keyboard.
-            if !offscreen {
-                glass::bring_to_front(self.panel.hwnd);
-                let _ = SetFocus(Some(self.note));
-            }
-            if self.mode == Mode::Due {
-                let every = schedule().nag.num_milliseconds().clamp(60_000, u32::MAX as i64) as u32;
-                let _ = SetTimer(Some(self.panel.hwnd), NAG_TIMER, every, None);
+        // An offscreen check copy never takes the keyboard.
+        if !offscreen {
+            glass::bring_to_front(self.panel.hwnd);
+            unsafe {
+                let _ = SetFocus(Some(if self.role.is_some() { self.panel.hwnd } else { self.note.hwnd }));
             }
         }
         self.focus = None;
+        self.nag_while_due();
         self.paint();
     }
 
@@ -908,18 +531,17 @@ impl Ui {
         if !self.showing {
             return;
         }
-        if !self.note_clipped {
-            self.freeze_note();
-        }
         self.showing = false;
-        // A drill on screen stops its clock and fades out as it is.
+        // A game on screen stops its clock and fades out as it is.
         if let Some(g) = &mut self.game {
             g.pause();
         }
+        self.note.pointer_up();
+        self.beat.stop(self.panel.hwnd);
         unsafe {
-            let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
-            let _ = KillTimer(Some(self.panel.hwnd), NAG_TIMER);
-            let _ = KillTimer(Some(self.panel.hwnd), REFRONT_TIMER);
+            for timer in [NAG_TIMER, REFRONT_TIMER] {
+                let _ = KillTimer(Some(self.panel.hwnd), timer);
+            }
             if GetForegroundWindow() == self.panel.hwnd && IsWindow(Some(self.prev)).as_bool() {
                 let _ = SetForegroundWindow(self.prev);
             }
@@ -928,38 +550,14 @@ impl Ui {
         self.paint();
     }
 
-    /// The pointer's place in a game's own points (the panel's DIPs, less the zoom of a small screen).
-    fn game_point(&self, lparam: LPARAM) -> (f32, f32) {
-        let k = self.scale * self.zoom();
-        ((lparam.0 & 0xFFFF) as i16 as f32 / k, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / k)
-    }
-
-    /// Hand an input to the drill and do what comes of it.
+    /// Hand an input to the game and do what comes of it.
     fn game_input(&mut self, f: impl FnOnce(&mut Session) -> Outcome) {
         let Some(outcome) = self.game.as_mut().map(f) else { return };
         match outcome {
             Outcome::None => {}
-            Outcome::Redraw => self.paint(),
-            // Another page, perhaps of another height.
-            Outcome::Resize => self.place(),
-            Outcome::Back | Outcome::Dismiss if self.role == Some(Role::Flow) => app::on_main(drill_over),
-            Outcome::Back => self.close_game(),
-            Outcome::Dismiss => app::on_main(escape),
-        }
-        self.pace_game();
-    }
-
-    /// Set the game's clock to what the game needs now: the frame pace while a card glides, else ten a second.
-    fn pace_game(&mut self) {
-        if !(self.showing && self.role.is_some()) {
-            return;
-        }
-        let fast = self.game.as_ref().is_some_and(Session::animating);
-        if fast != self.game_fast {
-            self.game_fast = fast;
-            unsafe {
-                SetTimer(Some(self.panel.hwnd), GAME_TIMER, if fast { GAME_FRAME_MS } else { GAME_TICK_MS }, None);
-            }
+            Outcome::Redraw => self.changed(),
+            Outcome::Leave if self.role == Some(Role::Flow) => app::on_main(game_over),
+            Outcome::Leave => self.close_game(),
         }
     }
 
@@ -971,11 +569,11 @@ impl Ui {
         }
     }
 
-    /// Messages while a game shows. None: the note's own handling applies (painting, focus, the nag timers).
+    /// Messages while a game shows. None: the prompt's own handling applies (painting, focus, the timers).
     fn handle_game(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_LBUTTONDOWN => {
-                let (x, y) = self.game_point(lparam);
+                let (x, y) = self.point(lparam);
                 unsafe {
                     SetCapture(self.panel.hwnd);
                 }
@@ -983,22 +581,22 @@ impl Ui {
             }
             WM_MOUSEMOVE => {
                 self.track_leave();
-                let (x, y) = self.game_point(lparam);
+                let (x, y) = self.point(lparam);
                 self.game_input(|g| g.pointer_move(x, y));
             }
             WM_LBUTTONUP => {
-                let (x, y) = self.game_point(lparam);
+                let (x, y) = self.point(lparam);
                 unsafe {
                     let _ = ReleaseCapture();
                 }
                 self.game_input(|g| g.pointer_up(x, y));
             }
+            WM_CAPTURECHANGED => self.game_input(Session::pointer_lost),
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 self.game_input(Session::pointer_leave);
             }
             WM_KEYDOWN => {
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let key = match VIRTUAL_KEY(wparam.0 as u16) {
                     VK_RETURN => Some(GameKey::Enter),
                     VK_BACK => Some(GameKey::Backspace),
@@ -1011,61 +609,125 @@ impl Ui {
                     _ => None,
                 };
                 if let Some(key) = key {
-                    self.game_input(|g| g.key(key, shift));
+                    self.game_input(|g| g.key(key));
                 }
             }
             // Letters, figures and signs; the keys above already came as WM_KEYDOWN.
             WM_CHAR => {
                 if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control() && *c != ' ') {
-                    self.game_input(|g| g.key(GameKey::Char(c), false));
+                    self.game_input(|g| g.key(GameKey::Char(c)));
                 }
             }
-            WM_TIMER if wparam.0 == GAME_TIMER => {
-                let ms = self.game_clock.elapsed().as_millis().min(1000) as u32;
-                self.game_clock = Instant::now();
-                if self.showing && self.game.as_mut().is_some_and(|g| g.tick(ms)) {
-                    self.paint();
-                }
-                self.pace_game();
-            }
-            WM_RBUTTONUP => {}
+            WM_RBUTTONUP | WM_CONTEXTMENU => {}
             _ => return None,
         }
         Some(LRESULT(0))
     }
 
-    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        if self.role.is_some() && let Some(done) = self.handle_game(msg, wparam, lparam) {
-            return Some(done);
-        }
-        let point = |l: LPARAM, scale: f32| ((l.0 & 0xFFFF) as i16 as f32 / scale, ((l.0 >> 16) & 0xFFFF) as i16 as f32 / scale);
+    /// The pointer on the journal's face: the thought's text, or what lights up and can be pressed.
+    fn handle_pointer(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let (x, y) = self.point(lparam);
         match msg {
-            WM_PAINT => {
-                self.paint();
-                Some(LRESULT(0))
+            WM_LBUTTONDOWN => {
+                if self.note.covers(self.laid.note, x, y) {
+                    unsafe {
+                        SetCapture(self.panel.hwnd);
+                    }
+                    self.set_focus(None);
+                    self.note.pointer_down(self.laid.note, x, y, wparam.0 & 4 != 0);
+                    self.note_changed();
+                }
             }
-            // Over the face: what is under the pointer lights up.
             WM_MOUSEMOVE => {
                 self.track_leave();
-                let (x, y) = point(lparam, self.scale);
-                let over = self.last_scene.action_at(x, y);
+                if self.note.pointer_move(self.laid.note, x, y) {
+                    self.note_changed();
+                    return Some(LRESULT(0));
+                }
+                let over = self.laid.scene.action_at(x, y);
                 if over != self.hover {
                     self.hover = over;
                     self.paint();
                 }
-                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                if self.note.pointer_up() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                } else if let Some(run) = self.laid.scene.action_at(x, y).and_then(|a| self.press(a)) {
+                    app::on_main(run);
+                }
+            }
+            // Alt+Tab in the middle of a drag: it ends there.
+            WM_CAPTURECHANGED => {
+                self.note.pointer_up();
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 if self.hover.take().is_some() {
                     self.paint();
                 }
+            }
+            WM_MOUSEWHEEL => {
+                self.note.wheel((wparam.0 >> 16) as i16 as i32);
+                self.paint();
+            }
+            // Over the thought the pointer is a text cursor.
+            WM_SETCURSOR => {
+                let mut p = glass::cursor();
+                let _ = unsafe { ScreenToClient(self.panel.hwnd, &mut p) };
+                if !self.note.covers(self.laid.note, p.x as f32 / self.scale, p.y as f32 / self.scale) {
+                    return None;
+                }
+                unsafe {
+                    SetCursor(LoadCursorW(None, IDC_IBEAM).ok());
+                }
+                return Some(LRESULT(1));
+            }
+            // On the thought the field's own menu (Undo, Cut, Copy, Paste); elsewhere the evening's.
+            WM_CONTEXTMENU => {
+                let at = if lparam.0 == -1 {
+                    let mut p = POINT { x: self.px(self.laid.note.0), y: self.px(self.laid.note.1) };
+                    let _ = unsafe { ClientToScreen(self.panel.hwnd, &mut p) };
+                    p
+                } else {
+                    POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 }
+                };
+                let mut p = at;
+                let _ = unsafe { ScreenToClient(self.panel.hwnd, &mut p) };
+                if lparam.0 != -1 && self.note.covers(self.laid.note, p.x as f32 / self.scale, p.y as f32 / self.scale) {
+                    self.set_focus(None);
+                    let note = self.note.hwnd.0 as isize;
+                    app::on_main(move || unsafe {
+                        SendMessageW(HWND(note as _), WM_CONTEXTMENU, Some(WPARAM(note as usize)), Some(lparam));
+                    });
+                } else {
+                    app::on_main(move || menu(at));
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let done = if self.role.is_some() { self.handle_game(msg, wparam, lparam) } else { self.handle_pointer(msg, wparam, lparam) };
+        if done.is_some() {
+            return done;
+        }
+        match msg {
+            // While something moves, every picture asks for the next: the screen's own pace.
+            WM_PAINT => {
+                if self.beat.running() { self.step() } else { self.paint() }
                 Some(LRESULT(0))
             }
-            WM_TIMER if wparam.0 == GAME_TIMER => {
-                unsafe {
-                    let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
-                }
+            WM_TIMER if wparam.0 == BEAT_TIMER => {
+                self.step();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == CARET_TIMER => {
+                self.paint();
                 Some(LRESULT(0))
             }
             WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
@@ -1073,9 +735,9 @@ impl Ui {
                 Some(LRESULT(0))
             }
             WM_SETFOCUS => {
-                // Activated with the note as the last focus: give it back (never while a drill hides it).
+                // Activated with the note as the last focus: give it back (never while a game hides it).
                 if self.focus.is_none() && self.role.is_none() {
-                    let note = self.note.0 as isize;
+                    let note = self.note.hwnd.0 as isize;
                     app::on_main(move || unsafe {
                         let _ = SetFocus(Some(HWND(note as _)));
                     });
@@ -1105,13 +767,6 @@ impl Ui {
                 Some(LRESULT(0))
             }
             WM_CHAR => Some(LRESULT(0)),
-            WM_LBUTTONUP => {
-                let (x, y) = point(lparam, self.scale);
-                if let Some(run) = self.last_scene.action_at(x, y).and_then(|a| self.press(a)) {
-                    app::on_main(run);
-                }
-                Some(LRESULT(0))
-            }
             WM_TIMER if wparam.0 == NAG_TIMER => {
                 app::on_main(bring_front);
                 Some(LRESULT(0))
@@ -1135,62 +790,67 @@ impl Ui {
     }
 }
 
-/// More: Year view, Edit habits (the settings file) and the drills, standing on the button (so it is there for the
-/// keyboard too, wherever the pointer is).
-fn more_menu() {
-    let found = with(|u| {
-        let hit = u.face().scene.hit_of(Action::Note(Press::More)).filter(|_| u.showing)?;
-        let mut at = POINT { x: u.px(hit.x), y: u.px(hit.y - 4.0) };
-        let _ = unsafe { ClientToScreen(u.panel.hwnd, &mut at) };
-        Some((u.panel.hwnd, todays_drill(u.date), at))
-    });
-    let Some((panel, drill, pt)) = found.flatten() else { return };
+/// The evening's menu, where the pointer is (or from the menu key): Year view, Edit habits (the settings file) and the
+/// games.
+fn menu(at: POINT) {
+    let Some(panel) = with(|u| (u.showing && u.role.is_none()).then_some(u.panel.hwnd)).flatten() else { return };
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(m, MF_STRING, MORE_YEAR as usize, w!("Year view"));
-        let _ = AppendMenuW(m, MF_STRING, MORE_HABITS as usize, w!("Edit habits\u{2026}"));
-        let _ = AppendMenuW(m, MF_STRING, MORE_DRILL as usize, &HSTRING::from(format!("Today's drill: {}", evening::title(drill))));
-        let _ = AppendMenuW(m, MF_STRING, MORE_ALL as usize, w!("All drills"));
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN, pt.x, pt.y, None, panel, None);
+        let _ = AppendMenuW(m, MF_STRING, MENU_YEAR as usize, w!("Year view"));
+        let _ = AppendMenuW(m, MF_STRING, MENU_HABITS as usize, w!("Edit habits\u{2026}"));
+        for (i, place) in Place::ALL.iter().enumerate() {
+            let _ = AppendMenuW(m, MF_STRING, MENU_GAMES as usize + i, &HSTRING::from(place.title()));
+        }
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY, at.x, at.y, None, panel, None);
         let _ = DestroyMenu(m);
         cmd.0 as u32
     };
     match cmd {
-        // Year view and Edit habits put the prompt away first (as its dismiss button does).
-        MORE_YEAR => {
+        // Year view and Edit habits put the prompt away first (as its left cell does).
+        MENU_YEAR => {
             escape();
             crate::year::show();
         }
-        MORE_HABITS => {
+        MENU_HABITS => {
             escape();
             app::open_settings();
         }
-        MORE_DRILL => {
-            with(|u| u.open_game(todays_drill(u.date), Role::Browse));
-        }
-        MORE_ALL => {
-            with(|u| u.open_game(Place::Drills, Role::Browse));
+        i if i >= MENU_GAMES => {
+            if let Some(place) = Place::ALL.get((i - MENU_GAMES) as usize) {
+                with(|u| u.open_game(*place, Role::Browse));
+            }
         }
         _ => {}
     }
 }
 
-/// Window messages for the prompt, its note and the blur behind it.
+/// Window messages for the prompt and the blur behind it.
 pub fn message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    // The note asks for its colours while it paints, which can happen in the middle of our own calls.
-    if msg == WM_CTLCOLOREDIT {
-        let dc = HDC(wparam.0 as _);
-        unsafe {
-            SetTextColor(dc, colorref(dark::TEXT));
-            SetBkColor(dc, COLORREF(0));
-            return Some(LRESULT(GetStockObject(BLACK_BRUSH).0 as isize));
-        }
-    }
     with(|u| u.handle(msg, wparam, lparam)).flatten()
 }
 
-fn tab(back: bool) {
-    with(|u| u.tab(back));
+/// A key in the thought's field that is the prompt's: Tab, Esc, Ctrl+Enter.
+pub fn note_key(vk: VIRTUAL_KEY, shift: bool) {
+    match vk {
+        VK_TAB => {
+            with(|u| u.tab(shift));
+        }
+        VK_ESCAPE => escape(),
+        _ => save(),
+    }
+}
+
+/// The field took or lost the keyboard, or its caret moved.
+pub fn note_moved() {
+    with(|u| {
+        if u.role.is_none() && u.showing {
+            if u.note.focused() {
+                u.focus = None;
+            }
+            u.note.awake();
+            u.paint();
+        }
+    });
 }
 
 /// Dynamic deadline in ms until the journal next needs checking, or `None` when disabled (0 wakeups/hr).
@@ -1247,15 +907,15 @@ fn open(mode: Mode) {
         }
     }
     let day = core::day(core::now());
-    let first = flow().first(todays_drill(day), drill_done(day));
+    let first = flow().first(tonights_game(day), game_done(day));
     with(|u| {
         if !u.showing {
             u.prepare(mode);
         }
-        u.present();
-        if let Step::Drill(place) = first {
+        if let Step::Game(place) = first {
             u.open_game(place, Role::Flow);
         }
+        u.present();
     });
 }
 
@@ -1263,9 +923,9 @@ fn bring_front() {
     if crate::breaks::on_screen() || crate::sleep::showing() {
         return;
     }
-    let Some((panel, veil, note, focus)) = with(|u| u.showing.then_some((u.panel.hwnd, u.veil, u.note, u.focus.is_none() && u.role.is_none()))).flatten() else { return };
+    let Some((panel, veil, note, focus)) = with(|u| u.showing.then(|| (u.panel.hwnd, u.veil.as_ref().map(Veil::hwnd), u.note.hwnd, u.focus.is_none() && u.role.is_none()))).flatten() else { return };
     unsafe {
-        if !veil.is_invalid() {
+        if let Some(veil) = veil {
             let _ = SetWindowPos(veil, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         let _ = SetWindowPos(panel, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1278,12 +938,12 @@ fn bring_front() {
     }
 }
 
-/// Esc and the dismiss text: snooze when due, close until the hour when early, cancel an edit. On a drill that is
-/// a step of the evening, it skips the drill.
+/// Esc and the left cell: snooze when due, close until the hour when early, cancel an edit. On a game that is a step
+/// of the evening, it leaves the game.
 fn escape() {
     let Some((mode, role)) = with(|u| (u.showing && !u.saving).then_some((u.mode, u.role))).flatten() else { return };
     if role == Some(Role::Flow) {
-        return drill_over();
+        return game_over();
     }
     let (s, now) = (schedule(), core::now());
     SCHED.with(|x| {
@@ -1299,28 +959,28 @@ fn escape() {
     app::reschedule_breaks();
 }
 
-/// The evening's drill was played to its end or skipped: kept, so it is not dealt again today; then the journal
-/// when it follows, else the popup closes.
-fn drill_over() {
+/// The evening's game was played to its end or left: kept, so it is not dealt again today; then the journal when it
+/// follows, else the popup closes.
+fn game_over() {
     let Some((day, played)) = with(|u| (u.date, u.game.as_ref().is_some_and(Session::finished))) else { return };
     if let Err(e) = games::state::record_evening(&games_store(), day, played) {
-        eprintln!("livae: drill not recorded: {e}");
+        eprintln!("livae: game not recorded: {e}");
     }
-    match flow().after_drill() {
+    match flow().after_game() {
         Some(Step::Journal) => {
-            with(|u| u.close_game());
+            with(Ui::close_game);
         }
         _ => {
             if !flow().asks_journal() {
                 SCHED.with(|s| s.borrow_mut().tracker.saved());
             }
-            with(|u| u.dismiss());
+            with(Ui::dismiss);
         }
     }
 }
 
-/// Save on a background thread; on failure the form stays as typed and the day stays pending. Save is quiet
-/// (45%) until the entry is complete; a press then only beeps.
+/// Save on a background thread; on failure the form stays as typed and the day stays pending. Save is quiet until the
+/// entry is complete; a press then only beeps.
 fn save() {
     let keys = keys(&habits());
     let Some(entry) = with(|u| (u.showing && !u.saving && u.role.is_none()).then(|| u.entry())).flatten() else { return };
@@ -1336,7 +996,7 @@ fn save() {
     with(|u| {
         u.saving = true;
         u.error = None;
-        u.place();
+        u.changed();
     });
     std::thread::spawn(move || {
         let result = core::save(&path, &entry, snoozes, now).map_err(|e| format!("{}: {e}", path.display()));
@@ -1353,21 +1013,22 @@ fn saved(result: Result<(), String>) {
                 s.done.clear();
             });
             let day = core::day(core::now());
-            let next = flow().after_journal(todays_drill(day), drill_done(day));
+            let next = flow().after_journal(tonights_game(day), game_done(day));
             let centre = with(|u| {
                 u.saving = false;
                 u.draft.forget();
                 // The evening is written: what follows never snoozes or nags.
                 u.mode = Mode::Edit;
                 u.nag_while_due();
-                if let Some(Step::Drill(place)) = next {
+                if let Some(Step::Game(place)) = next {
                     u.open_game(place, Role::Flow);
                     return None;
                 }
-                let mut r = RECT::default();
-                let _ = unsafe { GetWindowRect(u.panel.hwnd, &mut r) };
+                // The middle of the panel, not of its window.
+                let mut at = POINT { x: u.px(W / 2.0), y: u.px(u.laid.scene.h / 2.0) };
+                let _ = unsafe { ClientToScreen(u.panel.hwnd, &mut at) };
                 u.dismiss();
-                Some(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 })
+                Some(at)
             })
             .flatten();
             if let Some(c) = centre {
@@ -1384,7 +1045,7 @@ fn saved(result: Result<(), String>) {
             with(|u| {
                 u.saving = false;
                 u.error = Some(e);
-                u.place();
+                u.changed();
             });
         }
     }
@@ -1432,7 +1093,7 @@ pub fn show_test(fixture: Option<PathBuf>) {
     show();
 }
 
-/// `--game <id>` with `--journal`: the test popup opens straight on that page, as from More.
+/// `--game <id>` with `--journal`: the test popup opens straight on that game, as from the menu.
 pub fn show_game_test(place: Place) {
     with(|u| {
         if u.showing {
@@ -1487,11 +1148,17 @@ pub fn status_line() -> String {
     SCHED.with(|s| s.borrow().tracker.status(&schedule(), now, done))
 }
 
+/// `--dump` waits for this: everything has arrived.
+pub fn settled() -> bool {
+    with(|u| !u.beat.running() && u.light.as_ref().is_some_and(Window::at_rest)).unwrap_or(false)
+}
+
 /// `--dump`: what the prompt shows, top to bottom, and where its windows are.
 pub fn dump() -> String {
     let path = file();
     let status = status_line();
     with(|u| {
+        u.paint();
         let mut s = String::new();
         let rect = |h: HWND| {
             if h.is_invalid() || !unsafe { IsWindowVisible(h) }.as_bool() {
@@ -1505,26 +1172,24 @@ pub fn dump() -> String {
         let _ = writeln!(s, "panel journal");
         let _ = writeln!(s, "file {}", path.display());
         let _ = writeln!(s, "mode {:?}", u.mode);
-        let _ = writeln!(s, "evening {:?} drill {}", flow(), todays_drill(u.date).id());
+        let _ = writeln!(s, "evening {:?} game {}", flow(), tonights_game(u.date).id());
         let _ = writeln!(s, "window {}", rect(u.panel.hwnd));
-        let _ = writeln!(s, "note-box {}", rect(u.note));
-        let _ = writeln!(s, "veil {}", rect(u.veil));
-        // The screen copy under the glass: it must hold the panel, and any drill's, with the glass's margin.
-        if let Some((x, y, w, h)) = u.panel.backdrop.as_ref().and_then(|b| b.area()) {
-            let _ = writeln!(s, "glass-copy {x} {y} {w} {h}");
-        }
+        let _ = writeln!(s, "note-box {:?}", u.laid.note);
+        let _ = writeln!(s, "note-lines {}", u.note.lines());
+        let _ = writeln!(s, "veil {}", u.veil.as_ref().map_or("none".into(), |v| rect(v.hwnd())));
+        let _ = writeln!(s, "light {}", u.light.as_ref().map_or("none".into(), Window::describe));
         let _ = writeln!(s, "scale {}", u.scale);
         let _ = writeln!(s, "date {}", core::date_label(u.date));
         let ratings: Vec<String> = DAY_LABELS.iter().enumerate().map(|(i, l)| if u.draft.day == Some(i) { format!("[{l}]") } else { l.to_string() }).collect();
         let _ = writeln!(s, "ratings {}", ratings.join(" "));
-        if let Some(g) = u.game.as_ref().filter(|_| u.role.is_some()) {
+        if let Some(g) = u.playing() {
             let (w, h) = g.size();
-            let _ = writeln!(s, "view game {} {w}x{h} zoom {} {:?}", g.place().id(), u.zoom(), u.role);
+            let _ = writeln!(s, "view game {} {w}x{h} {:?}", g.place().id(), u.role);
             for text in g.scene().texts() {
                 let _ = writeln!(s, "game-text {text}");
             }
         } else {
-            let _ = writeln!(s, "view note");
+            let _ = writeln!(s, "view note {}x{}", W, u.laid.scene.h);
         }
         if entry.note.is_empty() {
             let _ = writeln!(s, "note (placeholder) {}", face::PLACEHOLDER);
@@ -1541,7 +1206,7 @@ pub fn dump() -> String {
             let _ = writeln!(s, "habit {}\t{answer}", h.label);
         }
         let _ = writeln!(s, "dismiss {}", u.dismiss_title());
-        let state = if u.saving { "saving" } else if entry.is_complete(&keys(&habits())) { "ready" } else { "45%" };
+        let state = if u.saving { "saving" } else if entry.is_complete(&keys(&habits())) { "ready" } else { "quiet" };
         let _ = writeln!(s, "save {state}");
         let _ = writeln!(s, "error {}", u.error.as_deref().map_or("-".to_string(), |e| format!("{} ({e})", face::ERROR_TEXT)));
         let _ = writeln!(s, "keyboard {:?}", u.focus);

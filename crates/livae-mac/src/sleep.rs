@@ -1,5 +1,6 @@
-//! Late-evening Sleep Nudge on macOS: a calm obsidian Liquid Glass panel over a soft click-through nocturnal veil,
-//! drawn from `livae_core::sleep::Face` via `crate::games::Canvas` so macOS and Windows share identical visual craft.
+//! The late-evening sleep nudge on macOS: the time by the night's own light, "Time for sleep" and Snooze on a pure black
+//! panel (`crate::pane::Stage`) over the dimmed, blurred screen, laid out once in `livae_core::sleep::Face`, so macOS
+//! and Windows show the same.
 //!
 //! Zero idle polling: when disabled, no timer exists; when enabled, a single one-shot deadline `NSTimer` sleeps until
 //! `after` (bedtime) or the next `every_min` snooze deadline (capped at 1 h for DST safety), plus wake notifications.
@@ -8,30 +9,21 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use livae_core::games::view::Action;
+use livae_core::games::view::{Action, Clock, SETTLED_MS};
 use livae_core::sleep::{self as core, Face, Press, SleepSchedule, SleepTracker, TimeDelta, H, W};
-use livae_core::tokens;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSFloatingWindowLevel, NSPanel, NSResponder, NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidWakeNotification,
+    NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags, NSPanel, NSResponder, NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSTimer};
 
 use crate::config;
-use crate::games::{Canvas, Pointer};
-use crate::glass::Glass;
+use crate::games::Pointer;
+use crate::pane::{panel_like, rect, screen_frames, veil, Stage};
 use crate::ui;
-
-const BACKDROP_WASH: f64 = 0.72;
-
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-}
 
 fn same_window(a: &NSWindow, b: &NSWindow) -> bool {
     std::ptr::eq(a as *const NSWindow, b as *const NSWindow)
@@ -75,8 +67,10 @@ define_class!(
 struct Ui {
     backdrop: Retained<NSPanel>,
     window: Retained<SleepPanel>,
-    glass: Glass,
-    canvas: Retained<Canvas>,
+    /// The black panel: its light, and the canvas its lines are drawn on.
+    stage: Stage,
+    /// How long the panel has shown, in ms: its lines arrive.
+    since: Cell<u32>,
     hover: Cell<Option<Action>>,
     focus: Cell<Option<Action>>,
     showing: Cell<bool>,
@@ -118,63 +112,9 @@ fn changed() {
     }
 }
 
-fn screen_frames(mtm: MainThreadMarker) -> (NSRect, NSRect) {
-    let p = NSEvent::mouseLocation();
-    let screens = NSScreen::screens(mtm);
-    let screen = screens.iter().find(|s| {
-        let f = s.frame();
-        p.x >= f.origin.x && p.x <= f.origin.x + f.size.width && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height
-    });
-    let fallback = rect(0.0, 0.0, W as f64, H as f64);
-    let (frame, visible) = screen.or_else(|| NSScreen::mainScreen(mtm)).map(|s| (s.frame(), s.visibleFrame())).unwrap_or((fallback, fallback));
-    if crate::app::offscreen() {
-        let away = NSRect::new(NSPoint::new(ui::OFFSCREEN, ui::OFFSCREEN), frame.size);
-        (away, away)
-    } else {
-        (frame, visible)
-    }
-}
-
-fn panel_like(window: &NSWindow) {
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setHasShadow(false);
-    window.setLevel(NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary | NSWindowCollectionBehavior::Stationary,
-    );
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-}
-
 fn build(mtm: MainThreadMarker) -> Ui {
-    let fill = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
     let start = rect(0.0, 0.0, W as f64, H as f64);
-
-    let backdrop = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        start,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel_like(&backdrop);
-    backdrop.setIgnoresMouseEvents(true);
-    backdrop.setHidesOnDeactivate(false);
-    let blur = objc2_app_kit::NSVisualEffectView::new(mtm);
-    blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
-    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    blur.setState(NSVisualEffectState::Active);
-    let wash = NSView::initWithFrame(NSView::alloc(mtm), start);
-    wash.setAutoresizingMask(fill);
-    wash.setWantsLayer(true);
-    if let Some(l) = wash.layer() {
-        l.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, BACKDROP_WASH).CGColor()));
-    }
-    backdrop.setContentView(Some(&blur));
-    wash.setFrame(blur.bounds());
-    blur.addSubview(&wash);
-
+    let backdrop = veil(mtm);
     let this = SleepPanel::alloc(mtm).set_ivars(());
     let window: Retained<SleepPanel> = unsafe {
         msg_send![super(this), initWithContentRect: start,
@@ -184,18 +124,10 @@ fn build(mtm: MainThreadMarker) -> Ui {
     panel_like(&window);
     window.setHidesOnDeactivate(false);
     window.setIgnoresMouseEvents(false);
-    let glass = Glass::new(mtm, tokens::radius::PANEL, config::get().glass.max(0.90));
-    glass.content.setWantsLayer(true);
-    if let Some(layer) = glass.content.layer() {
-        layer.setCornerRadius(tokens::radius::PANEL);
-        layer.setMasksToBounds(true);
-    }
-    window.setContentView(Some(&glass.root));
-
-    let canvas = Canvas::new(mtm, on_pointer, true);
-    canvas.setAutoresizingMask(fill);
-    glass.content.addSubview(&canvas);
-    canvas.setFrame(glass.content.bounds());
+    let stage = Stage::new(mtm, W, on_pointer, true, || {
+        with_ui(Ui::step);
+    });
+    window.setContentView(Some(&stage.root));
 
     let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
@@ -206,8 +138,8 @@ fn build(mtm: MainThreadMarker) -> Ui {
     Ui {
         backdrop,
         window,
-        glass,
-        canvas,
+        stage,
+        since: Cell::new(0),
         hover: Cell::new(None),
         focus: Cell::new(None),
         showing: Cell::new(false),
@@ -225,18 +157,26 @@ impl Ui {
     }
 
     fn face(&self) -> Face {
-        let s = schedule();
-        let now = self.current_now();
-        let nudges = SCHED.with(|x| x.borrow().tracker.nudges_tonight(now));
-        let mut f = Face::new(&s, now, nudges);
-        f.hover = self.hover.get();
-        f.focus = self.focus.get();
+        let mut f = Face::new(&schedule(), self.current_now());
+        (f.hover, f.focus, f.since) = (self.hover.get(), self.focus.get(), self.since.get());
         f
     }
 
     fn refresh(&self) {
-        self.canvas.setFrame(rect(0.0, 0.0, W as f64, H as f64));
-        self.canvas.show(self.face().lay());
+        self.stage.show(&self.window, self.face().lay());
+    }
+
+    /// One frame of the light and of the lines that still arrive.
+    fn step(&self) {
+        let (ms, moves) = self.stage.step();
+        if ms == 0 {
+            return;
+        }
+        self.since.set((self.since.get() + ms).min(SETTLED_MS));
+        if !moves && self.since.get() >= SETTLED_MS {
+            self.stage.stop();
+        }
+        self.refresh();
     }
 
     fn present(&self, mtm: MainThreadMarker) {
@@ -250,11 +190,19 @@ impl Ui {
         self.shown_night.set(tracks_real.then(|| core::night_day(real_now)));
         self.hover.set(None);
         self.focus.set(None);
-        self.refresh();
         let was = crate::motion::shown(&self.window);
-        let x = visible.origin.x + ((visible.size.width - W as f64) / 2.0).round();
-        let y = visible.origin.y + ((visible.size.height - H as f64) / 2.0).round();
-        self.window.setFrame_display(rect(x, y, W as f64, H as f64), true);
+        if !was {
+            self.since.set(if crate::motion::reduce() { SETTLED_MS } else { 0 });
+            self.stage.place(&self.window, visible, H, H);
+            let scale = self.window.screen().map_or(self.window.backingScaleFactor(), |s| s.backingScaleFactor());
+            self.stage.light_up(livae_light::Pane::Nudge, scale, Clock::at(self.current_now()), self.face().sky(), || {
+                dispatch2::DispatchQueue::main().exec_async(|| {
+                    with_ui(|u| u.stage.picture());
+                });
+            });
+            self.stage.start();
+        }
+        self.refresh();
         self.backdrop.orderFrontRegardless();
         ui::test_backdrop(&self.backdrop);
         if crate::app::offscreen() {
@@ -264,9 +212,10 @@ impl Ui {
         }
         if !was {
             crate::motion::show_passthrough(&self.backdrop, crate::motion::Kind::Fade);
-            crate::motion::show(&self.window, crate::motion::Kind::Bloom);
+            // The black fades in where it stands; what is on it arrives by itself.
+            crate::motion::show(&self.window, crate::motion::Kind::Fade);
         }
-        let view: &NSResponder = &self.canvas;
+        let view: &NSResponder = &self.stage.canvas;
         self.window.makeFirstResponder(Some(view));
         self.start_clock();
     }
@@ -311,8 +260,15 @@ impl Ui {
         if let Some(t) = self.clock_timer.borrow_mut().take() {
             t.invalidate();
         }
+        self.stage.stop();
         self.backdrop.removeChildWindow(&self.window);
-        crate::motion::hide(&self.window, crate::motion::Kind::Bloom);
+        crate::motion::hide_then(&self.window, crate::motion::Kind::Bloom, || {
+            with_ui(|u| {
+                if !u.showing.get() {
+                    u.stage.light_off();
+                }
+            });
+        });
         crate::motion::hide(&self.backdrop, crate::motion::Kind::Fade);
     }
 }
@@ -321,20 +277,21 @@ fn on_pointer(p: Pointer) {
     let mut act = None;
     with_ui(|u| match p {
         Pointer::Move(x, y) | Pointer::Down(x, y) => {
-            let over = u.canvas.action_at(x, y);
+            let over = u.stage.canvas.action_at(x, y);
             if over != u.hover.get() {
                 u.hover.set(over);
                 u.refresh();
             }
         }
         Pointer::Up(x, y) => {
-            act = u.canvas.action_at(x, y);
+            act = u.stage.canvas.action_at(x, y);
         }
         Pointer::Leave => {
             if u.hover.take().is_some() {
                 u.refresh();
             }
         }
+        Pointer::Menu(..) => {}
         Pointer::Focus => u.refresh(),
     });
     if matches!(act, Some(Action::Sleep(Press::Snooze))) {
@@ -541,10 +498,6 @@ pub fn dismiss_tonight() {
     });
     reschedule();
     changed();
-}
-
-pub fn set_glass(darkness: f64) {
-    with_ui(|u| u.glass.set_darkness(darkness.max(0.90)));
 }
 
 pub fn on_change(f: fn()) {

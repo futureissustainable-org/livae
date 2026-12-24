@@ -1,4 +1,4 @@
-//! The day's dice: a small generator seeded from the date, so the Mac and the PC deal the same puzzles without ever
+//! The day's dice: a small generator seeded from the date, so the Mac and the PC deal the same cards without ever
 //! asking a server. Nothing here depends on the machine, the build or the standard library's hasher.
 
 use chrono::NaiveDate;
@@ -12,7 +12,7 @@ impl Rng {
         Self(seed)
     }
 
-    /// The generator for `date` and one use of it ("digits", "lexis"…).
+    /// The generator for `date` and one use of it ("run", "board"…).
     pub fn for_day(date: NaiveDate, salt: &str) -> Self {
         Self(seed(&format!("{}/{salt}", date.format("%Y-%m-%d"))))
     }
@@ -31,10 +31,6 @@ impl Rng {
             return 0;
         }
         (((self.next_u64() >> 11) as u128 * n as u128) >> 53) as usize
-    }
-
-    pub fn chance(&mut self, one_in: usize) -> bool {
-        self.below(one_in) == 0
     }
 
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
@@ -105,7 +101,7 @@ mod tests {
         let (mut x, mut y) = (Rng::for_day(day(2026, 12, 1), "digits"), Rng::for_day(day(2026, 12, 1), "digits"));
         assert_eq!((0..8).map(|_| x.next_u64()).collect::<Vec<_>>(), (0..8).map(|_| y.next_u64()).collect::<Vec<_>>());
         assert_ne!(Rng::for_day(day(2026, 12, 1), "digits").next_u64(), Rng::for_day(day(2026, 12, 2), "digits").next_u64());
-        assert_ne!(Rng::for_day(day(2026, 12, 1), "digits").next_u64(), Rng::for_day(day(2026, 12, 1), "lexis").next_u64());
+        assert_ne!(Rng::for_day(day(2026, 12, 1), "run").next_u64(), Rng::for_day(day(2026, 12, 1), "board").next_u64());
     }
 
     #[test]
@@ -132,8 +128,8 @@ mod tests {
             assert!(today.iter().all(|i| seen.insert(*i)), "day {d} repeats");
         }
         assert_eq!(seen.len(), 60);
-        let dealt: std::collections::HashSet<usize> = (60..120).map(|n| deal(n, "flaw", 60)).collect();
-        assert_eq!((dealt.len(), deal(-1, "flaw", 60) < 60), (60, true));
+        let dealt: std::collections::HashSet<usize> = (60..120).map(|n| deal(n, "board", 60)).collect();
+        assert_eq!((dealt.len(), deal(-1, "board", 60) < 60), (60, true));
         // Dates before the start work the same way.
         assert_eq!(rotation(day(2025, 6, 1), "verdict", 60, 5).len(), 5);
         assert_eq!(day_index(day(2025, 12, 31)), -1);
