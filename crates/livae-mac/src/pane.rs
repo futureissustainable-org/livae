@@ -12,11 +12,11 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSFloatingWindowLevel, NSPanel,
-    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSScreen, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFData;
 use objc2_core_graphics::{kCGColorSpaceSRGB, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo};
-use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize};
+use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer};
 use objc2_quartz_core::CADisplayLink;
 
 use crate::games::{Canvas, Pointer};
@@ -91,9 +91,15 @@ pub fn veil(mtm: MainThreadMarker) -> Retained<NSPanel> {
     veil
 }
 
+/// The screen's own pace, or sixty a second for an offscreen test copy, which no screen shows.
+enum Pace {
+    Screen(Retained<CADisplayLink>),
+    Timer(Retained<NSTimer>),
+}
+
 struct BeatIvars {
     on: fn(),
-    link: RefCell<Option<Retained<CADisplayLink>>>,
+    pace: RefCell<Option<Pace>>,
 }
 
 define_class!(
@@ -144,6 +150,8 @@ impl Stage {
         root.setWantsLayer(true);
         body.setWantsLayer(true);
         lit.setWantsLayer(true);
+        // Its layer shows the light's pictures: AppKit draws nothing into it.
+        lit.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
         if let Some(l) = body.layer() {
             l.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
             l.setMasksToBounds(true);
@@ -152,7 +160,7 @@ impl Stage {
         body.addSubview(&lit);
         let canvas = Canvas::new(mtm, on_pointer, take_clicks);
         body.addSubview(&canvas);
-        let this = Beat::alloc(mtm).set_ivars(BeatIvars { on: on_beat, link: RefCell::new(None) });
+        let this = Beat::alloc(mtm).set_ivars(BeatIvars { on: on_beat, pace: RefCell::new(None) });
         let beat = unsafe { msg_send![super(this), init] };
         Self { root, body, lit, canvas, light: RefCell::new(None), beat, last: Cell::new(Instant::now()), w: w as f64, zoom: Cell::new(1.0) }
     }
@@ -185,8 +193,10 @@ impl Stage {
     }
 
     /// Show `scene`, the panel as high as it: `window` keeps its top edge.
-    pub fn show(&self, window: &NSWindow, scene: Scene) {
+    pub fn show(&self, window: &NSWindow, mut scene: Scene) {
         let h = (scene.h as f64 * self.zoom.get()).round();
+        // Whole points of the screen, also while the height glides: the letters keep still.
+        scene.h = (h / self.zoom.get()) as f32;
         let f = window.frame();
         if (f.size.height - h).abs() > 0.5 {
             window.setFrame_display(rect(f.origin.x, f.origin.y + f.size.height - h, f.size.width, h), false);
@@ -238,19 +248,26 @@ impl Stage {
 
     /// Something starts to move.
     pub fn start(&self) {
-        let mut link = self.beat.ivars().link.borrow_mut();
-        if link.is_none() {
-            self.last.set(Instant::now());
-            let target: &AnyObject = &self.beat;
-            let new = unsafe { self.root.displayLinkWithTarget_selector(target, sel!(beat:)) };
-            unsafe { new.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-            *link = Some(new);
+        let mut pace = self.beat.ivars().pace.borrow_mut();
+        if pace.is_some() {
+            return;
         }
+        self.last.set(Instant::now());
+        let (target, tick): (&AnyObject, _) = (&self.beat, sel!(beat:));
+        *pace = Some(if crate::app::offscreen() {
+            Pace::Timer(unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(1.0 / 60.0, target, tick, None, true) })
+        } else {
+            let link = unsafe { self.root.displayLinkWithTarget_selector(target, tick) };
+            unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+            Pace::Screen(link)
+        });
     }
 
     pub fn stop(&self) {
-        if let Some(link) = self.beat.ivars().link.borrow_mut().take() {
-            link.invalidate();
+        match self.beat.ivars().pace.borrow_mut().take() {
+            Some(Pace::Screen(link)) => link.invalidate(),
+            Some(Pace::Timer(timer)) => timer.invalidate(),
+            None => {}
         }
     }
 
