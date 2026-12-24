@@ -605,7 +605,7 @@ impl Session {
             // A press that hardly moves is a press, not a pull.
             if (x - from).abs() >= 4.0 || self.typed.is_none() && self.run.number != value {
                 self.typed = None;
-                self.run.number = self.pulled(value * ((x - from) as f64 / 200.0).exp());
+                self.run.number = Self::pulled(value * ((x - from) as f64 / 200.0).exp());
                 return Outcome::Redraw;
             }
             return Outcome::None;
@@ -650,7 +650,7 @@ impl Session {
         self.motion.finish(self.lay().h);
     }
 
-    fn written(&self, r: std::io::Result<()>) {
+    fn written(r: std::io::Result<()>) {
         if let Err(e) = r {
             eprintln!("livae: game result not saved: {e}");
         }
@@ -662,7 +662,7 @@ impl Session {
         if self.log.set(self.date, game, result)
             && let Some(path) = &self.store
         {
-            self.written(state::record(path, self.date, game, result));
+            Self::written(state::record(path, self.date, game, result));
         }
     }
 }

@@ -177,7 +177,7 @@ impl Session {
     }
 
     /// A number as it can stand: whole up to a thousand, two figures beyond it.
-    pub(super) fn pulled(&self, v: f64) -> f64 {
+    pub(super) fn pulled(v: f64) -> f64 {
         let v = v.clamp(1.0, 9_999_999.0);
         if v < 1000.0 {
             return v.round();
@@ -235,7 +235,7 @@ impl Session {
         self.cursor = 0;
         self.log.add(round.clone());
         if let Some(path) = &self.store {
-            self.written(state::record_round(path, self.date, round));
+            Self::written(state::record_round(path, self.date, round));
         }
         if let Some(result) = self.run.result() {
             self.finish(run::ID, &result);
@@ -302,19 +302,19 @@ impl Session {
     }
 
     /// Where the keyboard is.
-    pub(super) fn focus(&self) -> Option<Action> {
+    pub(super) fn focus(&self) -> Action {
         let answered = self.run.answer().is_some();
         match &self.stage {
-            Stage::Run if answered => Some(Action::Next),
+            Stage::Run if answered => Action::Next,
             Stage::Run => match self.run.card() {
-                Card::Halves(_) => Some(Action::Half(self.cursor.min(1))),
-                Card::Number(_) => Some(Action::Number),
-                _ => Some(Action::Say(self.cursor == 0)),
+                Card::Halves(_) => Action::Half(self.cursor.min(1)),
+                Card::Number(_) => Action::Number,
+                _ => Action::Say(self.cursor == 0),
             },
             // Over: Done, or on the left the board (another one).
-            Stage::End => Some(if self.cursor == 0 { Action::Leave } else { Action::Board }),
-            Stage::Board(b) if b.over() => Some(if self.cursor == 0 { Action::Leave } else { Action::Board }),
-            Stage::Board(b) => Some(Action::Word(self.cursor.min(b.left() - 1))),
+            Stage::End => if self.cursor == 0 { Action::Leave } else { Action::Board },
+            Stage::Board(b) if b.over() => if self.cursor == 0 { Action::Leave } else { Action::Board },
+            Stage::Board(b) => Action::Word(self.cursor.min(b.left() - 1)),
         }
     }
 
@@ -328,13 +328,13 @@ impl Session {
         let focus = self.focus();
         let step = |by: isize, n: usize, at: usize| (at as isize + by).clamp(0, n as isize - 1) as usize;
         let out = match (&self.stage, focus, key) {
-            (_, Some(a @ (Action::Next | Action::Leave | Action::Board)), Key::Enter | Key::Space) => self.act(a),
-            (_, Some(Action::Leave | Action::Board), Key::Left | Key::Right) => {
+            (_, a @ (Action::Next | Action::Leave | Action::Board), Key::Enter | Key::Space) => self.act(a),
+            (_, Action::Leave | Action::Board, Key::Left | Key::Right) => {
                 self.cursor = (key == Key::Left) as usize;
                 Outcome::Redraw
             }
             // Halves: up and down choose the answer, left and right how sure you are.
-            (Stage::Run, Some(Action::Half(i)), _) => match key {
+            (Stage::Run, Action::Half(i), _) => match key {
                 Key::Up | Key::Down => {
                     self.cursor = (key == Key::Down) as usize;
                     self.lean = Some((self.cursor, self.lean.map_or(0.61, |l| l.1)));
@@ -353,7 +353,7 @@ impl Session {
                 }
                 _ => Outcome::None,
             },
-            (Stage::Run, Some(Action::Say(yes)), _) => match key {
+            (Stage::Run, Action::Say(yes), _) => match key {
                 Key::Left | Key::Right => {
                     self.cursor = (key == Key::Right) as usize;
                     Outcome::Redraw
@@ -361,8 +361,8 @@ impl Session {
                 Key::Enter | Key::Space if !first => self.act(Action::Say(yes)),
                 _ => Outcome::None,
             },
-            (Stage::Run, Some(Action::Number), _) => self.number_key(key),
-            (Stage::Board(b), Some(Action::Word(i)), _) => {
+            (Stage::Run, Action::Number, _) => self.number_key(key),
+            (Stage::Board(b), Action::Word(i), _) => {
                 let n = b.left();
                 match key {
                     Key::Left => self.cursor = step(-1, n, i),
@@ -405,7 +405,7 @@ impl Session {
                 let v = self.run.number.max(1.0);
                 let unit = if v < 100.0 { 1.0 } else { 10f64.powf(v.log10().floor() - 1.0) };
                 self.typed = None;
-                self.run.number = self.pulled(v + if matches!(key, Key::Up | Key::Right) { unit } else { -unit });
+                self.run.number = Self::pulled(v + if matches!(key, Key::Up | Key::Right) { unit } else { -unit });
             }
             Key::Enter => return self.act(Action::Check),
             _ => return Outcome::None,

@@ -133,7 +133,7 @@ impl Session {
                     }
                     s.hit(0.0, y - 4.0, W, NUMBER_H, Action::Number);
                     // Lit while the keyboard is on the number: a ring would cut its comma.
-                    let ink = if self.keys && self.focus() == Some(Action::Number) { TEXT } else { SECONDARY };
+                    let ink = if self.keys && self.focus() == Action::Number { TEXT } else { SECONDARY };
                     s.text("Drag the number, or type it", PAD, y + NUMBER_H + 2.0, INNER, 24.0, SMALL, ink, Align::Left);
                     y += NUMBER_H + 48.0;
                 } else {
@@ -357,7 +357,8 @@ impl Session {
     /// Where the keyboard is, once it is used.
     fn ring(&self, s: &mut Scene) {
         if self.keys
-            && let Some(hit) = self.focus().filter(|a| *a != Action::Number).and_then(|a| s.hit_of(a))
+            && self.focus() != Action::Number
+            && let Some(hit) = s.hit_of(self.focus())
         {
             s.ring(hit);
         }
