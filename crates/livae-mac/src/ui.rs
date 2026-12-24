@@ -385,12 +385,14 @@ pub fn titled_window(mtm: MainThreadMarker, size: NSSize) -> Retained<NSWindow> 
 }
 
 /// Close a window that brought Livae forward: it fades out, then the focus goes back to the app the user came from,
-/// so the next paste lands there. Not while another of Livae's windows is open: hiding the app takes them all.
+/// so the next paste lands there. Not while another of Livae's windows or the evening's prompt is open: hiding the app
+/// takes them all.
 pub fn leave(window: &NSWindow) {
     crate::motion::hide_then(window, crate::motion::Kind::Bloom, || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let app = NSApplication::sharedApplication(mtm);
-        if !app.windows().iter().any(|w| w.isVisible() && w.canBecomeMainWindow()) {
+        let prompt = crate::journal::showing() || crate::sleep::showing() || crate::breaks::on_screen();
+        if !prompt && !app.windows().iter().any(|w| w.isVisible() && w.canBecomeMainWindow()) {
             app.hide(None);
         }
     });

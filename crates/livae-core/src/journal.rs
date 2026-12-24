@@ -115,11 +115,12 @@ impl Entry {
 /// Line names the file already uses for something else.
 const RESERVED: [&str; 2] = ["Day", "Exercise notes"];
 
-/// A habit name the file can hold as a line ("Name: Yes"), not taken by another habit.
+/// A habit name the file can hold as a line ("Name: Yes"), not taken by another habit. A backslash in front would make
+/// the line part of the note (`is_ours`).
 pub fn habit_name(text: &str, taken: &[&str]) -> Option<String> {
     let t = text.trim();
     let clash = |s: &str| s.eq_ignore_ascii_case(t);
-    let ok = !t.is_empty() && !t.contains(':') && !t.contains('\n') && !RESERVED.iter().any(|r| clash(r)) && !taken.iter().any(|s| clash(s));
+    let ok = !t.is_empty() && !t.contains(':') && !t.contains('\n') && !t.starts_with('\\') && !RESERVED.iter().any(|r| clash(r)) && !taken.iter().any(|s| clash(s));
     ok.then(|| t.to_string())
 }
 
@@ -275,8 +276,10 @@ fn entry_date(line: &str) -> Option<NaiveDate> {
 }
 
 /// A note line the file would take for its own: a day's header, or, on the note's `last` line, a check-in ("Worth it:
-/// Yes") that would join the habits under it. Such a line is written with a backslash in front.
+/// Yes") that would join the habits under it. Such a line is written with a backslash in front, and so is one that was
+/// typed with backslashes of its own: reading takes one away.
 fn is_ours(line: &str, last: bool) -> bool {
+    let line = line.trim_start_matches('\\');
     let check_in = || line.starts_with("Exercise notes: ") || line.split_once(": ").is_some_and(|(k, v)| k == EXERCISE || answer(v).is_some());
     entry_date(line).is_some() || (last && check_in())
 }
@@ -716,7 +719,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Journal.md");
         let habits = vec![(EXERCISE.to_string(), Some(true)), ("Read".to_string(), Some(false))];
-        for tail in ["Worth it: Yes", "Exercise: felt great", "Exercise notes: none", "Sure: Yes\nReally: No", "## 2026-11-12 - out: Yes", "\\so: Yes", "Rule: be kind"] {
+        for tail in ["Worth it: Yes", "Exercise: felt great", "Exercise notes: none", "Sure: Yes\nReally: No", "## 2026-11-12 - out: Yes", "\\so: Yes", "\\Exercise notes: x", "\\\\Tea: No", "\\## 2026-11-12", "Rule: be kind"] {
             for habits in [habits.clone(), Vec::new()] {
                 let e = Entry { day: Some(3), habits, note: format!("A long day.\n{tail}"), ..Entry::default() };
                 save(&path, &e, 0, at(11, 20, 0)).unwrap();
@@ -1178,7 +1181,7 @@ mod tests {
     fn habit_names_fit_the_file_and_a_press_cycles() {
         // Names become "Name: Yes" lines: no colon, no line the file uses for something else, no repeats.
         assert_eq!(habit_name("  Read 20 pages ", &["Worked out"]), Some("Read 20 pages".into()));
-        for bad in ["", "  ", "Sleep: 8 h", "day", "Exercise notes", "worked OUT"] {
+        for bad in ["", "  ", "Sleep: 8 h", "day", "Exercise notes", "worked OUT", "\\odd"] {
             assert_eq!(habit_name(bad, &["Worked out"]), None, "{bad:?}");
         }
 

@@ -146,8 +146,7 @@ fn read() -> Current {
     // anything is saved, or the next change would save the defaults over it.
     let stamp = now.filter(|_| text.is_ok());
     let text = text.unwrap_or_default();
-    // With an error elsewhere in the file the two tables may still be good, and a save must not lose them.
-    let (settings, windows, tables) = parse(&text).or_else(|| parse(&own_tables(&text))).unwrap_or_default();
+    let (settings, windows, tables) = parse(&text).unwrap_or_else(|| salvage(&text, ""));
     Current { settings, stamp, windows, tables }
 }
 
@@ -190,10 +189,15 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> (Settings, Settings) {
     }
     let mut s = get();
     f(&mut s);
-    if !test_mode() {
+    // A file that is there and still could not be read is not written over: nobody knows what it holds. The next check
+    // reads it, and what it says counts.
+    let now = stamp();
+    let unread = now.is_some() && CURRENT.with_borrow(|c| c.stamp) != now;
+    if !test_mode() && !unread {
         let _ = save(&s, &CURRENT.with_borrow(|c| c.tables.clone()));
+        CURRENT.with_borrow_mut(|c| c.stamp = stamp());
     }
-    CURRENT.with_borrow_mut(|c| (c.settings, c.stamp) = (s.clone(), stamp()));
+    CURRENT.with_borrow_mut(|c| c.settings = s.clone());
     (before, s)
 }
 
@@ -208,10 +212,12 @@ pub fn reload() -> Option<(Settings, Settings)> {
         // settings in use and is read again at the next check: the defaults here would be saved by the next change.
         let Ok(text) = std::fs::read_to_string(settings_path()) else { return None };
         cur.stamp = now;
-        // A half-edited file that does not parse keeps the settings in use; the next good save applies.
-        let (fresh, windows, tables) = parse(&text)?;
+        let read = parse(&text);
+        let whole = read.is_some();
+        let (fresh, windows, tables) = read.unwrap_or_else(|| salvage(&text, &cur.tables));
         (cur.windows, cur.tables) = (windows, tables);
-        if fresh == cur.settings {
+        // A half-edited file that does not parse keeps the settings in use; the next good save applies.
+        if !whole || fresh == cur.settings {
             return None;
         }
         Some((std::mem::replace(&mut cur.settings, fresh.clone()), fresh))
@@ -251,18 +257,36 @@ fn save(s: &Settings, tables: &str) -> std::io::Result<()> {
 fn parse(text: &str) -> Option<(Settings, Windows, String)> {
     livae_core::gate::parse(text)?;
     let windows = toml::from_str::<Tables>(text.trim_start_matches('\u{feff}')).map(|t| t.windows).unwrap_or_default();
-    Some((settings::parse(text)?, windows, own_tables(text)))
+    Some((settings::parse(text)?, windows, own_tables(text, &[GATE, WINDOWS].concat())))
 }
 
-/// The `[gate]` and `[windows]` tables of a settings file as they were written, comments and blank lines included.
-fn own_tables(text: &str) -> String {
+/// What a file with an error in it still gives: each of the two tables that reads on its own, else the one from
+/// `before`. A save must not lose either.
+fn salvage(text: &str, before: &str) -> (Settings, Windows, String) {
+    let mut kept = String::new();
+    for table in [GATE, WINDOWS] {
+        let fresh = Some(own_tables(text, table)).filter(|t| !t.is_empty() && parse(t).is_some());
+        kept.push_str(&fresh.unwrap_or_else(|| own_tables(before, table)));
+        if !kept.is_empty() && !kept.ends_with('\n') {
+            kept.push('\n');
+        }
+    }
+    parse(&kept).unwrap_or_default()
+}
+
+/// The headers of the two tables, without spaces and quotes.
+const GATE: &[&str] = &["[gate]", "[[gate.sites]]"];
+const WINDOWS: &[&str] = &["[windows]"];
+
+/// The tables under `headers` as they were written in a settings file, comments and blank lines included.
+fn own_tables(text: &str, headers: &[&str]) -> String {
     let (mut kept, mut ours) = (String::new(), false);
     for statement in statements(text.trim_start_matches('\u{feff}')) {
         let t = statement.trim_start();
         if t.starts_with('[') {
             let header = t.split('#').next().unwrap_or_default();
             let header: String = header.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
-            ours = matches!(header.as_str(), "[gate]" | "[[gate.sites]]" | "[windows]");
+            ours = headers.contains(&header.as_str());
         }
         if ours {
             kept.push_str(statement);
@@ -271,8 +295,8 @@ fn own_tables(text: &str) -> String {
     kept
 }
 
-/// Complete TOML statements, each with its comments and line breaks: a value may run over several lines. The text has
-/// parsed already; this only finds where each statement ends.
+/// Complete TOML statements, each with its comments and line breaks: a value may run over several lines. This only finds
+/// where each one ends. In a text that does not parse, a quote left open ends with its line, as TOML has it.
 fn statements(text: &str) -> Vec<&str> {
     let b = text.as_bytes();
     let (mut start, mut i, mut depth) = (0, 0, 0i32);
@@ -289,7 +313,9 @@ fn statements(text: &str) -> Vec<&str> {
                 i += 2;
                 continue;
             }
-            if c == quote {
+            if c == b'\n' && !triple {
+                quote = 0;
+            } else if c == quote {
                 if triple {
                     if b.get(i..i + 3) == Some(&[quote; 3]) {
                         quote = 0;
@@ -312,7 +338,7 @@ fn statements(text: &str) -> Vec<&str> {
                     }
                 }
                 b'[' | b'{' => depth += 1,
-                b']' | b'}' => depth -= 1,
+                b']' | b'}' => depth = (depth - 1).max(0),
                 _ => {}
             }
         }
@@ -365,9 +391,24 @@ mod tests {
             assert!(parse(bad).is_none(), "{bad}");
         }
         assert!(parse("[windows]\nliquid_glass = 'no'\n").is_some_and(|(_, w, _)| w.liquid_glass));
-        // A typo elsewhere leaves the two tables readable on their own.
-        let typo = format!("glass = dark\n{first}");
-        assert!(parse(&typo).is_none());
-        assert_eq!(parse(&own_tables(&typo)).unwrap(), (Settings::default(), Windows::default(), first));
+    }
+
+    #[test]
+    fn an_error_in_the_file_costs_neither_table() {
+        let gate = "[gate]\npass_minutes = 27\n";
+        let windows = "[windows]\nliquid_glass = false # frosted\n";
+        // A typo elsewhere, an open quote and a stray bracket among them, leaves both as written.
+        for typo in ["glass = dark\n", "glass = dark's\n", "glass = 0.7]\n"] {
+            let text = format!("{typo}{gate}\n{windows}");
+            assert!(parse(&text).is_none(), "{typo}");
+            let (settings, own, tables) = salvage(&text, "");
+            assert_eq!((settings, own.liquid_glass, tables), (Settings::default(), false, format!("{gate}\n{windows}")), "{typo}");
+        }
+        // An error in one table takes the other's text from the file, and its own from before.
+        let text = format!("[gate]\npass_minutes = -1\n{windows}");
+        assert_eq!(salvage(&text, "").2, windows);
+        assert_eq!(salvage(&text, gate).2, format!("{gate}{windows}"));
+        // The last line of a file may have no line break.
+        assert_eq!(salvage(&format!("glass = dark\n{windows}[gate]\npass_minutes = 27"), "").2, format!("{gate}{windows}"));
     }
 }

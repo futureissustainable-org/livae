@@ -327,7 +327,7 @@ impl Ui {
             focus: self.focus.get().filter(|_| self.stage.canvas.focused()),
             lines: self.lines(),
             motion: self.motion.get(),
-            ..Face::of(&self.draft.borrow(), &habits(), self.note.string().to_string(), core::day(core::now()))
+            ..Face::of(&self.draft.borrow(), &habits(), self.note.string().to_string(), self.draft.borrow().date)
         }
     }
 
