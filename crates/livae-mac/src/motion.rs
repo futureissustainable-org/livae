@@ -192,13 +192,6 @@ impl Move {
 thread_local! {
     static MOVES: RefCell<Vec<Move>> = const { RefCell::new(Vec::new()) };
     static TICKER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
-    /// Click-through backdrop windows whose `ignoresMouseEvents` must stay `true` across `show` / `end_exit`.
-    static PASSTHROUGH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-fn is_passthrough(window: &NSWindow) -> bool {
-    let key = window as *const NSWindow as usize;
-    PASSTHROUGH.with(|p| p.borrow().contains(&key))
 }
 
 fn up(target: NSRect, dy: f64) -> NSPoint {
@@ -341,7 +334,7 @@ fn end_exit(window: &NSWindow, views: &[Retained<NSView>]) -> bool {
     stop_moving(window);
     window.orderOut(None);
     window.setAlphaValue(1.0);
-    window.setIgnoresMouseEvents(is_passthrough(window));
+    window.setIgnoresMouseEvents(false);
     for v in views {
         if let Some(l) = v.layer() {
             now(|| {
@@ -355,23 +348,17 @@ fn end_exit(window: &NSWindow, views: &[Retained<NSView>]) -> bool {
     true
 }
 
-/// Show a click-through backdrop window, preserving `ignoresMouseEvents = true` across show and hide.
+/// `show` for a window that never takes a click (a backdrop, a confirmation): `show` takes them, so this is set after.
 pub fn show_passthrough(window: &NSWindow, kind: Kind) {
-    let key = window as *const NSWindow as usize;
-    PASSTHROUGH.with(|p| {
-        let mut list = p.borrow_mut();
-        if !list.contains(&key) {
-            list.push(key);
-        }
-    });
     show(window, kind);
+    window.setIgnoresMouseEvents(true);
 }
 
 /// Show `window` (placed and ordered front by the caller).
 pub fn show(window: &NSWindow, kind: Kind) {
     let Some(view) = window.contentView() else { return };
     view.setWantsLayer(true);
-    window.setIgnoresMouseEvents(is_passthrough(window));
+    window.setIgnoresMouseEvents(false);
     let fresh = !leaving(window);
     if fresh {
         window.setAlphaValue(0.0);

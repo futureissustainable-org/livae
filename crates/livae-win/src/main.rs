@@ -26,6 +26,8 @@ mod hotkeys;
 #[cfg(windows)]
 mod journal;
 #[cfg(windows)]
+mod keys;
+#[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
 mod liquid;

@@ -106,11 +106,13 @@ impl History {
         format!("{}.png", self.next_id)
     }
 
-    /// A new copy goes to the top. The same thing copied again moves up, keeping its id, pin and image file.
+    /// A new copy goes to the top. The same thing copied again moves up, keeping its id, pin and image file. The same
+    /// words are one item whether they read as code (from a terminal) or as text (from a page).
     /// Returns an image file that is no longer needed (the new copy's own, when the old one is kept).
     pub fn add(&mut self, mut clip: Clip) -> Option<String> {
         let mut unused = None;
-        if let Some(i) = self.clips.iter().position(|c| c.hash == clip.hash && c.kind == clip.kind) {
+        let kind = |c: &Clip| if c.kind == Kind::Code { Kind::Text } else { c.kind };
+        if let Some(i) = self.clips.iter().position(|c| c.hash == clip.hash && kind(c) == kind(&clip)) {
             let old = self.clips.remove(i);
             clip.pinned = old.pinned;
             clip.id = old.id;
@@ -254,6 +256,18 @@ mod tests {
         assert_eq!(h.add(img("3.png")), None);
         assert_eq!(h.add(img("4.png")).as_deref(), Some("4.png"));
         assert_eq!(h.clips[0].image.as_deref(), Some("3.png"));
+    }
+
+    #[test]
+    fn the_same_words_as_code_and_as_text_are_one_item() {
+        let from = |app: &str, time| Clip { kind: classify("a = b", app), app: app.into(), ..text("a = b", time) };
+        let mut h = History::default();
+        h.add(from("Ghostty", 1));
+        h.add(from("Safari", 2));
+        assert_eq!(h.clips.iter().map(|c| (c.kind, c.time)).collect::<Vec<_>>(), [(Kind::Text, 2)]);
+        // A file and its path as text stay two items.
+        h.add(Clip { kind: Kind::File, ..text("a = b", 3) });
+        assert_eq!(h.clips.len(), 2);
     }
 
     #[test]

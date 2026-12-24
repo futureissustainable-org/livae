@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use livae_core::update::{self, Setup, Source};
-use windows::Win32::Foundation::{CloseHandle, POINT};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
-use crate::{app, breaks, clipboard, config, glass, journal, launcher, shell, tray};
+use crate::{app, breaks, clipboard, config, glass, journal, launcher, shell, tray, year};
 
 /// How long the capsule stays when nobody presses it, in milliseconds.
 const HOLD: u32 = 12_000;
@@ -22,12 +22,6 @@ thread_local! {
     /// The update or the check was asked for here: how it ended is said on screen, once.
     static ASKED: Cell<bool> = const { Cell::new(false) };
     static ASKED_CHECK: Cell<bool> = const { Cell::new(false) };
-}
-
-/// The top centre of the main monitor, as for the break warning.
-fn top() -> POINT {
-    let m = glass::monitor_at(POINT { x: 0, y: 0 });
-    POINT { x: (m.work.left + m.work.right) / 2, y: m.work.top + (16.0 * m.scale).round() as i32 }
 }
 
 /// Start the updater. A test copy looks only where `LIVAE_UPDATE_URL` points, and replaces only itself.
@@ -39,7 +33,7 @@ pub fn start() {
     };
     let setup = Setup { dir: config::data_dir(), installed: std::env::current_exe().ok(), source, sign: |_: &std::path::Path| Ok(()), changed: || app::on_main(refresh) };
     if let Some(tag) = update::start(setup) {
-        glass::notice(&format!("Livae is now {tag}"), None, top(), 5_000);
+        glass::notice(&format!("Livae is now {tag}"), None, 5_000);
     }
 }
 
@@ -55,32 +49,35 @@ pub fn wait_for_old() {
     }
 }
 
-/// Every few seconds: look when it is time, show what was found, put in place what is ready.
+/// Every half minute: look when it is time, show what was found, put in place what is ready.
 pub fn tick() {
-    update::tick(config::get().updates);
+    update::tick(config::with(|s| s.updates));
     settle();
 }
 
 fn refresh() {
     settle();
-    if !config::test_mode() {
-        tray::update(app::main_hwnd());
-    }
+    tray::refresh();
 }
 
 /// Something of Livae's is open that a restart would close.
 fn busy() -> bool {
-    journal::showing() || breaks::on_screen() || crate::sleep::showing() || launcher::showing() || clipboard::showing()
+    journal::showing() || year::showing() || breaks::on_screen() || crate::sleep::showing() || launcher::showing() || clipboard::showing()
 }
 
 fn settle() {
-    if !busy()
-        && let Some(exe) = update::apply()
-    {
-        return restart(exe);
+    if !busy() {
+        // A snoozed note is not on screen, but it lives only in this process: a restart waits for it to be saved.
+        if journal::drafting() {
+            if let Some(text) = update::waits_for_note() {
+                glass::notice(text, None, HOLD);
+            }
+        } else if let Some(exe) = update::apply() {
+            return restart(exe);
+        }
     }
     if let Some(e) = update::failure().filter(|_| ASKED.with(|a| a.take())) {
-        return glass::notice(&format!("Livae was not updated: {e}"), Some(("Open page", open_page)), top(), HOLD);
+        return glass::notice(&format!("Livae was not updated: {e}"), Some(("Open page", open_page)), HOLD);
     }
     // "Check for updates": found or not, say so.
     if !update::checking() && ASKED_CHECK.with(|a| a.take()) && update::available().is_none() {
@@ -96,7 +93,7 @@ fn settle() {
 }
 
 fn offer(text: &str) {
-    glass::notice(text, Some(("Update", install)), top(), HOLD);
+    glass::notice(text, Some(("Update", install)), HOLD);
 }
 
 /// "Check for updates" in the tray menu: a new version shows the capsule, also one shown or skipped before.
@@ -109,7 +106,7 @@ pub fn check_now() {
 pub fn install() {
     let Some(r) = update::available() else { return };
     ASKED.with(|a| a.set(true));
-    glass::notice(&format!("Installing {}\u{2026}", r.tag), None, top(), 10 * 60_000);
+    glass::notice(&format!("Installing {}\u{2026}", r.tag), None, 10 * 60_000);
     update::install();
 }
 
@@ -134,8 +131,10 @@ fn restart(exe: PathBuf) {
         cmd.args(std::env::args().skip(1).filter(|a| a != "--update-now"));
     }
     cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
-    let _ = cmd.spawn();
-    app::quit();
+    // When the new copy does not start (a virus scanner holds it), this one stays; the next start is the new version.
+    if cmd.spawn().is_ok() {
+        app::quit();
+    }
 }
 
 /// `--update-notice [text]`: a test copy shows the capsule.

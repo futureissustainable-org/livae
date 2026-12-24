@@ -204,8 +204,8 @@ pub struct MetalRenderer {
     active_tex: usize,
     pending_luma: Vec<u8>,
     luma_dirty: bool,
+    /// The active texture holds the face as it is now; false: only black is drawn.
     has_valid_tex: bool,
-    cleared: bool,
     last_drawable: (f64, f64),
     smoother: RangefinderSmoother,
 }
@@ -240,7 +240,6 @@ impl MetalRenderer {
             pending_luma: vec![0u8; LUMA_W * LUMA_H],
             luma_dirty: false,
             has_valid_tex: false,
-            cleared: true,
             last_drawable: (0.0, 0.0),
             smoother: RangefinderSmoother::new(),
         })
@@ -255,13 +254,11 @@ impl MetalRenderer {
         if valid {
             self.pending_luma.copy_from_slice(&upd.luma_u8);
             self.luma_dirty = true;
-            self.cleared = false;
             self.smoother.push_mesh(upd.mesh.as_ref());
         } else {
             // Face lost or degenerate mesh: force clear-only blackout so no stale portrait can ever be sampled.
             self.pending_luma.fill(0);
             self.luma_dirty = false;
-            self.cleared = true;
             self.has_valid_tex = false;
             self.smoother.push_mesh(None);
         }
@@ -270,14 +267,13 @@ impl MetalRenderer {
     fn clear_visual(&mut self) {
         self.pending_luma.fill(0);
         self.luma_dirty = false;
-        self.cleared = true;
         self.has_valid_tex = false;
         self.smoother.clear();
     }
 
     fn try_upload_pending(&mut self) {
         // Upload pending CPU luma ONLY into a texture slot that no in-flight GPU command buffer references.
-        if self.luma_dirty && !self.cleared {
+        if self.luma_dirty {
             let candidate = [
                 (self.active_tex + 1) % 3,
                 (self.active_tex + 2) % 3,
@@ -295,7 +291,7 @@ impl MetalRenderer {
     }
 
     fn should_clear_only(&self) -> bool {
-        self.cleared || !self.has_valid_tex
+        !self.has_valid_tex
     }
 
     fn draw(&mut self, drawable_w: f64, drawable_h: f64) {
@@ -535,8 +531,6 @@ mod tests {
             head_yaw_deg: 0.0,
             head_pitch_deg: 0.0,
             head_roll_deg: 0.0,
-            iris_left: [280.0, 220.0, 8.0],
-            iris_right: [360.0, 220.0, 8.0],
         };
         r.push_update(RangefinderUpdate {
             mesh: Some(valid_mesh.clone()),

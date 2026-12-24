@@ -755,7 +755,6 @@ version = "0.3.0"
 dependencies = [
  "block2",
  "dispatch2",
- "evalexpr",
  "global-hotkey",
  "livae-core",
  "livae-light",
@@ -775,7 +774,6 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-service-management",
  "serde",
- "serde_json",
  "toml 0.9.12+spec-1.1.0",
 ]
 
@@ -789,6 +787,8 @@ dependencies = [
  "livae-core",
  "livae-light",
  "pollster",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
  "wgpu",
  "windows",
  "windows-core",

@@ -23,9 +23,11 @@ impl Rect {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 
-    /// Whole pixels, so a window placed twice lands exactly where it was.
+    /// Whole pixels, so a window placed twice lands exactly where it was. The edges are rounded, not the size: two
+    /// windows side by side share an edge, and none reaches past the screen.
     fn rounded(self) -> Rect {
-        Rect::new(self.x.round(), self.y.round(), self.w.round(), self.h.round())
+        let (x, y) = (self.x.round(), self.y.round());
+        Rect::new(x, y, (self.x + self.w).round() - x, (self.y + self.h).round() - y)
     }
 }
 
@@ -100,8 +102,8 @@ pub fn next_display(window: Rect, areas: &[Rect]) -> Option<Rect> {
     if areas.len() < 2 {
         return None;
     }
-    let from = areas[screen_of(window, areas)?];
-    let to = areas[(screen_of(window, areas)? + 1) % areas.len()];
+    let i = screen_of(window, areas)?;
+    let (from, to) = (areas[i], areas[(i + 1) % areas.len()]);
     let (sx, sy) = (to.w / from.w, to.h / from.h);
     let r = Rect::new(to.x + (window.x - from.x) * sx, to.y + (window.y - from.y) * sy, (window.w * sx).min(to.w), (window.h * sy).min(to.h));
     // Keep it on the new screen even when it hung over the old one's edge.
@@ -121,12 +123,28 @@ mod tests {
         let win = Rect::new(100.0, 100.0, 800.0, 600.0);
         assert_eq!(place(Action::LeftHalf, AREA, win), Some(Rect::new(0.0, 25.0, 720.0, 875.0)));
         assert_eq!(place(Action::RightHalf, AREA, win), Some(Rect::new(720.0, 25.0, 720.0, 875.0)));
-        assert_eq!(place(Action::BottomHalf, AREA, win), Some(Rect::new(0.0, 463.0, 1440.0, 438.0)));
+        assert_eq!(place(Action::BottomHalf, AREA, win), Some(Rect::new(0.0, 463.0, 1440.0, 437.0)));
         assert_eq!(place(Action::RightThird, AREA, win), Some(Rect::new(960.0, 25.0, 480.0, 875.0)));
         assert_eq!(place(Action::LeftTwoThirds, AREA, win), Some(Rect::new(0.0, 25.0, 960.0, 875.0)));
-        assert_eq!(place(Action::BottomRight, AREA, win), Some(Rect::new(720.0, 463.0, 720.0, 438.0)));
+        assert_eq!(place(Action::BottomRight, AREA, win), Some(Rect::new(720.0, 463.0, 720.0, 437.0)));
         assert_eq!(place(Action::Maximize, AREA, win), Some(AREA));
         assert_eq!(place(Action::Restore, AREA, win), None);
+    }
+
+    /// Sizes that do not divide evenly left a pixel between two windows, or one past the screen's edge.
+    #[test]
+    fn neighbours_share_an_edge_and_end_with_the_screen() {
+        for size in 997..1003 {
+            let area = Rect::new(3.0, 25.0, size as f64, size as f64);
+            let at = |a| place(a, area, area).unwrap();
+            let across = [at(Action::LeftThird), at(Action::CenterThird), at(Action::RightThird)];
+            assert!(across.windows(2).all(|w| w[0].x + w[0].w == w[1].x), "{across:?}");
+            assert_eq!(across[2].x + across[2].w, area.x + area.w);
+            let (left, right) = (at(Action::LeftHalf), at(Action::RightHalf));
+            assert_eq!((left.x + left.w, right.x + right.w), (right.x, area.x + area.w));
+            let (top, bottom) = (at(Action::TopHalf), at(Action::BottomHalf));
+            assert_eq!((top.y + top.h, bottom.y + bottom.h), (bottom.y, area.y + area.h));
+        }
     }
 
     #[test]

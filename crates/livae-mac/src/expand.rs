@@ -36,12 +36,12 @@ pub fn apply() {
     STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         match (on, slot.as_mut()) {
-            (true, Some(st)) => st.snippets = s.snippets.clone(),
+            (true, Some(st)) => st.snippets = s.snippets,
             (true, None) => {
                 let handler = RcBlock::new(|e: NonNull<NSEvent>| on_event(unsafe { e.as_ref() }));
                 let mask = NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
                 if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &handler) {
-                    *slot = Some(State { monitor, expander: Expander::default(), snippets: s.snippets.clone(), pid: 0 });
+                    *slot = Some(State { monitor, expander: Expander::default(), snippets: s.snippets, pid: 0 });
                 }
             }
             (false, Some(_)) => {
@@ -79,6 +79,11 @@ fn on_event(ev: &NSEvent) {
             return None;
         }
         match ev.keyCode() {
+            // Option and Backspace takes a whole word, and how much of what was typed that is depends on the app.
+            51 if flags.contains(NSEventModifierFlags::Option) => {
+                st.expander.reset();
+                None
+            }
             51 => {
                 st.expander.backspace();
                 None

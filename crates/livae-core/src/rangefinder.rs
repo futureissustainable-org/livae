@@ -125,19 +125,10 @@ impl RangefinderSmoother {
     }
 
     pub fn clear(&mut self) {
+        self.push_mesh(None);
         self.looking_away = true;
         self.away_t = 1.0;
-        self.face_present_t = 0.0;
-        self.has_mesh = false;
         self.has_stage = false;
-        self.smooth_lm.fill([0.0; 3]);
-        self.target_lm.fill([0.0; 3]);
-        self.smooth_yaw = 0.0;
-        self.smooth_pitch = 0.0;
-        self.smooth_roll = 0.0;
-        self.target_yaw = 0.0;
-        self.target_pitch = 0.0;
-        self.target_roll = 0.0;
     }
 
     pub fn push_mesh(&mut self, mesh: Option<&FaceMeshFrame>) {
@@ -304,8 +295,6 @@ pub fn is_valid_mesh(m: &FaceMeshFrame) -> bool {
     if !m.head_yaw_deg.is_finite()
         || !m.head_pitch_deg.is_finite()
         || !m.head_roll_deg.is_finite()
-        || !m.iris_left.iter().all(|v| v.is_finite())
-        || !m.iris_right.iter().all(|v| v.is_finite())
     {
         return false;
     }
@@ -617,35 +606,8 @@ fn point_in_edges(x: f32, y: f32, edges: &[(f32, f32, f32, f32); 36]) -> bool {
     inside
 }
 
+/// Five taps each way, edges clamped. `w` is at least 5: the picture is `LUMA_W` wide.
 fn blur_separable(buf: &mut [f32], tmp: &mut [f32], w: usize, h: usize, passes: usize) {
-    if w < 5 || h < 5 {
-        for _ in 0..passes {
-            for y in 0..h {
-                let row = &buf[y * w..(y + 1) * w];
-                let dst = &mut tmp[y * w..(y + 1) * w];
-                for x in 0..w {
-                    let xm2 = x.saturating_sub(2);
-                    let xm1 = x.saturating_sub(1);
-                    let xp1 = (x + 1).min(w - 1);
-                    let xp2 = (x + 2).min(w - 1);
-                    dst[x] = (row[xm2] + 4.0 * row[xm1] + 6.0 * row[x] + 4.0 * row[xp1] + row[xp2]) * 0.0625;
-                }
-            }
-            for y in 0..h {
-                let ym2 = y.saturating_sub(2) * w;
-                let ym1 = y.saturating_sub(1) * w;
-                let y0 = y * w;
-                let yp1 = (y + 1).min(h - 1) * w;
-                let yp2 = (y + 2).min(h - 1) * w;
-                for x in 0..w {
-                    buf[y0 + x] =
-                        (tmp[ym2 + x] + 4.0 * tmp[ym1 + x] + 6.0 * tmp[y0 + x] + 4.0 * tmp[yp1 + x] + tmp[yp2 + x]) * 0.0625;
-                }
-            }
-        }
-        return;
-    }
-
     for _ in 0..passes {
         for y in 0..h {
             let row = &buf[y * w..(y + 1) * w];
@@ -697,8 +659,6 @@ mod tests {
             head_yaw_deg: 2.0,
             head_pitch_deg: -4.0,
             head_roll_deg: 1.5,
-            iris_left: [280.0, 220.0, 8.0],
-            iris_right: [360.0, 220.0, 8.0],
         }
     }
 
@@ -765,6 +725,12 @@ mod tests {
         sm.push_mesh(None);
         assert!(sm.smooth_lm.iter().all(|p| *p == [0.0; 3]));
         assert!(sm.target_lm.iter().all(|p| *p == [0.0; 3]));
+
+        sm.push_mesh(Some(&mesh));
+        sm.step(1280.0, 800.0);
+        sm.clear();
+        assert!(!sm.has_mesh && !sm.has_stage && sm.looking_away && sm.away_t == 1.0 && sm.face_present_t == 0.0);
+        assert_eq!((sm.telemetry(), sm.smooth_lm.iter().any(|p| *p != [0.0; 3])), ((0.0, 0.0, false), false));
     }
 
     #[test]

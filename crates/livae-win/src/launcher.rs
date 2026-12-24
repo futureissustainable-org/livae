@@ -3,7 +3,7 @@
 //! Empty query: the scopes (Applications, Files, Clipboard, Settings), after the most used apps when that setting
 //! is on. Typing: answers for maths, units, money and time zones, apps (Start menu shortcuts and
 //! Store apps) ranked by match and use, files from a name index of the user's folders (built off the UI thread,
-//! refreshed every 10 minutes), quicklinks, commands, snippets, and "Search the web" last. Keys: Up/Down, Enter opens, Ctrl+Enter shows the file in
+//! refreshed every 10 minutes while somebody is here), quicklinks, commands, snippets, and "Search the web" last. Keys: Up/Down, Enter opens, Ctrl+Enter shows the file in
 //! Explorer, Ctrl+1..9 opens a row (the numbers show while Ctrl is held), Esc closes. Mouse: hover selects, a
 //! click opens. A right-click, the menu key or Shift+F10 opens the system menu of an app or file row (Open, Run as
 //! administrator, Open file location, Copy path, Uninstall or Delete). It hides when it loses the focus.
@@ -25,7 +25,7 @@ use livae_core::rows::{self, Extra, Own};
 use livae_core::search::rank_words_scored;
 use livae_core::settings::{Platform, Settings};
 use livae_core::usage::Usage;
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::FOLDERID_Recent;
@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, gfx, Font, Panel, Trim, SECONDARY, TERTIARY, TEXT};
 use livae_core::icons::Icon;
+use crate::keys::{self, Typed, Wheel};
 use crate::{app, config, shell};
 
 const WIDTH: f32 = 720.0;
@@ -49,8 +50,6 @@ const ICON: f32 = 26.0;
 const MAX_ITEMS: usize = 40;
 /// Files kept in the name index (the newest shallow ones first, as the walk goes level by level).
 const MAX_INDEX: usize = 200_000;
-/// Hide the panel if it is no longer the active window (posted on deactivation, handled after it settles).
-const WM_CHECK_FOCUS: u32 = WM_APP + 30;
 /// Posted when a pressed row is dragged; handled outside the launcher's borrow, as the drag runs its own loop.
 const WM_DRAG_ROW: u32 = WM_APP + 31;
 /// Posted to open a row's menu (wParam the row, lParam 1 from the keyboard); outside the borrow, like a drag.
@@ -131,7 +130,6 @@ pub struct Launcher {
     field: Field,
     scope: Scope,
     apps: Vec<App>,
-    names: Vec<String>,
     usage: Usage,
     index: Option<Arc<Index>>,
     items: Vec<Item>,
@@ -141,8 +139,8 @@ pub struct Launcher {
     /// Ctrl is held: rows show their Ctrl+1..9 numbers.
     ctrl: bool,
     caret: bool,
-    /// The first half of a character outside the BMP (an emoji), waiting for its second WM_CHAR.
-    high: Option<u16>,
+    typed: Typed,
+    wheel: Wheel,
     mouse: POINT,
     /// The row and screen point where the button went down, until it comes up or the row is dragged.
     press: Option<(usize, POINT)>,
@@ -164,13 +162,14 @@ fn with<R>(f: impl FnOnce(&mut Launcher) -> R) -> Option<R> {
     LAUNCHER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.as_mut().map(f)))
 }
 
-fn key_down(vk: VIRTUAL_KEY) -> bool {
-    unsafe { GetKeyState(vk.0 as i32) < 0 }
-}
-
 /// Rows on screen: Results shown in the settings (the clipboard panel is the same size).
 fn rows_shown() -> usize {
-    livae_core::settings::rows_shown(config::get().results)
+    livae_core::settings::rows_shown(config::with(|s| s.results))
+}
+
+/// The first row on screen when a list is built anew, so that `selected` is among the `rows` shown.
+fn first_showing(selected: usize, rows: usize) -> usize {
+    (selected + 1).saturating_sub(rows)
 }
 
 fn usage_file() -> PathBuf {
@@ -182,14 +181,12 @@ pub fn install() {
     livae_core::currency::load_from(&config::data_dir(), !config::test_mode());
     let mut apps = scan_start_menu();
     add_system(&mut apps);
-    let names = apps.iter().map(|a| a.name.clone()).collect();
     let l = Launcher {
         panel: Panel::new(glass::LAUNCHER_FIELD, glass::LAUNCHER_CARD, WIDTH, FIELD_H),
         band: crate::motion::Band::default(),
         field: Field::default(),
         scope: Scope::All,
         apps,
-        names,
         usage: Usage::load(&usage_file()),
         index: None,
         items: Vec::new(),
@@ -198,7 +195,8 @@ pub fn install() {
         first: 0,
         ctrl: false,
         caret: true,
-        high: None,
+        typed: Typed::default(),
+        wheel: Wheel::default(),
         mouse: POINT::default(),
         press: None,
         apps_ready: false,
@@ -217,7 +215,7 @@ pub fn show() {
 }
 
 pub fn hide() {
-    with(|l| l.hide(false));
+    with(|l| l.panel.hide(false));
 }
 
 pub fn showing() -> bool {
@@ -225,7 +223,7 @@ pub fn showing() -> bool {
 }
 
 pub fn toggle() {
-    if showing() { with(|l| l.hide(true)); } else { show(); }
+    if showing() { with(|l| l.panel.hide(true)); } else { show(); }
 }
 
 pub fn set_query(q: &str) {
@@ -235,9 +233,9 @@ pub fn set_query(q: &str) {
     });
 }
 
-/// The app the launcher was opened over.
-pub fn front() -> windows::Win32::Foundation::HWND {
-    with(|l| l.panel.prev).unwrap_or_default()
+/// The app the launcher was opened over, while it is open.
+pub fn front() -> HWND {
+    with(|l| l.panel.front()).unwrap_or_default()
 }
 
 /// The caret blink; false when the launcher is closed.
@@ -269,12 +267,13 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     });
 }
 
-/// Build the file-name index again in the background (startup, every 10 minutes, new search folders).
+/// Build the file-name index again in the background (startup, every 10 minutes, new search folders, an old one as the
+/// search opens).
 pub fn refresh_index() {
     if INDEXING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let roots = config::search_roots(&config::get());
+    let roots = config::with(config::search_roots);
     let fixture = config::fixture().is_some();
     std::thread::spawn(move || {
         let index = Arc::new(build_index(&roots, fixture));
@@ -478,12 +477,6 @@ impl Launcher {
         glass::perf("launcher_open", opened);
     }
 
-    fn hide(&mut self, restore: bool) {
-        if self.panel.visible() {
-            self.panel.hide(restore);
-        }
-    }
-
     /// Apps installed or removed since the last open, found off the UI thread so the panel opens at once.
     fn rescan_apps(&mut self) {
         if self.apps_scanning {
@@ -497,10 +490,9 @@ impl Launcher {
                 with(|l| {
                     l.apps_scanning = false;
                     l.apps_ready = true;
-                    let names: Vec<String> = fresh.iter().map(|a| a.name.clone()).collect();
-                    if names != l.names {
+                    // What an app opens counts too: an update can move a shortcut and keep its name.
+                    if !fresh.iter().map(|a| (&a.name, &a.launch)).eq(l.apps.iter().map(|a| (&a.name, &a.launch))) {
                         l.apps = fresh;
-                        l.names = names;
                         // Rows hold indices into the old list.
                         // A hidden --test copy (a --dump over SSH) still lists its rows.
                         if l.panel.visible() || config::test_mode() { l.rebuild() } else { l.items.clear() }
@@ -515,7 +507,6 @@ impl Launcher {
         self.selected = 0;
         self.caret = true;
         self.rebuild();
-        self.paint_field();
     }
 
     fn rebuild(&mut self) {
@@ -600,8 +591,9 @@ impl Launcher {
         }
         items.truncate(MAX_ITEMS);
         self.items = items;
-        self.first = 0;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        // The index or the apps may come in under a list that is scrolled down: Enter never opens a row out of sight.
+        self.first = first_showing(self.selected, rows_shown());
         self.layout();
     }
 
@@ -654,10 +646,10 @@ impl Launcher {
             Item::Own(Own::Clipboard) => {
                 // Open the clipboard first (it takes the focus from us), then let it close the launcher.
                 let prev = self.panel.prev.0 as isize; // a window handle is just a number across the hop
-                app::on_main(move || crate::clipboard::show_for(windows::Win32::Foundation::HWND(prev as _)));
+                app::on_main(move || crate::clipboard::show_for(HWND(prev as _)));
             }
             Item::Own(own) => {
-                self.hide(true);
+                self.panel.hide(true);
                 match own {
                     Own::Journal => crate::journal::show(),
                     Own::Year => crate::year::show(),
@@ -673,24 +665,20 @@ impl Launcher {
                     Some(args) => shell::open_args(&app.launch, args),
                     None => shell::open(&app.launch),
                 };
-                self.hide(false);
+                self.panel.hide(false);
             }
             Item::File(p, _) => {
                 self.usage.bump(&p.to_string_lossy());
                 self.save_usage();
                 shell::open(&p.to_string_lossy());
-                self.hide(false);
+                self.panel.hide(false);
             }
             Item::Answer(answer) => {
-                let v = answer.copy;
-                crate::clipboard::put_text(&v);
-                let at = POINT { x: self.panel.x + self.panel.px(WIDTH / 2.0), y: self.panel.top + self.panel.px(FIELD_H / 2.0) };
-                self.hide(true);
-                glass::toast(&format!("Copied {v}"), at);
+                self.copy(&answer.copy, &format!("Copied {}", answer.copy));
             }
             Item::Quicklink(Hit::Open { url, .. }) => {
                 shell::open(&url);
-                self.hide(false);
+                self.panel.hide(false);
             }
             Item::Quicklink(Hit::Fill { text, .. }) => {
                 self.field.set(&text);
@@ -699,39 +687,47 @@ impl Launcher {
             Item::Command(definition) => {
                 if definition.command.confirm() && self.armed != Some(i) {
                     self.armed = Some(i);
-                    self.paint_card();
+                    self.paint_all();
                     return;
                 }
                 let front = self.panel.prev;
                 self.armed = None;
                 self.usage.bump(definition.name);
                 self.save_usage();
-                self.hide(true);
+                self.panel.hide(true);
                 app::run_command(definition.command, front);
             }
             Item::Snippet(snippet) => {
                 let front = self.panel.prev;
-                self.hide(true);
+                self.panel.hide(true);
                 crate::expand::insert(snippet, front);
             }
             Item::Web(q) => {
                 shell::open(&format!("https://www.google.com/search?q={}", quicklinks::encode(&q)));
-                self.hide(false);
+                self.panel.hide(false);
             }
             Item::Indexing | Item::Empty => {}
         }
     }
 
+    /// Put `text` on the clipboard, close, and say `said` where the search was.
+    fn copy(&mut self, text: &str, said: &str) {
+        crate::clipboard::put_text(text);
+        let at = POINT { x: self.panel.x + self.panel.px(WIDTH / 2.0), y: self.panel.top + self.panel.px(FIELD_H / 2.0) };
+        self.panel.hide(true);
+        glass::toast(said, at);
+    }
+
     /// A row dragged out: an app (its shortcut, or its Store entry) or a file. The panel steps aside so the Desktop
     /// under it can take the drop.
-    fn start_drag(&mut self, i: usize) -> Option<(windows::Win32::Foundation::HWND, String, bool)> {
+    fn start_drag(&mut self, i: usize) -> Option<(HWND, String, bool)> {
         let (item, app) = match self.items.get(i)? {
             Item::App(a) if self.apps[*a].args.is_none() => (self.apps[*a].launch.clone(), true),
             Item::File(p, _) => (p.to_string_lossy().into_owned(), false),
             _ => return None,
         };
         let owner = self.panel.card.hwnd;
-        self.hide(true);
+        self.panel.hide(true);
         Some((owner, item, app))
     }
 
@@ -744,7 +740,7 @@ impl Launcher {
         };
         if let Some(p) = path {
             shell::reveal(&p);
-            self.hide(false);
+            self.panel.hide(false);
         }
     }
 
@@ -769,7 +765,7 @@ impl Launcher {
 
     /// The menu for row `i`: its owner, where it opens (at the pointer, or under the row from the keyboard) and
     /// its actions.
-    fn menu_for(&self, i: usize, keyboard: bool) -> Option<(windows::Win32::Foundation::HWND, POINT, Vec<Action>)> {
+    fn menu_for(&self, i: usize, keyboard: bool) -> Option<(HWND, POINT, Vec<Action>)> {
         let actions = self.actions(i);
         if actions.is_empty() {
             return None;
@@ -798,7 +794,7 @@ impl Launcher {
                 self.usage.bump(&used);
                 self.save_usage();
                 shell::run_as(&target, args);
-                self.hide(false);
+                self.panel.hide(false);
             }
             Action::Reveal => {
                 self.selected = i;
@@ -812,15 +808,12 @@ impl Launcher {
                     _ => None,
                 };
                 let Some(path) = path else { return };
-                crate::clipboard::put_text(&path.to_string_lossy());
-                let at = POINT { x: self.panel.x + self.panel.px(WIDTH / 2.0), y: self.panel.top + self.panel.px(FIELD_H / 2.0) };
-                self.hide(true);
-                glass::toast("Path copied", at);
+                self.copy(&path.to_string_lossy(), "Path copied");
             }
             Action::Uninstall => {
                 // Settings' Installed apps, where Windows runs the app's own uninstaller.
                 shell::open("ms-settings:appsfeatures");
-                self.hide(false);
+                self.panel.hide(false);
             }
             // Runs outside the launcher's borrow (Windows may show its own window): see `row_menu`.
             Action::Trash => {}
@@ -833,7 +826,6 @@ impl Launcher {
         refresh_index();
         if self.panel.visible() {
             self.rebuild();
-            self.paint_field();
         }
     }
 
@@ -841,6 +833,12 @@ impl Launcher {
         if !config::test_mode() {
             let _ = self.usage.save(&usage_file());
         }
+    }
+
+    /// Where the app or file row with these texts is now, looking at `i` first.
+    fn find(&self, i: usize, texts: &(String, String)) -> Option<usize> {
+        let is = |i: usize| matches!(self.items.get(i), Some(it @ (Item::App(_) | Item::File(..))) if self.texts(it) == *texts);
+        std::iter::once(i).chain(0..self.items.len()).find(|&i| is(i))
     }
 
     /// A row's text: (title, detail).
@@ -888,7 +886,7 @@ impl Launcher {
 
     fn darkness(&self) -> f32 {
         // Never so clear that white text loses its ground.
-        config::get().glass.max(0.35) as f32
+        config::with(|s| s.glass).max(0.35) as f32
     }
 
     fn paint_field(&mut self) {
@@ -1064,55 +1062,24 @@ impl Launcher {
     }
 
     fn key(&mut self, vk: u16) -> bool {
-        let ctrl = key_down(VK_CONTROL);
-        let alt = key_down(VK_MENU);
-        let shift = key_down(VK_SHIFT);
+        let (ctrl, alt, shift) = (keys::down(VK_CONTROL), keys::down(VK_MENU), keys::down(VK_SHIFT));
         // Ctrl+Alt is AltGr on many keyboards: it types characters, so it is not a shortcut.
         let cmd = ctrl && !alt;
         let vk = VIRTUAL_KEY(vk);
+        self.caret = true;
         match vk {
-            VK_ESCAPE => self.hide(true),
+            VK_ESCAPE => self.panel.hide(true),
             VK_RETURN if cmd => self.reveal(),
             VK_RETURN => self.open(self.selected),
             VK_DOWN => self.move_selection(1),
             VK_UP => self.move_selection(-1),
             VK_NEXT => self.move_selection(rows_shown() as isize),
             VK_PRIOR => self.move_selection(-(rows_shown() as isize)),
-            VK_LEFT => self.field.left(shift, cmd),
-            VK_RIGHT => self.field.right(shift, cmd),
-            VK_HOME => self.field.home(shift),
-            VK_END => self.field.end(shift),
             VK_BACK if self.field.is_empty() && self.scope != Scope::All => self.set_scope(Scope::All),
-            VK_BACK => {
-                self.field.backspace(cmd);
-                self.query_changed();
-            }
-            VK_DELETE => {
-                self.field.delete(cmd);
-                self.query_changed();
-            }
             VK_CONTROL => {
                 if self.ctrl != !alt {
                     self.ctrl = !alt;
                     self.paint_card();
-                }
-            }
-            _ if cmd && vk.0 == b'A' as u16 => self.field.select_all(),
-            _ if cmd && vk.0 == b'C' as u16 => {
-                if let Some(t) = self.field.selected_text() {
-                    crate::clipboard::put_text(t);
-                }
-            }
-            _ if cmd && vk.0 == b'X' as u16 => {
-                if let Some(t) = self.field.cut() {
-                    crate::clipboard::put_text(&t);
-                    self.query_changed();
-                }
-            }
-            _ if cmd && vk.0 == b'V' as u16 => {
-                if let Some(t) = crate::clipboard::get_text() {
-                    self.field.insert(&t);
-                    self.query_changed();
                 }
             }
             _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => {
@@ -1120,36 +1087,25 @@ impl Launcher {
                     self.open(i);
                 }
             }
-            _ => return false,
-        }
-        if self.panel.visible() {
-            self.caret = true;
-            self.paint_field();
+            // Everything above paints what it changes; the field is drawn once per key, as each drawing can wait for
+            // the screen.
+            _ => match keys::edit(&mut self.field, vk, shift, cmd) {
+                Some(true) => self.query_changed(),
+                Some(false) => self.paint_field(),
+                None => return false,
+            },
         }
         true
     }
 
     fn handle(&mut self, part: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         let card = part == glass::LAUNCHER_CARD;
+        if let Some(done) = self.panel.leave(card, msg, wparam) {
+            return Some(done);
+        }
         match msg {
             WM_PAINT | shell::WM_PICTURE => {
                 if card { self.paint_card() } else { self.paint_field() }
-                Some(LRESULT(0))
-            }
-            WM_ACTIVATE if !card && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                unsafe {
-                    let _ = PostMessageW(Some(self.panel.capsule.hwnd), WM_CHECK_FOCUS, WPARAM(0), LPARAM(0));
-                }
-                None
-            }
-            WM_CHECK_FOCUS => {
-                if self.panel.visible() && !config::offscreen() && unsafe { GetForegroundWindow() } != self.panel.capsule.hwnd {
-                    self.hide(false);
-                }
-                Some(LRESULT(0))
-            }
-            WM_CLOSE => {
-                self.hide(true);
                 Some(LRESULT(0))
             }
             // Holding Enter is one confirmation, even when Windows repeats the key.
@@ -1163,16 +1119,7 @@ impl Launcher {
                 Some(LRESULT(0))
             }
             WM_CHAR => {
-                let u = wparam.0 as u16;
-                let text = if (0xD800..0xDC00).contains(&u) {
-                    self.high = Some(u);
-                    None
-                } else if (0xDC00..0xE000).contains(&u) {
-                    self.high.take().and_then(|h| String::from_utf16(&[h, u]).ok())
-                } else {
-                    char::from_u32(u as u32).map(String::from)
-                };
-                if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
+                if let Some(t) = self.typed.text(wparam) {
                     self.field.insert(&t);
                     self.query_changed();
                 }
@@ -1236,8 +1183,10 @@ impl Launcher {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as isize;
-                self.scroll(-delta.signum() * 3);
+                match self.wheel.rows(wparam) {
+                    0 => {}
+                    rows => self.scroll(rows),
+                }
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1262,7 +1211,8 @@ pub fn message(part: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 
 /// The system menu for row `i`, run outside the launcher's borrow: the menu has its own message loop.
 fn row_menu(i: usize, keyboard: bool) {
-    let Some((owner, at, actions)) = with(|l| l.menu_for(i, keyboard)).flatten() else { return };
+    let clicked = with(|l| Some((l.texts(l.items.get(i)?), l.menu_for(i, keyboard)?))).flatten();
+    let Some((texts, (owner, at, actions))) = clicked else { return };
     let picked = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         for a in &actions {
@@ -1273,6 +1223,9 @@ fn row_menu(i: usize, keyboard: bool) {
         cmd.0 as u32
     };
     let Some(action) = picked.checked_sub(1).and_then(Action::from_id) else { return };
+    // While the menu was open the file index or the apps may have come in and moved the rows: what was chosen is for the
+    // row that was clicked, wherever it is now. Delete by its old place could take another file.
+    let Some(i) = with(|l| l.find(i, &texts)).flatten() else { return };
     if action != Action::Trash {
         with(|l| l.menu_action(i, action));
         return;
@@ -1319,4 +1272,14 @@ fn region_currency() -> String {
     let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_SINTLSYMBOL, Some(&mut text)) };
     let code = if n > 1 { String::from_utf16_lossy(&text[..n as usize - 1]).trim().to_string() } else { String::new() };
     if code.is_empty() { "EUR".into() } else { code }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_showing;
+
+    #[test]
+    fn a_rebuilt_list_keeps_the_selected_row_on_screen() {
+        assert_eq!((first_showing(0, 9), first_showing(8, 9), first_showing(9, 9), first_showing(39, 9)), (0, 0, 1, 31));
+    }
 }

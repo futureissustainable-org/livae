@@ -197,12 +197,12 @@ impl SystemItem {
 
 #[cfg(test)]
 mod tests {
-    use super::WINDOWS;
-    use crate::search::rank_words;
+    use super::{SystemItem, MACOS, WINDOWS};
+    use crate::search::rank_words_scored;
 
-    fn top(q: &str) -> &'static str {
-        let items: Vec<(&str, &str)> = WINDOWS.iter().map(|i| (i.name, i.keywords)).collect();
-        WINDOWS[*rank_words(q, &items, |_| 0).first().expect("a match")].name
+    fn top(q: &str, table: &[SystemItem]) -> Option<&'static str> {
+        let items: Vec<(&str, &str)> = table.iter().map(|i| (i.name, i.keywords)).collect();
+        rank_words_scored(q, &items, |_| 0).first().map(|&(_, i)| table[i].name)
     }
 
     #[test]
@@ -221,21 +221,19 @@ mod tests {
             ("wallpaper", "Background"),
             ("startup", "Startup apps"),
         ] {
-            assert_eq!(top(q), want, "query {q:?}");
+            assert_eq!(top(q, WINDOWS), Some(want), "query {q:?}");
         }
     }
 
     #[test]
     fn hidden_words_need_the_whole_word() {
-        let items: Vec<(&str, &str)> = WINDOWS.iter().map(|i| (i.name, i.keywords)).collect();
-        assert!(rank_words("chrome", &items, |_| 0).is_empty());
+        assert_eq!(top("chrome", WINDOWS), None);
     }
 
     #[test]
     fn mac_words_find_the_pane() {
-        let items: Vec<(&str, &str)> = super::MACOS.iter().map(|i| (i.name, i.keywords)).collect();
         for (q, want) in [("display", "Displays"), ("wifi", "Wi-Fi"), ("dark mode", "Appearance"), ("dock", "Desktop & Dock"), ("update", "Software Update")] {
-            assert_eq!(super::MACOS[rank_words(q, &items, |_| 0)[0]].name, want, "query {q:?}");
+            assert_eq!(top(q, MACOS), Some(want), "query {q:?}");
         }
     }
 

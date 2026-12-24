@@ -131,15 +131,7 @@ impl Session {
 
         // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
         if mock_camera() {
-            let state = match std::env::var("LIVAE_TEST_GAZE").ok().as_deref() {
-                Some("away") => GazeState::LookingAway,
-                Some("down") => GazeState::GlancingDown,
-                Some("dark") => GazeState::Degraded(GazeReason::TooDark),
-                Some("denied") => GazeState::Degraded(GazeReason::Denied),
-                Some("starting") => GazeState::Starting,
-                _ => GazeState::LookingAtScreen,
-            };
-            post_state(&stop, &on_state, state);
+            post_state(&stop, &on_state, gaze::test_state(std::env::var("LIVAE_TEST_GAZE").ok().as_deref()));
             return Self { stop, ready, stalled, frame_seen, pending_visual, stall_filter };
         }
 
@@ -189,17 +181,11 @@ impl Session {
         if mock_camera() {
             return None;
         }
-        if self.frame_seen.swap(false, Ordering::Relaxed) {
-            self.stall_filter = LookAwayFilter::new(now - LookAwayFilter::WARMUP_SECS, MonitorLayout::default());
-            return None;
-        }
-        let s = self.stall_filter.check_stall_with_ready(now, self.ready.load(Ordering::Relaxed));
-        if matches!(s, GazeState::Degraded(GazeReason::Stalled)) {
+        let stalled = self.stall_filter.watch(now, self.frame_seen.swap(false, Ordering::Relaxed), self.ready.load(Ordering::Relaxed));
+        if stalled.is_some() {
             self.stalled.store(true, Ordering::SeqCst);
-            Some(s)
-        } else {
-            None
         }
+        stalled
     }
 
     pub fn stop(&mut self) {
@@ -284,18 +270,16 @@ impl MfApi {
     }
 }
 
+/// Media Foundation started on this thread; dropping it shuts it down, then COM.
 struct MfGuard {
     api: MfApi,
     com_ok: bool,
-    mf_ok: bool,
 }
 
 impl Drop for MfGuard {
     fn drop(&mut self) {
         unsafe {
-            if self.mf_ok {
-                let _ = (self.api.shutdown)();
-            }
+            let _ = (self.api.shutdown)();
             if self.com_ok {
                 CoUninitialize();
             }
@@ -330,9 +314,9 @@ fn run_mf_loop(
         }
         return Err(GazeReason::Unavailable);
     }
-    let guard = MfGuard { api, com_ok, mf_ok: true };
+    let guard = MfGuard { api, com_ok };
 
-    // Declared after `guard` so `reader` drops BEFORE `MFShutdown()` and `FreeLibrary()`.
+    // Declared after `guard`, so it drops before `MFShutdown()`.
     let reader = open_first_camera_reader(&guard.api)?;
     let (mut w, mut h, mut stride) = configure_rgb32(&guard.api, &reader)?;
     ready.store(true, Ordering::SeqCst);
@@ -472,6 +456,8 @@ fn open_first_camera_reader(api: &MfApi) -> Result<IMFSourceReader, GazeReason> 
             &mut reader_raw,
         );
         if hr.is_err() || reader_raw.is_null() {
+            // A reader shuts its camera down as it goes; without one that is ours to do, or the camera stays in use.
+            let _ = source.Shutdown();
             return Err(hr_to_reason(hr));
         }
         Ok(IMFSourceReader::from_raw(reader_raw))

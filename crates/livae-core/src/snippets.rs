@@ -6,6 +6,7 @@
 //! (`{date:%A}` takes a chrono format), `{clipboard}` is the copied text and `{cursor}` is where the caret ends.
 
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Snippet {
@@ -21,8 +22,8 @@ pub fn defaults() -> Vec<Snippet> {
     vec![snippet(":date", "{date}"), snippet(":time", "{time}"), snippet(":shrug", "¯\\_(ツ)_/¯")]
 }
 
-/// What to do in the app: erase `erase` characters (the trigger), type `text`, then move the caret `left` characters
-/// back (for `{cursor}`).
+/// What to do in the app: erase `erase` characters (the trigger), type `text`, then press Left `left` times (for
+/// `{cursor}`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expansion {
     pub erase: usize,
@@ -66,11 +67,13 @@ impl Expander {
     }
 }
 
-/// The snippet's text with its placeholders filled in, and how far `{cursor}` is from the end (in characters).
+/// The snippet's text with its placeholders filled in, and how far `{cursor}` is from the end, in presses of Left: an
+/// emoji made of several characters is one.
 pub fn render(text: &str, now: chrono::NaiveDateTime, clipboard: impl FnOnce() -> Option<String>) -> (String, usize) {
     let mut out = String::new();
     let mut cursor = None;
-    let mut clipboard = Some(clipboard);
+    // Read once, however often the snippet asks. A Windows line end would be typed as two breaks.
+    let copied = std::cell::LazyCell::new(|| clipboard().unwrap_or_default().replace("\r\n", "\n"));
     let mut rest = text;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
@@ -86,15 +89,15 @@ pub fn render(text: &str, now: chrono::NaiveDateTime, clipboard: impl FnOnce() -
             // A format chrono cannot read (a typo such as "%Q") stays as written.
             "date" => out.push_str(&stamp(now, format.unwrap_or("%d.%m.%Y")).unwrap_or_else(|| written.to_string())),
             "time" => out.push_str(&stamp(now, format.unwrap_or("%H:%M")).unwrap_or_else(|| written.to_string())),
-            "clipboard" => out.push_str(&clipboard.take().and_then(|f| f()).unwrap_or_default()),
-            "cursor" => cursor = Some(out.chars().count()),
+            "clipboard" => out.push_str(&copied),
+            "cursor" => cursor = Some(out.len()),
             // Not ours: keep it as written.
             _ => out.push_str(written),
         }
         rest = &after[close + 1..];
     }
     out.push_str(rest);
-    let left = cursor.map_or(0, |at| out.chars().count() - at);
+    let left = cursor.map_or(0, |at| out[at..].graphemes(true).count());
     (out, left)
 }
 
@@ -139,6 +142,24 @@ mod tests {
         assert_eq!(render("{name} and {", now, || None).0, "{name} and {");
         // A format that is not one (a typo, a time zone asked of a local time) stays as written, without a panic.
         assert_eq!(render("{date:%Q} {time:%H:%M %z} {time:%H}", now, || None).0, "{date:%Q} {time:%H:%M %z} 09");
+    }
+
+    #[test]
+    fn the_clipboard_fills_in_every_time_it_is_asked_for() {
+        let now = chrono::NaiveDateTime::default();
+        let link = "<a href=\"{clipboard}\">{clipboard}</a>";
+        assert_eq!(render(link, now, || Some("x.com".into())).0, "<a href=\"x.com\">x.com</a>");
+        assert_eq!(render(link, now, || None).0, "<a href=\"\"></a>");
+        // Not asked for: not read.
+        assert_eq!(render("plain", now, || panic!("read")).0, "plain");
+    }
+
+    #[test]
+    fn the_caret_steps_back_over_whole_characters() {
+        let now = chrono::NaiveDateTime::default();
+        assert_eq!(render("{cursor}❤️👨‍👩‍👧!", now, || None).1, 3);
+        // Two lines copied on Windows: one break, one step.
+        assert_eq!(render("{cursor}{clipboard}", now, || Some("a\r\nb".into())), ("a\nb".into(), 3));
     }
 
     #[test]

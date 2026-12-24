@@ -8,10 +8,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use livae_core::settings::Settings;
-use livae_core::sound::{equalizer_apo, pick};
+use livae_core::sound::{equalizer_apo, pick, SwitchGuard};
 use windows::core::{implement, interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -148,8 +148,8 @@ thread_local! {
     static WATCH: RefCell<Option<(IMMDeviceEnumerator, IMMNotificationClient)>> = const { RefCell::new(None) };
     /// A refresh is on its way (Windows sends changes in bursts, one per role).
     static PENDING: Cell<bool> = const { Cell::new(false) };
-    /// Livae's recent switches of the output and the microphone, and until when it stands down from fighting.
-    static GUARD: RefCell<[(Vec<std::time::Instant>, Option<std::time::Instant>); 2]> = const { RefCell::new([(Vec::new(), None), (Vec::new(), None)]) };
+    /// Livae's recent switches of the output and of the microphone.
+    static GUARD: RefCell<[SwitchGuard; 2]> = const { RefCell::new([SwitchGuard::new(), SwitchGuard::new()]) };
     static STATUS: RefCell<String> = const { RefCell::new(String::new()) };
     /// The output in use has a profile, but Equalizer APO is not installed on it, so nothing changes its sound.
     static NO_APO: Cell<bool> = const { Cell::new(false) };
@@ -184,30 +184,6 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     }
 }
 
-/// Switch to the chosen device, unless something switched away from it six times in ten seconds: then leave it
-/// for a minute rather than fight.
-fn switch_to(flow: EDataFlow, id: &str) {
-    let now = std::time::Instant::now();
-    let allowed = GUARD.with(|g| {
-        let mut g = g.borrow_mut();
-        let (times, until) = &mut g[usize::from(flow == eCapture)];
-        if until.is_some_and(|u| now < u) {
-            return false;
-        }
-        times.retain(|t| now.duration_since(*t).as_secs() < 10);
-        if times.len() >= 6 {
-            *until = Some(now + std::time::Duration::from_secs(60));
-            times.clear();
-            return false;
-        }
-        times.push(now);
-        true
-    });
-    if allowed {
-        use_device(id);
-    }
-}
-
 /// What the equaliser is doing, for the tray menu.
 pub fn status() -> String {
     STATUS.with(|s| if s.borrow().is_empty() { "Off".into() } else { s.borrow().clone() })
@@ -215,7 +191,7 @@ pub fn status() -> String {
 
 /// Put the chosen devices in use, then write the equaliser for Equalizer APO.
 pub fn refresh() {
-    let sound = config::get().sound;
+    let sound = config::with(|s| s.sound.clone());
     let outputs = devices(eRender);
     for (wanted, list, flow) in [(&sound.outputs, outputs.clone(), eRender), (&sound.inputs, devices(eCapture), eCapture)] {
         let connected: Vec<String> = list.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
@@ -223,7 +199,10 @@ pub fn refresh() {
             && let Some(d) = list.iter().find(|d| d.connected && d.name == name)
             && default_id(flow).as_deref() != Some(d.id.as_str())
         {
-            switch_to(flow, &d.id);
+            // Left alone for a minute when something keeps switching away from it.
+            if GUARD.with_borrow_mut(|g| g[usize::from(flow == eCapture)].allow(std::time::Instant::now())) {
+                use_device(&d.id);
+            }
         }
     }
     let (line, no_apo) = write_apo(&sound, &outputs);
@@ -307,6 +286,14 @@ pub fn dump() -> String {
     s
 }
 
+/// A text file, empty when there is none; None when it is there but cannot be read, or is not UTF-8.
+fn text_of(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        read => read.ok(),
+    }
+}
+
 /// Write `livae.txt` beside Equalizer APO's `config.txt` and include it there once; the status line to show, and
 /// whether the output in use still needs Equalizer APO installed on it.
 fn write_apo(sound: &livae_core::sound::Sound, outputs: &[Device]) -> (String, bool) {
@@ -321,7 +308,8 @@ fn write_apo(sound: &livae_core::sound::Sound, outputs: &[Device]) -> (String, b
         return ("Cannot write to Equalizer APO's config folder".into(), false);
     }
     let main = folder.join("config.txt");
-    let current = std::fs::read_to_string(&main).unwrap_or_default();
+    // The owner's own file: one that cannot be read must never be taken for an empty one and written over.
+    let Some(current) = text_of(&main) else { return ("Cannot read Equalizer APO's config.txt (save it as UTF-8)".into(), false) };
     let fixed = livae_core::sound::include_livae(&current);
     if fixed != current && livae_core::write_atomic(&main, fixed.as_bytes()).is_err() {
         return ("Cannot add Livae to Equalizer APO's config.txt".into(), false);
@@ -335,5 +323,21 @@ fn write_apo(sound: &livae_core::sound::Sound, outputs: &[Device]) -> (String, b
         Ok(Some(_)) => (format!("Not running: Equalizer APO is not installed on {}", d.name), true),
         Ok(None) => (format!("Nothing to change on {}", d.name), false),
         Err(e) => (e, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_config_counts_as_an_empty_one() {
+        let path = std::env::temp_dir().join(format!("livae-apo-{}.txt", std::process::id()));
+        assert_eq!(text_of(&path).as_deref(), Some(""));
+        std::fs::write(&path, "Preamp: -6 dB\r\n").unwrap();
+        assert_eq!(text_of(&path).as_deref(), Some("Preamp: -6 dB\r\n"));
+        std::fs::write(&path, b"# C\xe3\x9ati\r\n").unwrap();
+        assert_eq!(text_of(&path), None, "saved in the system's own code page");
+        std::fs::remove_file(&path).unwrap();
     }
 }

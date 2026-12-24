@@ -14,12 +14,11 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{sel, AnyThread, MainThreadOnly};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{sel, AnyThread};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSDeviceRGBColorSpace, NSEvent, NSFont, NSGlassEffectContainerView,
-    NSGraphicsContext, NSImage, NSImageScaling, NSImageView, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
-    NSTextAlignment, NSTextField, NSView, NSWorkspace,
+    NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSDeviceRGBColorSpace, NSEvent, NSFont, NSGraphicsContext, NSImage, NSImageScaling, NSImageView,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
 use livae_core::history::{self, hash_of, Clip, History, Kind, MAX_IMAGE, MAX_TEXT};
@@ -75,7 +74,6 @@ pub struct Clipboard {
     capsule: Glass,
     card: Glass,
     field: Retained<NSTextField>,
-    caret: crate::caret::Caret,
     rows: Vec<Row>,
     /// The selected row's lit lane; one view that slides between rows.
     band: Retained<NSImageView>,
@@ -218,18 +216,9 @@ pub fn install(mtm: MainThreadMarker) {
     let f = field.frame();
     field.setFrame(NSRect::new(NSPoint::new(TEXT_X - 2.0, f.origin.y), NSSize::new(WIDTH - TEXT_X - 18.0, f.size.height)));
     capsule.content.addSubview(&field);
-    let caret = crate::caret::Caret::new(mtm, &capsule.content, QUERY + 6.0);
 
     let card = Glass::new(mtm, CARD_RADIUS, s.glass.max(0.6) * 0.85);
-    let list = List::new(mtm, Owner::Clipboard);
-    // No autoresizing: layout() sets the frame; a stretchy mask on top of that shrank it twice inside the glass.
-    card.content.addSubview(&list);
-    // The card's shape clips the lane, which runs into the panel's edge.
-    list.setWantsLayer(true);
-    if let Some(layer) = list.layer() {
-        layer.setCornerRadius(CARD_RADIUS);
-        layer.setMasksToBounds(true);
-    }
+    let list = List::on_card(mtm, Owner::Clipboard, &card, CARD_RADIUS);
     let band = ui::lane(mtm);
     list.addSubview(&band);
     let sep = ui::hairline(mtm, &ui::white(1.0));
@@ -270,20 +259,7 @@ pub fn install(mtm: MainThreadMarker) {
         })
         .collect();
 
-    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, FIELD_H));
-    let inner = NSView::initWithFrame(NSView::alloc(mtm), rect);
-    inner.addSubview(&capsule.root);
-    inner.addSubview(&card.root);
-    let root: Retained<NSView> = if AnyClass::get(c"NSGlassEffectContainerView").is_some() {
-        let c = NSGlassEffectContainerView::new(mtm);
-        c.setSpacing(GAP / 2.0);
-        inner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
-        c.setContentView(Some(&inner));
-        Retained::into_super(c)
-    } else {
-        inner
-    };
-    panel.setContentView(Some(&root));
+    panel.setContentView(Some(&crate::glass::together(mtm, &capsule, &card, NSSize::new(WIDTH, FIELD_H), GAP)));
 
     let mut history = History::new(history::load(&store_file()));
     history.reclassify();
@@ -293,7 +269,6 @@ pub fn install(mtm: MainThreadMarker) {
         panel,
         capsule,
         card,
-        caret,
         field,
         rows,
         band,
@@ -360,6 +335,13 @@ fn front_bundle() -> String {
         .unwrap_or_default()
 }
 
+/// A short confirmation just above the mouse.
+fn say(text: &str) {
+    let mouse = NSEvent::mouseLocation();
+    crate::hud::show(text, NSPoint::new(mouse.x, mouse.y + 40.0));
+}
+
+/// Settings, Clipboard, Never record from.
 fn is_ignored_bundle(bundle: &str) -> bool {
     !bundle.is_empty() && config::with(|c| c.ignore_apps.iter().any(|b| b.eq_ignore_ascii_case(bundle)))
 }
@@ -458,8 +440,8 @@ impl Clipboard {
         }
         let front = NSWorkspace::sharedWorkspace().frontmostApplication();
         let bundle = front.as_ref().and_then(|a| a.bundleIdentifier()).map(|b| b.to_string()).unwrap_or_default();
-        if !bundle.is_empty() && config::get().ignore_apps.iter().any(|b| b.eq_ignore_ascii_case(&bundle)) {
-            return; // Settings → Clipboard → Never record
+        if is_ignored_bundle(&bundle) {
+            return;
         }
         let app = front.and_then(|a| a.localizedName()).map(|n| n.to_string()).unwrap_or_default();
         let has = |t: &str| types.iter().any(|x| x == t);
@@ -561,7 +543,7 @@ impl Clipboard {
         // It falls a short way onto its place at the text cursor.
         crate::motion::drop_in(&self.panel, &self.parts(), livae_core::motion::CLIP_DROP_Y);
         self.panel.makeFirstResponder(Some(&self.field));
-        self.caret.place(&self.field);
+        ui::color_caret(&self.field);
     }
 
     /// What moves when the clipboard comes and goes: the capsule, the card, and each row on screen.
@@ -577,7 +559,7 @@ impl Clipboard {
     /// The caret moved without a text change (arrow keys, a click in the field).
     pub fn caret_moved(&self) {
         if crate::motion::shown(&self.panel) {
-            self.caret.place(&self.field);
+            ui::color_caret(&self.field);
         }
     }
 
@@ -803,8 +785,7 @@ impl Clipboard {
         self.forget_images(image);
         self.save();
         self.filter();
-        let mouse = NSEvent::mouseLocation();
-        crate::hud::show("Image file is gone", NSPoint::new(mouse.x, mouse.y + 40.0));
+        say("Image file is gone");
     }
 
     /// Put the item back on the clipboard and paste it into the app in front.
@@ -862,27 +843,24 @@ impl Clipboard {
         self.history.touch(i, history::now());
         self.save();
         self.hide();
-        let mouse = NSEvent::mouseLocation();
         if !then_paste {
-            crate::hud::show("Copied", NSPoint::new(mouse.x, mouse.y + 40.0));
-            return;
+            return say("Copied");
         }
-        if config::get().paste && !crate::access::trusted() {
+        let paste = config::get().paste;
+        if paste && !crate::access::trusted() {
             // Ask once per run; the item is on the clipboard either way.
             thread_local! { static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
             if !ASKED.with(|a| a.replace(true)) {
                 crate::access::request();
             }
         }
-        if !(config::get().paste && crate::access::trusted()) {
-            crate::hud::show("Copied. Press ⌘V to paste", NSPoint::new(mouse.x, mouse.y + 40.0));
-        } else if NSWorkspace::sharedWorkspace().frontmostApplication().and_then(|a| a.bundleIdentifier()).is_some_and(|b| b.to_string() == "com.mateus.livae") {
-            // Livae itself is in front (Settings was open): ⌘V would land nowhere.
-            crate::hud::show("Copied. Press ⌘V to paste", NSPoint::new(mouse.x, mouse.y + 40.0));
-        } else {
+        // With Livae itself in front (Settings was open) ⌘V would land nowhere.
+        if paste && crate::access::trusted() && front_bundle() != "com.mateus.livae" {
             // Let the app in front settle before the keystroke.
             let after = dispatch2::DispatchTime::NOW.time(60_000_000);
             let _ = dispatch2::DispatchQueue::main().after(after, crate::access::post_paste);
+        } else {
+            say("Copied. Press ⌘V to paste");
         }
     }
 
@@ -939,6 +917,7 @@ impl Clipboard {
                 row.time.setStringValue(&NSString::from_str(if on { action } else { &age }));
                 row.time.setTextColor(Some(&ui::rgb(if on { SECONDARY } else { TERTIARY })));
                 let time_w = { use objc2_app_kit::NSAttributedStringNSStringDrawing; row.time.attributedStringValue().size().width };
+                // The pin sits right before the time text, not before the time column.
                 let p = row.pin.frame();
                 row.pin.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - time_w - 18.0, p.origin.y), p.size));
             }
@@ -948,7 +927,7 @@ impl Clipboard {
             Some((y, h)) => ui::place_lane(&self.band, NSRect::new(NSPoint::new(0.0, y), NSSize::new(WIDTH - INSET, h)), animate),
             None => self.band.setHidden(true),
         }
-        self.caret.place(&self.field);
+        ui::color_caret(&self.field);
     }
 
     fn layout(&mut self) {
@@ -996,17 +975,13 @@ impl Clipboard {
             let clip = &self.history.clips[visible[slot]];
             // Everything but the text, which can be up to 1 MB.
             let clip = Clip { text: clip.text.chars().take(400).collect(), image: clip.image.clone(), app: clip.app.clone(), ..*clip };
-            row.title.setTextColor(Some(&ui::rgb(TEXT)));
+            // The title's colour, the time's words and the pin's x follow the selection: see `paint_selection` below.
             let font = if clip.kind == Kind::Code { NSFont::monospacedSystemFontOfSize_weight(14.0, 0.0) } else { crate::font::regular(16.0) };
             row.title.setFont(Some(&font));
-            row.time.setHidden(false);
             *row.age.borrow_mut() = history::ago(history::now(), clip.time);
-            row.time.setStringValue(&NSString::from_str(&row.age.borrow()));
             row.time.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - 72.0, mid - 9.0), NSSize::new(72.0, 18.0)));
             row.pin.setHidden(!clip.pinned);
-            // The pin sits right before the time text, not before the time column.
-            let time_w = { use objc2_app_kit::NSAttributedStringNSStringDrawing; row.time.attributedStringValue().size().width };
-            row.pin.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - time_w - 18.0, mid - 6.0), NSSize::new(12.0, 12.0)));
+            row.pin.setFrame(NSRect::new(NSPoint::new(0.0, mid - 6.0), NSSize::new(12.0, 12.0)));
             let text_right = WIDTH - EDGE - 72.0 - 12.0;
             match clip.kind {
                 Kind::Image => {
@@ -1058,10 +1033,7 @@ impl Clipboard {
                 row.detail.setFrame(NSRect::new(NSPoint::new(dx, mid - 9.0), NSSize::new((text_right - dx).max(0.0), 18.0)));
                 continue;
             }
-            let shown_text = match clip.kind {
-                Kind::File => ui::tilde(&clip.text),
-                _ => clip.text.trim().lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join("\n"),
-            };
+            let shown_text = clip.text.trim().lines().map(str::trim).filter(|l| !l.is_empty()).take(2).collect::<Vec<_>>().join("\n");
             row.title.setStringValue(&NSString::from_str(&shown_text));
             let th = if rh > 44.0 { 42.0 } else { 22.0 };
             let tx = if clip.kind == Kind::Color { TEXT_X + 28.0 } else { TEXT_X };

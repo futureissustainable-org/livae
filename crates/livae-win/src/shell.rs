@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICBitmapUsePremultipliedAlpha, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{
@@ -54,6 +55,16 @@ pub fn known_folder(id: &GUID) -> Option<PathBuf> {
 /// Desktop, Documents and Downloads, wherever OneDrive or the user moved them.
 pub fn user_folders() -> Vec<PathBuf> {
     [FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads].iter().filter_map(known_folder).collect()
+}
+
+/// Where Settings, Personalization keeps its switches.
+pub const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+/// One of those switches, when it is set.
+pub fn personalization(name: PCWSTR) -> Option<u32> {
+    let (mut v, mut size) = (0u32, size_of::<u32>() as u32);
+    let got = unsafe { RegGetValueW(HKEY_CURRENT_USER, PERSONALIZE, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut size)) };
+    got.is_ok().then_some(v)
 }
 
 /// Open a file, folder, shortcut, `shell:` name or URL with its default handler.
@@ -218,19 +229,27 @@ pub fn startup_link(install: bool) -> Result<PathBuf, String> {
 }
 
 /// Every app in Start's "All apps" (Store apps included) as (name, parsing name); open one with
-/// `shell:AppsFolder\<parsing name>`. Slow-ish: call it off the UI thread (it sets up COM itself).
+/// `shell:AppsFolder\<parsing name>`. Slow-ish: call it off the UI thread (it sets up COM itself, and puts it away).
 pub fn apps_folder() -> Vec<(String, String)> {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let apps = list_apps();
+        if com {
+            CoUninitialize();
+        }
+        apps
+    }
+}
+
+fn list_apps() -> Vec<(String, String)> {
     let mut out = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return out };
         let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
         loop {
             let mut batch: [Option<IShellItem>; 32] = Default::default();
             let mut got = 0u32;
-            if items.Next(&mut batch, Some(&mut got)).is_err() && got == 0 {
-                break;
-            }
+            let _ = items.Next(&mut batch, Some(&mut got));
             if got == 0 {
                 break;
             }
@@ -363,7 +382,7 @@ pub fn picture(key: &str, source: &str, px: (u32, u32), notify: HWND) -> Option<
 
 fn make_picture(source: &str, px: (u32, u32)) -> Option<Pixels> {
     if let Some(path) = source.strip_prefix("thumb:") {
-        return decode_file(Path::new(path), Some(px), true);
+        return decode_file(Path::new(path), Some(px));
     }
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(source), None).ok()?;
@@ -431,12 +450,13 @@ pub fn decode(bytes: &[u8]) -> Option<Pixels> {
     }
 }
 
-pub fn decode_file(path: &Path, fit: Option<(u32, u32)>, premultiplied: bool) -> Option<Pixels> {
+/// An image file for drawing (premultiplied), scaled to exactly `fit` when given.
+pub fn decode_file(path: &Path, fit: Option<(u32, u32)>) -> Option<Pixels> {
     unsafe {
         let f = wic()?;
         let decoder = f.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
-        read(&frame.cast().ok()?, fit, premultiplied)
+        read(&frame.cast().ok()?, fit, true)
     }
 }
 

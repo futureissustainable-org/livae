@@ -89,7 +89,7 @@ pub struct App {
 /// Every `.app` in the usual folders and one level of subfolders (e.g. `/Applications/Adobe Photoshop 2025/`),
 /// one per name (the first folder wins), sorted by name.
 pub fn scan() -> Vec<App> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::config::home();
     let roots = [
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
@@ -136,76 +136,47 @@ pub fn scan() -> Vec<App> {
     out
 }
 
-/// Open counts per item key (app name or file path), kept in `usage.tsv` as "count<TAB>key" lines.
-pub struct Usage {
-    counts: HashMap<String, u32>,
+/// How often each item was opened (`livae_core::usage`), kept in `usage.tsv`.
+pub struct Usage(livae_core::usage::Usage);
+
+fn usage_file() -> PathBuf {
+    support_dir().join("usage.tsv")
 }
 
 impl Usage {
     pub fn load() -> Self {
-        let counts = std::fs::read_to_string(support_dir().join("usage.tsv"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('\t').and_then(|(n, k)| Some((k.to_string(), n.parse().ok()?))))
-            .collect();
-        Self { counts }
+        Self(livae_core::usage::Usage::load(&usage_file()))
     }
 
-    /// Ranking bonus: frequent items win close matches, without burying a better text match.
     pub fn boost(&self, key: &str) -> u32 {
-        self.counts.get(key).map_or(0, |&n| 30 * (n.min(20)))
+        self.0.boost(key)
     }
 
+    /// Count one more use and save it (a test copy counts in memory only).
     pub fn bump(&mut self, key: &str) {
-        *self.counts.entry(key.to_string()).or_default() += 1;
-        if crate::app::test_mode() {
-            return;
+        self.0.bump(key);
+        if !crate::app::test_mode() {
+            let _ = self.0.save(&usage_file());
         }
-        let mut lines: Vec<_> = self.counts.iter().collect();
-        lines.sort_by(|a, b| b.1.cmp(a.1));
-        let text: String = lines.iter().take(500).map(|(k, n)| format!("{n}\t{k}\n")).collect();
-        let _ = std::fs::write(support_dir().join("usage.tsv"), text);
     }
 }
 
 /// Seed ranking from macOS's own record of when each app was last opened (Spotlight's kMDItemLastUsedDate),
 /// so a fresh install already ranks the apps you use. Blocking: call it off the main thread.
 pub fn recent_scores(apps: Vec<(String, PathBuf)>, out: std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>) {
-    {
-        let Ok(o) = std::process::Command::new("/usr/bin/mdls").arg("-name").arg("kMDItemLastUsedDate").arg("-raw").args(apps.iter().map(|(_, p)| p)).output() else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&o.stdout).to_string();
-        // -raw prints the values separated by NUL; "(null)" when never used.
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let mut scores = HashMap::new();
-        for ((name, _), value) in apps.iter().zip(text.split('\0')) {
-            let Some(day) = value.get(0..10) else { continue };
-            let parts: Vec<i64> = day.split('-').filter_map(|p| p.parse().ok()).collect();
-            if parts.len() != 3 {
-                continue;
-            }
-            // Days since 1970 for a calendar date (civil-from-days inverse).
-            let (y, m, d) = (parts[0] - if parts[1] <= 2 { 1 } else { 0 }, parts[1], parts[2]);
-            let era = y.div_euclid(400);
-            let yoe = y - era * 400;
-            let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            let days = era * 146_097 + doe - 719_468;
-            let age = (now / 86_400 - days).max(0);
-            let score = match age {
-                0..=2 => 160,
-                3..=7 => 120,
-                8..=30 => 70,
-                31..=180 => 25,
-                _ => 0,
-            };
-            if score > 0 {
-                scores.insert(name.clone(), score);
-            }
+    let Ok(o) = std::process::Command::new("/usr/bin/mdls").arg("-name").arg("kMDItemLastUsedDate").arg("-raw").args(apps.iter().map(|(_, p)| p)).output() else {
+        return;
+    };
+    // -raw prints the values separated by NUL; "(null)" when never used.
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut scores = HashMap::new();
+    for ((name, _), last) in apps.iter().zip(text.split('\0')) {
+        let score = livae_core::usage::recency(last);
+        if score > 0 {
+            scores.insert(name.clone(), score);
         }
-        if let Ok(mut r) = out.lock() {
-            *r = scores;
-        }
+    }
+    if let Ok(mut r) = out.lock() {
+        *r = scores;
     }
 }

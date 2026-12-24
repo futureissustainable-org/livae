@@ -29,7 +29,7 @@ use objc2_core_video::{
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
 };
-use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 
 /// Target inference cadence during an active break (~15 Hz for fluid Rangefinder tracking).
 const FRAME_INTERVAL: Duration = Duration::from_millis(66);
@@ -61,11 +61,7 @@ pub fn allow(done: fn()) {
             });
             unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &block) };
         }
-        CameraAccess::Denied => {
-            if let Some(url) = NSURL::URLWithString(ns_string!("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")) {
-                objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
-            }
-        }
+        CameraAccess::Denied => crate::access::open_privacy("Privacy_Camera"),
     }
 }
 
@@ -148,13 +144,7 @@ define_class!(
             let recovered = w.stalled.swap(false, Ordering::SeqCst);
             if state != w.last_sent || recovered {
                 w.last_sent = state;
-                let cb = w.on_state.clone();
-                let stop_cb = w.stop.clone();
-                DispatchQueue::main().exec_async(move || {
-                    if !stop_cb.load(Ordering::SeqCst) {
-                        cb(state);
-                    }
-                });
+                post_state(&w.stop, &w.on_state, state);
             }
 
             let luma_u8 = rangefinder::build_rangefinder_luma(&w.rgb, width, height, mesh.as_ref());
@@ -266,15 +256,7 @@ impl Session {
 
         // A `--test` copy never opens the real webcam unless `LIVAE_TEST_CAMERA` is set; `LIVAE_TEST_GAZE` picks any state.
         if mock_camera() {
-            let state = match std::env::var("LIVAE_TEST_GAZE").ok().as_deref() {
-                Some("away") => GazeState::LookingAway,
-                Some("down") => GazeState::GlancingDown,
-                Some("dark") => GazeState::Degraded(GazeReason::TooDark),
-                Some("denied") => GazeState::Degraded(GazeReason::Denied),
-                Some("starting") => GazeState::Starting,
-                _ => GazeState::LookingAtScreen,
-            };
-            post_state(&stop, &on_state, state);
+            post_state(&stop, &on_state, gaze::test_state(std::env::var("LIVAE_TEST_GAZE").ok().as_deref()));
             return Self { stop, ready, stalled, running, pending_visual, stall_filter, last_frame_seen };
         }
 
@@ -307,12 +289,7 @@ impl Session {
         std::thread::spawn(move || {
             let engine = match GazeEngine::load(&support_dir) {
                 Ok(e) => e,
-                Err(reason) => {
-                    if !stop_bg.load(Ordering::Relaxed) {
-                        post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason));
-                    }
-                    return;
-                }
+                Err(reason) => return post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason)),
             };
             if stop_bg.load(Ordering::Relaxed) {
                 return;
@@ -335,11 +312,7 @@ impl Session {
                         r.delegate.clear();
                     }
                 }
-                Err(reason) => {
-                    if !stop_bg.load(Ordering::Relaxed) {
-                        post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason));
-                    }
-                }
+                Err(reason) => post_state(&stop_bg, &cb_bg, GazeState::Degraded(reason)),
             }
         });
 
@@ -351,18 +324,11 @@ impl Session {
         if mock_camera() {
             return None;
         }
-        if self.last_frame_seen.swap(false, Ordering::Relaxed) {
-            // Keep stall timer alive whenever callbacks are flowing.
-            self.stall_filter = LookAwayFilter::new(now - LookAwayFilter::WARMUP_SECS, MonitorLayout::default());
-            return None;
-        }
-        let s = self.stall_filter.check_stall_with_ready(now, self.ready.load(Ordering::Relaxed));
-        if matches!(s, GazeState::Degraded(GazeReason::Stalled)) {
+        let state = self.stall_filter.watch(now, self.last_frame_seen.swap(false, Ordering::Relaxed), self.ready.load(Ordering::Relaxed));
+        if state.is_some() {
             self.stalled.store(true, Ordering::SeqCst);
-            Some(s)
-        } else {
-            None
         }
+        state
     }
 
     pub fn stop(&mut self) {

@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyClass;
-use objc2::{sel, MainThreadOnly};
+use objc2::sel;
 use livae_core::answers::Answer;
 use livae_core::commands::{Command, Def};
 use livae_core::quicklinks::{self, Hit};
@@ -25,8 +24,7 @@ use livae_core::search::rank_words_scored;
 use livae_core::settings::Platform;
 use livae_core::icons::Icon;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSEvent, NSFont, NSGlassEffectContainerView, NSImage, NSImageView, NSPasteboard, NSPasteboardTypeString,
-    NSRunningApplication, NSTextAlignment, NSTextField, NSView, NSWorkspace,
+    NSEvent, NSFont, NSImage, NSImageView, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL};
 
@@ -103,14 +101,12 @@ pub struct Launcher {
     field: Retained<NSTextField>,
     field_font: Retained<NSFont>,
     search_icon: Retained<NSImageView>,
-    caret: crate::caret::Caret,
     rows: Vec<Row>,
     /// The selected row's lit lane; one view that slides between rows.
     band: Retained<NSImageView>,
     /// Hairlines between the empty search's groups, and the row each sits on top of.
     seps: Vec<(Retained<NSImageView>, Option<usize>)>,
     apps: Vec<App>,
-    names: Vec<String>,
     usage: Usage,
     icons: HashMap<String, Retained<NSImage>>,
     items: Vec<Item>,
@@ -133,6 +129,8 @@ pub struct Launcher {
     front: Option<Retained<NSRunningApplication>>,
     /// A command that asks for a second Enter, after the first.
     armed: Option<usize>,
+    /// The words of the row a right-click menu is open on (see `menu_action`).
+    menu_row: Option<(String, String)>,
     _controller: Retained<Controller>,
     _list: Retained<List>,
 }
@@ -194,17 +192,8 @@ pub fn install(mtm: MainThreadMarker) {
     capsule.content.addSubview(&search_icon);
     capsule.content.addSubview(&field);
 
-    let capsule_content = capsule.content.clone();
     let card = Glass::tinted(mtm, CARD_RADIUS, s.glass.max(0.35), crate::glass::Tint::Card);
-    let list = List::new(mtm, Owner::Launcher);
-    // No autoresizing: layout() sets the frame; a stretchy mask on top of that shrank it twice inside the glass.
-    card.content.addSubview(&list);
-    // The card's shape clips the lane, which runs into the panel's edge.
-    list.setWantsLayer(true);
-    if let Some(layer) = list.layer() {
-        layer.setCornerRadius(CARD_RADIUS);
-        layer.setMasksToBounds(true);
-    }
+    let list = List::on_card(mtm, Owner::Launcher, &card, CARD_RADIUS);
     let band = ui::lane(mtm);
     list.addSubview(&band);
     let seps = (0..2)
@@ -230,25 +219,8 @@ pub fn install(mtm: MainThreadMarker) {
         })
         .collect();
 
-    // Both shapes in one glass container, so they render and move as one Liquid Glass surface.
-    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, FIELD_H));
-    let inner = NSView::initWithFrame(NSView::alloc(mtm), rect);
-    inner.addSubview(&capsule.root);
-    inner.addSubview(&card.root);
-    let root: Retained<NSView> = if AnyClass::get(c"NSGlassEffectContainerView").is_some() {
-        let c = NSGlassEffectContainerView::new(mtm);
-        c.setSpacing(GAP / 2.0);
-        inner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
-        c.setContentView(Some(&inner));
-        Retained::into_super(c)
-    } else {
-        inner
-    };
-    panel.setContentView(Some(&root));
+    panel.setContentView(Some(&crate::glass::together(mtm, &capsule, &card, NSSize::new(WIDTH, FIELD_H), GAP)));
 
-    // Scan installed apps off the main thread so launch stays instant; populate and refresh if open.
-    let apps = Vec::new();
-    let names = Vec::new();
     let launcher = Launcher {
         mtm,
         panel,
@@ -257,12 +229,10 @@ pub fn install(mtm: MainThreadMarker) {
         field,
         field_font,
         search_icon,
-        caret: crate::caret::Caret::new(mtm, &capsule_content, QUERY + 6.0),
         rows,
         band,
         seps,
-        apps,
-        names,
+        apps: Vec::new(),
         usage: Usage::load(),
         icons: HashMap::new(),
         items: Vec::new(),
@@ -278,25 +248,13 @@ pub fn install(mtm: MainThreadMarker) {
         card_h: 0.0,
         front: None,
         armed: None,
+        menu_row: None,
         _controller: controller,
         _list: list,
     };
-    let init_recent = launcher.recent.clone();
+    // Installed apps are found off the main thread, so launch stays instant.
+    launcher.rescan_apps();
     LAUNCHER.with(|cell| *cell.borrow_mut() = Some(launcher));
-    std::thread::spawn(move || {
-        let scanned = apps::scan();
-        apps::recent_scores(scanned.iter().map(|a| (a.name.clone(), a.path.clone())).collect(), init_recent);
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            with(|l| {
-                l.names = scanned.iter().map(|a| a.name.clone()).collect();
-                l.apps = scanned;
-                if l.panel.isVisible() || crate::app::test_mode() {
-                    let q = l.field.stringValue().to_string();
-                    l.rebuild(&q);
-                }
-            });
-        });
-    });
     // Moving the caret with the arrow keys or the mouse changes no text: follow it here.
     let moved = block2::RcBlock::new(|_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
         with(|l| {
@@ -357,7 +315,7 @@ impl Launcher {
         self.paint_field();
     }
 
-    /// Apps installed or removed since the last open, found off the main thread so the panel opens at once.
+    /// Apps installed or removed since the last look, found off the main thread so the panel opens at once.
     fn rescan_apps(&self) {
         let recent = self.recent.clone();
         std::thread::spawn(move || {
@@ -365,17 +323,19 @@ impl Launcher {
             apps::recent_scores(fresh.iter().map(|a| (a.name.clone(), a.path.clone())).collect(), recent);
             dispatch2::DispatchQueue::main().exec_async(move || {
                 with(|l| {
-                    let names: Vec<String> = fresh.iter().map(|a| a.name.clone()).collect();
-                    let changed = names != l.names;
-                    if changed {
-                        l.apps = fresh;
-                        l.names = names;
-                    }
+                    let changed = !fresh.iter().map(|a| &a.name).eq(l.apps.iter().map(|a| &a.name));
                     // New apps, or fresh "last opened" dates for the most used row: redraw what is open.
                     let q = l.field.stringValue().to_string();
                     let empty_with_recents = q.trim().is_empty() && l.scope == Scope::All && config::get().recent_apps;
-                    if l.panel.isVisible() && l.scope != Scope::Files && (changed || empty_with_recents) {
-                        l.rebuild(&q);
+                    let open = l.panel.isVisible() || crate::app::test_mode();
+                    let redraw = open && l.scope != Scope::Files && (changed || empty_with_recents);
+                    // Before the apps change places: the rows name them by their place.
+                    let kept = if redraw { l.kept() } else { None };
+                    if changed {
+                        l.apps = fresh;
+                    }
+                    if redraw {
+                        l.rebuild_keeping(&q, kept);
                     }
                 })
             });
@@ -457,11 +417,7 @@ impl Launcher {
 
     /// Right click on an app or a file: open, show in Finder, copy the path, move to the Trash.
     pub fn menu_items(&mut self, y: f64) -> Vec<(&'static str, isize)> {
-        let slot = ((self.card_h - INSET - y) / ROW_H).floor();
-        if slot < 0.0 {
-            return Vec::new();
-        }
-        let i = self.first + slot as usize;
+        let Some(i) = self.slot(y) else { return Vec::new() };
         let row = match self.items.get(i) {
             Some(Item::App(a)) if self.apps[*a].url.is_some() => row_menu::Row::System { program: false },
             Some(Item::App(a)) => row_menu::Row::App { file: Some(&self.apps[*a].path), elevates: false },
@@ -470,11 +426,16 @@ impl Launcher {
         };
         let items = row_menu::actions(row, Platform::Mac).into_iter().map(|a| (a.label(Platform::Mac), 11 + a.id() as isize)).collect();
         self.selected = i;
+        self.menu_row = Some(self.texts(i, &self.items[i]));
         self.paint_selection(false);
         items
     }
 
+    /// Files or apps may have arrived while the menu was open and moved the rows: it acts on the row it was opened
+    /// on, or on nothing (Move to Trash must never meet another file).
     pub fn menu_action(&mut self, tag: isize) {
+        let Some(i) = self.menu_row.take().and_then(|words| self.row_of(&words)) else { return };
+        self.selected = i;
         let path = match self.items.get(self.selected) {
             Some(Item::App(a)) => self.apps[*a].path.clone(),
             Some(Item::File(p)) => p.clone(),
@@ -502,27 +463,23 @@ impl Launcher {
                 self.files.retain(|p| *p != path);
                 if let Some(a) = self.apps.iter().position(|a| a.path == path && a.url.is_none()) {
                     self.apps.remove(a);
-                    self.names.remove(a);
                 }
                 let q = self.field.stringValue().to_string();
                 self.rebuild(&q);
-                if self.selected >= config::get().rows() {
-                    self.first = self.selected + 1 - config::get().rows();
-                    self.layout();
-                }
             }
             Action::RunAsAdmin | Action::Uninstall => {}
         }
     }
 
-    /// Mouse over the list: hover selects, click opens.
-    /// The row under `y` (points up from the list's bottom).
+    /// The row under `y` (points up from the list's bottom). None in the space under the last row: the next item is
+    /// there, but off screen.
     fn slot(&self, y: f64) -> Option<usize> {
         let slot = ((self.card_h - INSET - y) / ROW_H).floor();
         let i = self.first + slot as usize;
-        (slot >= 0.0 && i < self.items.len()).then_some(i)
+        (slot >= 0.0 && slot < config::get().rows() as f64 && i < self.items.len()).then_some(i)
     }
 
+    /// Mouse over the list: hover selects, click opens.
     pub fn pointer(&mut self, y: f64, click: bool) {
         let Some(i) = self.slot(y) else { return };
         if click {
@@ -586,7 +543,7 @@ impl Launcher {
 
     /// The caret at the insertion point; the capsule holds only the query.
     fn paint_field(&self) {
-        self.caret.place(&self.field);
+        ui::color_caret(&self.field);
     }
 
     fn leave_scope_if_empty(&mut self) -> bool {
@@ -691,10 +648,11 @@ impl Launcher {
             }
         }
         items.truncate(MAX_ITEMS);
-        self.first = 0;
         self.armed = None;
         self.items = items;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        // From the top, or as far down as it takes to show the selected row.
+        self.first = (self.selected + 1).saturating_sub(config::get().rows());
         self.layout();
     }
 
@@ -818,15 +776,26 @@ impl Launcher {
         self.searching = false;
         self.files = files;
         let q = self.field.stringValue().to_string();
-        self.rebuild_keeping_selection(&q);
+        let kept = self.kept();
+        self.rebuild_keeping(&q, kept);
     }
 
-    /// Build the list again for the same query (file results came in): the row the user moved to stays selected
-    /// when files slot in above it. On the first row the selection stays on top, with the best match.
-    fn rebuild_keeping_selection(&mut self, q: &str) {
-        let kept = self.items.get(self.selected).filter(|_| self.selected > 0).map(|item| self.texts(self.selected, item));
+    /// The words of the row the user moved to; None on the first row, where the selection stays on top, with the
+    /// best match.
+    fn kept(&self) -> Option<(String, String)> {
+        self.items.get(self.selected).filter(|_| self.selected > 0).map(|item| self.texts(self.selected, item))
+    }
+
+    /// The row that says `words`.
+    fn row_of(&self, words: &(String, String)) -> Option<usize> {
+        (0..self.items.len()).find(|&i| self.texts(i, &self.items[i]) == *words)
+    }
+
+    /// Build the list again for the same query (files or apps came in): the `kept` row stays selected when others
+    /// slot in above it.
+    fn rebuild_keeping(&mut self, q: &str, kept: Option<(String, String)>) {
         self.rebuild(q);
-        let found = kept.and_then(|kept| (0..self.items.len()).find(|&i| self.texts(i, &self.items[i]) == kept));
+        let found = kept.and_then(|words| self.row_of(&words));
         if let Some(i) = found.filter(|&i| i != self.selected) {
             self.selected = i;
             self.first = (i + 1).saturating_sub(config::get().rows());
@@ -1063,7 +1032,6 @@ impl Launcher {
         self.card.root.setHidden(n == 0);
         self._list.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, card_h)));
 
-        let _home = config::home().to_string_lossy().to_string();
         let tint = ui::rgb(SECONDARY);
         let mut file_rows: Vec<(usize, f64, f64)> = Vec::new(); // (slot, name width, y)
         for slot in 0..self.rows.len() {
@@ -1133,7 +1101,7 @@ impl Launcher {
             let (ty, th) = if answer { (y + 7.0, 30.0) } else { (y + 11.0, 22.0) };
             row.title.setFrame(NSRect::new(NSPoint::new(TEXT_X, ty), NSSize::new(title_w, th)));
             row.title.setLineBreakMode(if is_file { objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle } else { objc2_app_kit::NSLineBreakMode::ByTruncatingTail });
-            let detail_x = if is_file { TEXT_X + 262.0 } else { TEXT_X + title_w + 12.0 };
+            let detail_x = TEXT_X + title_w + 12.0;
             row.detail.setLineBreakMode(if is_file { objc2_app_kit::NSLineBreakMode::ByTruncatingHead } else { objc2_app_kit::NSLineBreakMode::ByTruncatingTail });
             row.detail.setFrame(NSRect::new(NSPoint::new(detail_x, y + 13.0), NSSize::new((WIDTH - EDGE - HINT_W - 8.0 - detail_x).max(0.0), 18.0)));
             row.detail.setStringValue(&NSString::from_str(&detail));

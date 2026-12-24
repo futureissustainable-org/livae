@@ -38,8 +38,6 @@ fn synthetic_mesh() -> FaceMeshFrame {
         head_yaw_deg: 2.0,
         head_pitch_deg: -4.0,
         head_roll_deg: 1.5,
-        iris_left: [280.0, 220.0, 8.0],
-        iris_right: [360.0, 220.0, 8.0],
     }
 }
 

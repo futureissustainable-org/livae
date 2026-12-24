@@ -144,7 +144,6 @@ pub fn clock() -> (f64, NaiveDateTime) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Break {
     pub long: bool,
-    pub started: f64,
     pub seconds: f64,
     /// Cannot be skipped with Esc (unless camera degraded in look-away mode).
     pub strict: bool,
@@ -234,7 +233,7 @@ impl Status {
 /// Seconds left in a break: "18 s", "4:32".
 pub fn countdown(seconds: f64) -> String {
     let s = seconds.max(0.0).ceil() as u64;
-    if s < 60 { format!("{s} s") } else { format!("{}:{:02}", s / 60, s % 60) }
+    if s < 60 { format!("{s} s") } else { minutes_seconds(seconds) }
 }
 
 /// Time left in a long break: "4:32", "0:45".
@@ -357,7 +356,7 @@ impl Scheduler {
         let long = self.next_is_long(r);
         let target = self.target(r);
         if self.worked >= target {
-            return self.begin(r, t.now, long);
+            return self.begin(r, t.now, long, r.mode);
         }
         let left = target - self.worked;
         if r.notice > 0.0 && left <= r.notice {
@@ -462,9 +461,8 @@ impl Scheduler {
             l.now = now;
         }
         self.paused_until = None;
-        let mode = mode.unwrap_or(r.mode);
-        let long = if mode == BreakMode::LookAway { false } else { long.unwrap_or_else(|| self.next_is_long(r)) };
-        self.begin_with_mode(r, now, long, mode)
+        let long = long.unwrap_or_else(|| self.next_is_long(r));
+        self.begin(r, now, long, mode.unwrap_or(r.mode))
     }
 
     /// Apply a live gaze classification from the camera worker during a `LookAway` break.
@@ -512,9 +510,7 @@ impl Scheduler {
             return Action::None;
         }
         if self.running.is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_)))) {
-            self.worked = 0.0;
-            self.postponed = false;
-            return self.close();
+            return self.skip_break();
         }
         let day = local.date();
         self.skips = Some((day, SKIPS_PER_DAY - self.skips_left(day) + 1));
@@ -558,9 +554,7 @@ impl Scheduler {
         if self.running.is_some() {
             return self.skip(local);
         }
-        self.worked = 0.0;
-        self.postponed = false;
-        Action::None
+        self.skip_break()
     }
 
     pub fn pause_for(&mut self, local: NaiveDateTime, minutes: u32) -> Action {
@@ -593,17 +587,13 @@ impl Scheduler {
         if self.postponed && r.mode != BreakMode::LookAway { r.long_postpone } else { r.every }
     }
 
-    fn begin(&mut self, r: &Rules, now: f64, long: bool) -> Action {
-        self.begin_with_mode(r, now, long, r.mode)
-    }
-
-    fn begin_with_mode(&mut self, r: &Rules, now: f64, long: bool, mode: BreakMode) -> Action {
+    /// A look-away break is never a long one.
+    fn begin(&mut self, r: &Rules, now: f64, long: bool, mode: BreakMode) -> Action {
         let look_away = mode == BreakMode::LookAway;
-        let long = if look_away { false } else { long };
+        let long = long && !look_away;
         let seconds = if long { r.long_seconds } else { r.mini_seconds };
         let b = Break {
             long,
-            started: now,
             seconds,
             strict: !long && r.mini_strict,
             mode,
@@ -652,7 +642,7 @@ pub fn default_quotes() -> Vec<Quote> {
     parse_quotes(DEFAULT_QUOTES)
 }
 
-/// The quotes in `path` (`quotes.md`); the built-in 13 when the file is missing or holds none.
+/// The quotes in `path` (`quotes.md`); the built-in ones when the file is missing or holds none.
 pub fn load_quotes(path: &std::path::Path) -> Vec<Quote> {
     let quotes = std::fs::read_to_string(path).map(|t| parse_quotes(&t)).unwrap_or_default();
     if quotes.is_empty() { default_quotes() } else { quotes }
@@ -662,7 +652,8 @@ pub fn load_quotes(path: &std::path::Path) -> Vec<Quote> {
 /// paragraph is the author when there is more than one paragraph and it is one short line without closing
 /// punctuation ("Thomas Keller, The Bear"); a sentence ending in `.` or `”` stays part of the quote.
 pub fn parse_quotes(md: &str) -> Vec<Quote> {
-    let md = md.replace("\r\n", "\n");
+    // A byte-order mark (older Notepad, Windows PowerShell) would make the first heading a quote.
+    let md = md.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut out = Vec::new();
     for block in md.split('\n').collect::<Vec<_>>().split(|l| l.trim() == "---") {
         let mut paragraphs: Vec<Vec<&str>> = vec![Vec::new()];
@@ -1049,6 +1040,11 @@ mod tests {
     fn quotes_from_windows_line_endings() {
         let q = parse_quotes("One.\r\n\r\nAuthor\r\n---\r\nTwo.\r\n");
         assert_eq!(q, vec![Quote { text: "One.".into(), author: Some("Author".into()) }, Quote { text: "Two.".into(), author: None }]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_quote() {
+        assert_eq!(parse_quotes("\u{feff}# Active quotes\n\nRest.\n"), vec![Quote { text: "Rest.".into(), author: None }]);
     }
 
     #[test]

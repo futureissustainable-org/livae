@@ -9,9 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBitmapImageRep, NSBox, NSBoxType, NSColor, NSColorSpace, NSDeviceRGBColorSpace, NSFocusRingType, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageResizingMode, NSImageScaling, NSImageView, NSLineBreakMode, NSResponder,
-    NSScreen, NSTextField, NSTitlePosition, NSWindow, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBitmapImageRep, NSBox, NSBoxType, NSColor,
+    NSColorSpace, NSDeviceRGBColorSpace, NSFocusRingType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageResizingMode,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSResponder, NSScreen, NSTextField, NSTextView, NSTitlePosition, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSAttributedString, NSDictionary, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
 
@@ -213,6 +214,15 @@ pub fn search_field(mtm: MainThreadMarker, controller: &Controller, hint: &str, 
     (icon, field, font)
 }
 
+/// Give the field's caret the text colour (AppKit's default follows the accent colour). It is the system insertion
+/// point, blinking the way macOS blinks it: the glowing 3 pt bar that stood in for it was removed on 03.11.2026
+/// (Mateus found its size, motion and position off).
+pub fn color_caret(field: &NSTextField) {
+    if let Some(editor) = field.currentEditor().and_then(|e| e.downcast::<NSTextView>().ok()) {
+        editor.setInsertionPointColor(Some(&rgb(TEXT)));
+    }
+}
+
 /// An ordinary button (DESIGN.md 7): transparent, a 1 pt line-strong edge (white 15% over glass), the text colour,
 /// the label style (14 medium), the control corner. Its frame sets its height (32 pt for desktop controls).
 pub fn make_ordinary(button: &objc2_app_kit::NSButton) {
@@ -355,7 +365,8 @@ define_class!(
     }
 );
 
-/// A titled, closable window with its content under the title bar (Settings, Welcome).
+/// A titled, closable window with its content under a clear title bar, dark and see-through for its glass (Settings,
+/// Welcome, the Equaliser). It moves by any empty place in it.
 pub fn titled_window(mtm: MainThreadMarker, size: NSSize) -> Retained<NSWindow> {
     let this = TitledWindow::alloc(mtm).set_ivars(());
     let window: Retained<TitledWindow> = unsafe {
@@ -363,7 +374,47 @@ pub fn titled_window(mtm: MainThreadMarker, size: NSSize) -> Retained<NSWindow> 
             styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::FullSizeContentView,
             backing: NSBackingStoreType::Buffered, defer: false]
     };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setMovableByWindowBackground(true);
+    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     Retained::into_super(window)
+}
+
+/// Close a window that brought Livae forward: it fades out, then the focus goes back to the app the user came from,
+/// so the next paste lands there. Not while another of Livae's windows is open: hiding the app takes them all.
+pub fn leave(window: &NSWindow) {
+    crate::motion::hide_then(window, crate::motion::Kind::Bloom, || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.windows().iter().any(|w| w.isVisible() && w.canBecomeMainWindow()) {
+            app.hide(None);
+        }
+    });
+}
+
+/// The window of a capsule (the break warning, the snooze countdown, a new version, "Copied"): clear, over the others
+/// in `spaces`, never bringing Livae forward. It stays up when Livae stops being the app in front or hides (`leave`): a
+/// panel goes then unless told not to, and the break warning would come back a second later with a second chime.
+pub fn capsule_panel(mtm: MainThreadMarker, size: NSSize, spaces: objc2_app_kit::NSWindowCollectionBehavior) -> Retained<objc2_app_kit::NSPanel> {
+    let panel = objc2_app_kit::NSPanel::initWithContentRect_styleMask_backing_defer(
+        objc2_app_kit::NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), size),
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHidesOnDeactivate(false);
+    panel.setCanHide(false);
+    panel.setLevel(objc2_app_kit::NSStatusWindowLevel);
+    panel.setCollectionBehavior(spaces);
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel
 }
 
 /// Show a window and give it the keyboard; an `--offscreen` test copy shows it outside every screen instead,
@@ -435,17 +486,21 @@ pub fn primary_height(mtm: MainThreadMarker) -> f64 {
 }
 
 /// "Shift+Cmd+C" → "⇧⌘C", "Opt+Space" → "⌥ Space", "Hyper+V" → "⌃⌥⇧⌘V": the macOS symbols, in the menu's order
-/// (⌃⌥⇧⌘), so Settings and Welcome write a shortcut the way the menu-bar menu draws it.
-pub fn shortcut_label(s: &str) -> String {
-    let parts: Vec<String> = s.split('+').map(|p| p.trim().to_lowercase()).collect();
-    let key = parts.last().cloned().unwrap_or_default();
-    let has = |n: &[&str]| parts[..parts.len().saturating_sub(1)].iter().any(|p| n.contains(&p.as_str()) || p == "hyper");
-    let key = if key == "space" { "Space".to_string() } else { key.to_uppercase() };
-    let mut out = String::new();
-    for (names, sym) in [(&["ctrl", "control"][..], "⌃"), (&["opt", "option", "alt"][..], "⌥"), (&["shift"][..], "⇧"), (&["cmd", "command"][..], "⌘")] {
-        if has(names) {
-            out.push_str(sym);
-        }
+/// (⌃⌥⇧⌘), so Settings and Welcome write a shortcut the way the menu-bar menu draws it. Text that is no shortcut stays
+/// as it is.
+pub fn shortcut_label(text: &str) -> String {
+    use livae_core::shortcut::{self, Key};
+    let Some(s) = shortcut::parse(text, shortcut::HYPER_MAC) else { return text.to_string() };
+    let mut out: String = [(s.mods.ctrl, '⌃'), (s.mods.alt, '⌥'), (s.mods.shift, '⇧'), (s.mods.meta, '⌘')].iter().filter(|(on, _)| *on).map(|(_, sign)| *sign).collect();
+    match s.key {
+        Key::Space => out.push_str(" Space"),
+        Key::Letter(c) => out.push(c),
+        Key::Digit(d) => out.push_str(&d.to_string()),
+        Key::Left => out.push('←'),
+        Key::Right => out.push('→'),
+        Key::Up => out.push('↑'),
+        Key::Down => out.push('↓'),
+        Key::Return => out.push('↩'),
     }
-    if key.len() > 1 { format!("{out} {key}") } else { format!("{out}{key}") }
+    out
 }

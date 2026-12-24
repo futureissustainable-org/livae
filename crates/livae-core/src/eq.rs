@@ -235,14 +235,22 @@ impl Design {
         self.filters.iter().all(|f| matches!(f.kind, Kind::Peak | Kind::LowShelf | Kind::HighShelf) && f.gain == 0.0) && self.gain_db == 0.0
     }
 
+    /// The filters that exist at `rate`, ready to run.
+    fn coeffs(&self, rate: f64) -> impl Iterator<Item = Coeffs> {
+        self.filters.iter().filter_map(move |f| f.coeffs(rate))
+    }
+
     /// The whole chain's gain in dB at `freq` Hz, before the limiter.
     pub fn db_at(&self, freq: f64, rate: f64) -> f64 {
-        self.gain_db + self.filters.iter().filter_map(|f| f.coeffs(rate)).map(|c| c.db_at(freq, rate)).sum::<f64>()
+        self.gain_db + self.coeffs(rate).map(|c| c.db_at(freq, rate)).sum::<f64>()
     }
 
     /// The highest gain from 20 Hz to 20 kHz, on a 1/48-octave grid.
     pub fn peak_db(&self, rate: f64) -> f64 {
-        (0..=480).map(|i| 20.0 * 2f64.powf(i as f64 / 48.0)).filter(|f| *f < rate / 2.0).map(|f| self.db_at(f, rate)).fold(f64::MIN, f64::max)
+        // The filters are worked out once, not again for each of the 481 frequencies.
+        let coeffs: Vec<Coeffs> = self.coeffs(rate).collect();
+        let db = |f: f64| self.gain_db + coeffs.iter().map(|c| c.db_at(f, rate)).sum::<f64>();
+        (0..=480).map(|i| 20.0 * 2f64.powf(i as f64 / 48.0)).filter(|f| *f < rate / 2.0).map(db).fold(f64::MIN, f64::max)
     }
 }
 
@@ -293,7 +301,7 @@ pub struct Chain {
 
 impl Chain {
     pub fn new(design: &Design, rate: f64) -> Self {
-        let coeffs: Vec<Coeffs> = design.filters.iter().filter_map(|f| f.coeffs(rate)).collect();
+        let coeffs: Vec<Coeffs> = design.coeffs(rate).collect();
         let state = vec![[[0.0; 2]; MAX_CHANNELS]; coeffs.len()];
         let limiter = (design.peak_db(rate) > 0.0).then(|| Limiter::new(rate));
         Self { coeffs, state, gain: 10f64.powf(design.gain_db / 20.0), limiter, rate }

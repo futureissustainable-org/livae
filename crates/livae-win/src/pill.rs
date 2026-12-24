@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use livae_core::games::view::{Align, Weight};
 use livae_core::journal::{minutes_seconds, pill_step, test_countdown, PillEnd, PillStep, DAY_COLORS};
 use livae_core::needs;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, Rgba, Surface, TEXT};
@@ -79,10 +78,13 @@ fn draw(p: &mut Pill) {
     });
 }
 
+fn showing() -> bool {
+    PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false)
+}
+
 /// True when a snooze countdown or capsule needs 1 s ticks from `T_BREAKS`.
 pub fn active() -> bool {
-    left().is_some()
-        || PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false)
+    left().is_some() || showing()
 }
 
 /// Every second, from the app: show, count on, or go away.
@@ -91,7 +93,7 @@ pub fn tick() {
     let left = left();
     // Asked only while something counts down.
     let quiet = left.is_some() && (breaks::quiet() || breaks::on_screen());
-    let was = PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false);
+    let was = showing();
     if left.is_none() {
         // A test's countdown is over once it has run out, shown or not: the journal's own snooze counts again.
         TEST.with(|t| t.borrow_mut().take());
@@ -151,7 +153,7 @@ fn hide() {
 }
 
 /// The capsule's window: painting, and the one click.
-pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+pub fn message(msg: u32) -> Option<LRESULT> {
     match msg {
         WM_PAINT => {
             PILL.with(|cell| {
@@ -159,9 +161,6 @@ pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option
                     draw(p);
                 }
             });
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
-            }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {

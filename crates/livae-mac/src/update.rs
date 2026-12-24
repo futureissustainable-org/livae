@@ -15,8 +15,8 @@ use livae_core::update::{self, Error, Release, Setup, Source};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSPanel, NSResponder, NSScreen,
-    NSStatusWindowLevel, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSApplication, NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSEvent, NSPanel, NSResponder, NSScreen, NSView,
+    NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSAttributedString, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
 
@@ -157,21 +157,9 @@ thread_local! {
 
 fn build(mtm: MainThreadMarker) -> Notice {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, H));
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        frame,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let panel = ui::capsule_panel(mtm, frame.size, NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
     panel.setHasShadow(true);
-    panel.setHidesOnDeactivate(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
-    panel.setLevel(NSStatusWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
-    unsafe { panel.setReleasedWhenClosed(false) };
     let this = Face::alloc(mtm).set_ivars(FaceIvars::default());
     let face: Retained<Face> = unsafe { msg_send![super(this), initWithFrame: frame] };
     face.setAccessibilityElement(true);
@@ -277,7 +265,7 @@ fn refresh() {
 
 /// Something of Livae's is open that a restart would close.
 fn busy() -> bool {
-    let mut open = crate::journal::showing() || crate::breaks::on_screen() || crate::sleep::showing();
+    let mut open = crate::journal::showing() || crate::breaks::on_screen() || crate::sleep::showing() || crate::year::visible();
     crate::launcher::with(|l| open |= crate::motion::shown(&l.panel));
     crate::clipboard::with(|c| open |= crate::motion::shown(&c.panel));
     open
@@ -285,10 +273,15 @@ fn busy() -> bool {
 
 fn settle() {
     let mtm = MainThreadMarker::new().unwrap();
-    if !busy()
-        && let Some(app) = update::apply()
-    {
-        return restart(mtm, &app);
+    if !busy() {
+        // A snoozed note is not on screen, but it lives only in this process: a restart waits for it to be saved.
+        if crate::journal::drafting() {
+            if let Some(text) = update::waits_for_note() {
+                show(text, None, Some(HOLD));
+            }
+        } else if let Some(app) = update::apply() {
+            return restart(mtm, &app);
+        }
     }
     if let Some(e) = update::failure().filter(|_| ASKED.with(|a| a.take())) {
         show(&format!("Livae was not updated: {e}"), Some(Action::Page), Some(HOLD));

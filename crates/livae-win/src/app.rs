@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use livae_core::settings::{BreakMode, Settings};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Ole::OleInitialize;
@@ -93,82 +94,54 @@ pub fn paste_soon() {
     }
 }
 
-/// Start the caret blink (it stops itself when no panel is open).
+/// Start the caret blink in Windows' own time (it stops itself when no panel is open). With blinking turned off in
+/// Windows the caret stands still.
 pub fn blink_on() {
+    let every = unsafe { GetCaretBlinkTime() };
+    arm(T_BLINK, (1..u32::MAX).contains(&every).then_some(every.clamp(200, 1200)));
+}
+
+/// Set one of the main window's timers to `ms` from now, or stop it.
+fn arm(timer: usize, ms: Option<u32>) {
+    let hwnd = main_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
     unsafe {
-        let _ = SetTimer(Some(main_hwnd()), T_BLINK, GetCaretBlinkTime().clamp(200, 1200), None);
+        match ms {
+            Some(ms) => {
+                let _ = SetTimer(Some(hwnd), timer, ms, None);
+            }
+            None => {
+                let _ = KillTimer(Some(hwnd), timer);
+            }
+        }
     }
 }
 
 /// Reschedule `T_BREAKS` from `breaks::next_tick_ms()` and `pill::active()` (0 wakeups/hr when disabled/away and no pill).
 pub fn reschedule_breaks() {
-    let hwnd = main_hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
     let ms = if pill::active() || (config::test_mode() && config::flag("--update-now")) {
         Some(1000)
     } else {
         breaks::next_tick_ms()
     };
-    unsafe {
-        match ms {
-            Some(ms) => {
-                let _ = SetTimer(Some(hwnd), T_BREAKS, ms, None);
-            }
-            None => {
-                let _ = KillTimer(Some(hwnd), T_BREAKS);
-            }
-        }
-    }
+    arm(T_BREAKS, ms);
 }
 
 /// Reschedule `T_JOURNAL` to the exact journal deadline (0 wakeups/hr when disabled).
 pub fn reschedule_journal() {
-    let hwnd = main_hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
-    unsafe {
-        match journal::next_check_ms() {
-            Some(ms) => {
-                let _ = SetTimer(Some(hwnd), T_JOURNAL, ms, None);
-            }
-            None => {
-                let _ = KillTimer(Some(hwnd), T_JOURNAL);
-            }
-        }
-    }
+    arm(T_JOURNAL, journal::next_check_ms());
 }
 
 /// Reschedule `T_SLEEP` to the exact sleep-nudge deadline (0 wakeups/hr when disabled).
 pub fn reschedule_sleep() {
-    let hwnd = main_hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
-    unsafe {
-        match sleep::next_check_ms() {
-            Some(ms) => {
-                let _ = SetTimer(Some(hwnd), T_SLEEP, ms, None);
-            }
-            None => {
-                let _ = KillTimer(Some(hwnd), T_SLEEP);
-            }
-        }
-    }
+    arm(T_SLEEP, sleep::next_check_ms());
 }
 
 fn reschedule_retry() {
-    let hwnd = main_hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
     // 5 s only while retrying a contended shortcut; 30 s idle (120/hr vs 720/hr).
-    let ms = if !config::test_mode() && hotkeys::taken() { 5_000 } else { 30_000 };
-    unsafe {
-        let _ = SetTimer(Some(hwnd), T_RETRY, ms, None);
-    }
+    arm(T_RETRY, Some(if !config::test_mode() && hotkeys::taken() { 5_000 } else { 30_000 }));
 }
 
 pub fn open_settings() {
@@ -217,7 +190,7 @@ pub fn run() {
         say(&livae_core::update::version_line());
         return;
     }
-    if gate::is_host_call() {
+    if livae_core::gate::is_host_call() {
         gate::serve();
         return;
     }
@@ -302,13 +275,13 @@ pub fn run() {
     }
     launcher::install();
     clipboard::install();
-    expand::apply(&config::get());
+    config::with(expand::apply);
     breaks::install();
     if !config::test_mode() {
-        tray::add(hwnd);
+        tray::refresh();
         hotkeys::install();
-        hotkeys::apply(&config::get());
-        tray::update(hwnd);
+        config::with(hotkeys::apply);
+        tray::refresh();
         unsafe {
             let _ = AddClipboardFormatListener(hwnd);
             // Lock and unlock, and the displays going off: time away for the breaks.
@@ -472,7 +445,13 @@ fn test_quit() {
     unsafe { PostQuitMessage(0) };
 }
 
-fn apply_settings(before: &livae_core::settings::Settings, after: &livae_core::settings::Settings) {
+/// Change the settings from the tray menu, then tell every part what changed.
+fn change(f: impl FnOnce(&mut Settings)) {
+    let (before, after) = config::update(f);
+    apply_settings(&before, &after);
+}
+
+fn apply_settings(before: &Settings, after: &Settings) {
     if before.launcher != after.launcher || before.clipboard != after.clipboard || before.hotkeys != after.hotkeys {
         hotkeys::apply(after);
     }
@@ -492,7 +471,7 @@ fn apply_settings(before: &livae_core::settings::Settings, after: &livae_core::s
         sleep::settings_changed();
         reschedule_sleep();
     }
-    if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !config::test_mode() {
+    if after.breaks.enabled && after.breaks.mode == BreakMode::LookAway && !config::test_mode() {
         livae_core::gaze::ensure_models_async(config::data_dir(), || {});
     }
 }
@@ -508,8 +487,8 @@ fn tick() {
     update::tick();
     if !config::test_mode() {
         hotkeys::retry();
-        tray::update(main_hwnd());
     }
+    tray::refresh();
     reschedule_retry();
 }
 
@@ -519,7 +498,7 @@ fn command(cmd: u32) {
         tray::CLIPBOARD => clipboard::show(),
         tray::PAUSE => {
             clipboard::toggle_paused();
-            tray::update(main_hwnd());
+            tray::refresh();
         }
         tray::SETTINGS => open_settings(),
         tray::JOURNAL => journal::show(),
@@ -533,26 +512,20 @@ fn command(cmd: u32) {
         tray::SLEEP_OFF => {
             sleep::dismiss_tonight();
             reschedule_sleep();
-            tray::update(main_hwnd());
+            tray::refresh();
         }
+        // Each turns what the menu showed, also when the file was edited since.
         tray::BREAK_LOOK_AWAY => {
-            let target = if config::get().breaks.mode == livae_core::settings::BreakMode::LookAway {
-                livae_core::settings::BreakMode::Standard
-            } else {
-                livae_core::settings::BreakMode::LookAway
-            };
-            let (before, after) = config::update(|s| s.breaks.mode = target);
-            apply_settings(&before, &after);
+            let mode = if config::with(|s| s.breaks.mode) == BreakMode::LookAway { BreakMode::Standard } else { BreakMode::LookAway };
+            change(|s| s.breaks.mode = mode);
         }
         tray::EQ_TOGGLE => {
-            let target = !config::get().sound.eq;
-            let (before, after) = config::update(|s| s.sound.eq = target);
-            apply_settings(&before, &after);
+            let on = !config::with(|s| s.sound.eq);
+            change(|s| s.sound.eq = on);
         }
         tray::EQ_COMPARE => {
-            let target = !config::get().sound.bypass;
-            let (before, after) = config::update(|s| s.sound.bypass = target);
-            apply_settings(&before, &after);
+            let on = !config::with(|s| s.sound.bypass);
+            change(|s| s.sound.bypass = on);
         }
         tray::EQ_EDIT => open_settings(),
         tray::EQ_APO => sound::open_configurator(),
@@ -586,7 +559,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let _ = KillTimer(Some(hwnd), T_PASTE);
                         clipboard::send_paste();
                     }
-                    T_INDEX => launcher::refresh_index(),
+                    // Not while nobody is here: opening the search walks the folders again when the index is old.
+                    T_INDEX if breaks::idle_seconds() < 600.0 => launcher::refresh_index(),
                     T_DUMP => dump_tick(),
                     T_REOPEN => reopen_tick(),
                     T_BLINK => {
@@ -600,8 +574,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let due = breaks::due();
                         breaks::tick();
                         // The tray's dot says a break is due while the warning counts down.
-                        if breaks::due() != due && !config::test_mode() {
-                            tray::update(hwnd);
+                        if breaks::due() != due {
+                            tray::refresh();
                         }
                         if config::test_mode() && config::flag("--update-now") {
                             update::test_tick();
@@ -617,9 +591,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     T_SLEEP => {
                         sleep::check();
                         reschedule_sleep();
-                        if !config::test_mode() {
-                            tray::update(hwnd);
-                        }
+                        tray::refresh();
                     }
                     _ => {}
                 }
@@ -655,9 +627,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                if !config::test_mode() {
-                    tray::update(hwnd);
-                }
+                tray::refresh();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DISPLAYCHANGE => {
@@ -701,7 +671,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             WM_DESTROY => {
                 expand::stop();
                 if !config::test_mode() {
-                    tray::remove(hwnd);
+                    tray::remove();
                     let _ = RemoveClipboardFormatListener(hwnd);
                     let _ = WTSUnRegisterSessionNotification(hwnd);
                     let notify = DISPLAY_NOTIFY.swap(0, Ordering::SeqCst);
@@ -714,9 +684,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
                 // Explorer restarted: the tray icon is gone until we add it again.
-                if !config::test_mode() {
-                    tray::add(hwnd);
-                }
+                tray::add_again();
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
