@@ -77,17 +77,18 @@ impl Line {
         x
     }
 
-    /// The letter whose left edge is nearest to `x`, counted in the whole text.
-    fn at(&self, x: f32) -> usize {
+    /// Where a press at `x` puts the caret, counted in the whole text, and the letter it is on.
+    fn at(&self, x: f32) -> (usize, usize) {
         let n = self.text.len();
-        let Some(layout) = self.layout().filter(|_| n > 0) else { return self.start };
+        let Some(layout) = self.layout().filter(|_| n > 0) else { return (self.start, self.start) };
         let (mut after, mut inside, mut m) = (Default::default(), Default::default(), DWRITE_HIT_TEST_METRICS::default());
         if unsafe { layout.HitTestPoint(x, NOTE_LINE / 2.0, &mut after, &mut inside, &mut m) }.is_err() {
-            return self.start;
+            return (self.start, self.start);
         }
-        let i = m.textPosition as usize + if after.as_bool() { m.length as usize } else { 0 };
+        let on = m.textPosition as usize;
+        let i = on + if after.as_bool() { m.length as usize } else { 0 };
         // Past the end of a line that goes on: before the space it was broken at, or the caret would be on the next line.
-        self.start + i.min(if self.soft { n.saturating_sub(1) } else { n })
+        (self.start + i.min(if self.soft { n.saturating_sub(1) } else { n }), self.start + on.min(n - 1))
     }
 }
 
@@ -241,8 +242,9 @@ impl Note {
         x >= at.0 - REACH && x < at.0 + at.2 + REACH && y >= at.1 - REACH && y < at.1 + at.3 + REACH
     }
 
-    /// The letter at (x, y). A line above or below the ones that show counts too, so a drag scrolls.
-    fn letter(&self, at: (f32, f32, f32, f32), x: f32, y: f32) -> usize {
+    /// Where a press at (x, y) puts the caret, and the letter it is on. A line above or below the ones that show counts
+    /// too, so a drag scrolls.
+    fn letter(&self, at: (f32, f32, f32, f32), x: f32, y: f32) -> (usize, usize) {
         let (text, count) = (self.raw(), self.lines());
         let rows = (at.3 / NOTE_LINE).round() as isize;
         let row = (((y - at.1) / NOTE_LINE).floor() as isize).clamp(-1, rows);
@@ -250,18 +252,18 @@ impl Note {
         self.line(&text, i, count).at(x - at.0)
     }
 
-    fn range(&self, i: usize, by: By) -> (usize, usize) {
+    fn range(&self, (caret, on): (usize, usize), by: By) -> (usize, usize) {
         match by {
-            By::Letter => (i, i),
-            By::Word => word_at(&self.raw(), i),
-            By::Paragraph => paragraph_at(&self.raw(), i),
+            By::Letter => (caret, caret),
+            By::Word => word_at(&self.raw(), on),
+            By::Paragraph => paragraph_at(&self.raw(), on),
         }
     }
 
     /// A press on the thought: the caret goes there. With Shift the selection grows to it; a second press takes the
     /// word, a third the paragraph.
     pub fn pointer_down(&mut self, at: (f32, f32, f32, f32), x: f32, y: f32, shift: bool) {
-        let i = self.letter(at, x, y);
+        let press = self.letter(at, x, y);
         let quick = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
         let by = match self.last_press {
             Some((when, px, py, by)) if !shift && when.elapsed() <= quick && (px - x).abs() < 4.0 && (py - y).abs() < 4.0 => match by {
@@ -275,18 +277,18 @@ impl Note {
         let from = if shift {
             let (a, b) = self.selection();
             // The end further from the press stays.
-            if i.abs_diff(a) > i.abs_diff(b) { (a, a) } else { (b, b) }
+            if press.0.abs_diff(a) > press.0.abs_diff(b) { (a, a) } else { (b, b) }
         } else {
-            self.range(i, by)
+            self.range(press, by)
         };
         self.drag = Some((from, by));
-        self.drag_to(i);
+        self.drag_to(press);
     }
 
-    fn drag_to(&self, i: usize) {
+    fn drag_to(&self, to: (usize, usize)) {
         let Some(((a, b), by)) = self.drag else { return };
-        let (from, to) = self.range(i, by);
-        if i < a { self.select(b, from) } else { self.select(a, to.max(b)) }
+        let (from, to) = self.range(to, by);
+        if from < a { self.select(b, from) } else { self.select(a, to.max(b)) }
     }
 
     /// The pointer moved; true while it drags a selection.

@@ -156,6 +156,23 @@ fn a_miss_clouds_the_window_over_and_the_day_stands_still() {
     assert!(scene.h <= TALLEST && scene.texts().contains(&"1 of 7 right. Six short of nightfall."), "{:?}", scene.texts());
 }
 
+/// The first two misses are each evening's first two cards: over a cycle every kind of card stands there.
+#[test]
+fn the_end_of_every_evening_fits() {
+    for d in 0..120 {
+        for right in 0..3 {
+            let mut s = still(Place::Run, day(d));
+            for i in 0..CARDS {
+                reply(&mut s, i < right);
+                press(&mut s, Action::Next);
+            }
+            let scene = s.scene();
+            proof::fits(&scene);
+            assert!(scene.h <= TALLEST, "{} is {} high", s.date(), scene.h);
+        }
+    }
+}
+
 #[test]
 fn mistakes_on_the_board_take_the_light() {
     let mut s = still(Place::Board, day(0));

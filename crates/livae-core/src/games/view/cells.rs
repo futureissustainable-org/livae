@@ -251,10 +251,12 @@ impl Session {
             let from = s.items.len();
             s.fill(PAD, y, INNER, 1.0, 0.0, Color::white(0.12));
             y += 13.0;
-            // Two answers: the right one with its question, or the line says nothing.
+            // Each with its answer, or a false statement would stand there as a fact.
             let title = match card {
                 Card::Halves(c) => format!("{} {}", c.q, c.answers[c.right].0),
-                _ => card.question().to_string(),
+                Card::Number(c) => format!("{} {}", c.q, grouped(c.answer.round() as u64)),
+                Card::Statement(c) => format!("{} {}", c.q, if c.holds { "True." } else { "Not true." }),
+                Card::Dilemma(_) => continue,
             };
             y += s.paragraph(title, PAD, y, INNER, CHOSEN, TEXT);
             let why = match card {
