@@ -128,7 +128,12 @@ fn a_run_goes_from_sunrise_to_night() {
     assert!(s.finished());
     let scene = s.scene();
     assert!(scene.texts().contains(&"20:30") && scene.texts().contains(&"The whole day. All seven."), "{:?}", scene.texts());
-    // From there to the board, and out.
+    // From there to the board, and out; the keyboard gets there too.
+    let mut k = s.clone();
+    assert_eq!(k.key(Key::Enter), Outcome::Leave);
+    k.key(Key::Left);
+    k.key(Key::Enter);
+    assert_eq!(k.place(), Place::Board);
     press(&mut s, Action::Board);
     assert_eq!(s.place(), Place::Board);
     assert_eq!(press(&mut s, Action::Leave), Outcome::Leave);

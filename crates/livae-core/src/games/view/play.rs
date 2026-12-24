@@ -311,8 +311,9 @@ impl Session {
                 Card::Number(_) => Some(Action::Number),
                 _ => Some(Action::Say(self.cursor == 0)),
             },
-            Stage::End => Some(Action::Leave),
-            Stage::Board(b) if b.over() => Some(Action::Leave),
+            // Over: Done, or on the left the board (another one).
+            Stage::End => Some(if self.cursor == 0 { Action::Leave } else { Action::Board }),
+            Stage::Board(b) if b.over() => Some(if self.cursor == 0 { Action::Leave } else { Action::Board }),
             Stage::Board(b) => Some(Action::Word(self.cursor.min(b.left() - 1))),
         }
     }
@@ -327,7 +328,11 @@ impl Session {
         let focus = self.focus();
         let step = |by: isize, n: usize, at: usize| (at as isize + by).clamp(0, n as isize - 1) as usize;
         let out = match (&self.stage, focus, key) {
-            (_, Some(a @ (Action::Next | Action::Leave)), Key::Enter | Key::Space) => self.act(a),
+            (_, Some(a @ (Action::Next | Action::Leave | Action::Board)), Key::Enter | Key::Space) => self.act(a),
+            (_, Some(Action::Leave | Action::Board), Key::Left | Key::Right) => {
+                self.cursor = (key == Key::Left) as usize;
+                Outcome::Redraw
+            }
             // Halves: up and down choose the answer, left and right how sure you are.
             (Stage::Run, Some(Action::Half(i)), _) => match key {
                 Key::Up | Key::Down => {
