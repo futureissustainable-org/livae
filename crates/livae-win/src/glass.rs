@@ -98,6 +98,8 @@ pub const JOURNAL: isize = 7;
 pub const JOURNAL_VEIL: isize = 8;
 pub const NOTICE: isize = 9;
 pub const SNOOZE_PILL: isize = 10;
+pub const SLEEP: isize = 11;
+pub const SLEEP_VEIL: isize = 12;
 
 /// Space between the capsule and the card.
 pub const GAP: f32 = 10.0;
@@ -583,6 +585,10 @@ impl Surface {
         self.region = want;
     }
 
+    pub fn clear_bitmaps(&mut self, prefix: &str) {
+        self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+    }
+
     pub fn draw(&mut self, scale: f32, f: impl FnOnce(&mut Canvas)) {
         if !self.visible() {
             return;
@@ -905,6 +911,51 @@ impl Canvas<'_> {
         }
     }
 
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Rgba) {
+        if let Some(b) = self.brush(c) {
+            unsafe { self.t.DrawLine(Vector2::new(x0, y0), Vector2::new(x1, y1), &b, width, None) };
+        }
+    }
+
+    /// Draw horizontal 1-DIP scanlines spaced by `step` using a single Direct2D solid brush.
+    pub fn scanlines(&self, y_start: f32, y_end: f32, step: f32, c: Rgba) {
+        if step <= 0.0 || y_end <= y_start || c.3 <= 0.001 {
+            return;
+        }
+        let Some(b) = self.brush(c) else { return };
+        let mut sy = y_start;
+        while sy < y_end {
+            unsafe { self.t.FillRectangle(&rect(0.0, sy, self.w, 1.0), &b) };
+            sy += step;
+        }
+    }
+
+    /// Cache a premultiplied BGRA bitmap per render target under `prefix:generation` (uploading only when `generation`
+    /// changes) and draw it with linear filtering. Drops cached entries when `generation == 0` or `bgra` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra_cached(&mut self, prefix: &str, generation: u64, bgra: &[u8], w: u32, h: u32, dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32, opacity: f32) {
+        if generation == 0 || bgra.len() < (w * h * 4) as usize || opacity <= 0.002 {
+            self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+            return;
+        }
+        let key = format!("{prefix}{generation}");
+        if !self.bitmaps.contains_key(&key) {
+            self.bitmaps.retain(|k, _| !k.starts_with(prefix));
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props).ok() };
+            self.bitmaps.insert(key.clone(), bmp);
+        }
+        if let Some(Some(bmp)) = self.bitmaps.get(&key) {
+            unsafe {
+                self.t.DrawBitmap(bmp, Some(&rect(dst_x, dst_y, dst_w, dst_h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
+    }
+
     /// A vertical gradient over (x, y, w, h): (position 0..1 from the top, colour) stops.
     pub fn gradient(&self, x: f32, y: f32, w: f32, h: f32, stops: &[(f32, Rgba)]) {
         let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, c)| D2D1_GRADIENT_STOP { position, color: color(c) }).collect();
@@ -973,6 +1024,20 @@ impl Canvas<'_> {
                 unsafe { self.t.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src)) };
             }
         }
+    }
+
+    /// A sky lit from one point (`livae_core::paint::light`) on (x, y, w, h): lit from `source` (DIPs from the box's
+    /// top left) in `c`, its alpha the light's strength, the top corners rounded by `corner`. Only the last one made
+    /// is kept: the sleep nudge's moon moves once a minute.
+    #[allow(clippy::too_many_arguments)] // a box, a point, a radius, a colour
+    pub fn light(&mut self, x: f32, y: f32, w: f32, h: f32, source: (f32, f32), corner: f32, c: Rgba) {
+        let rgb = [c.0, c.1, c.2].map(|v| (v * 255.0).round() as u8);
+        let key = format!("light:{w}x{h}:{},{}:{corner}:{}:{}:{}", source.0, source.1, paint::hex(rgb), c.3, self.scale);
+        if !self.bitmaps.contains_key(&key) {
+            self.bitmaps.retain(|k, _| !k.starts_with("light:"));
+        }
+        let Some(bmp) = self.painted(key, |scale| paint::light(w, h, scale, source, rgb, c.3, corner)) else { return };
+        unsafe { self.t.DrawBitmap(&bmp, Some(&rect(x, y, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
     /// A group's hairline: 1 DIP from (x, y), `w` long, white fading right (`livae_core::paint::HAIRLINE_STOPS`).
@@ -1750,7 +1815,7 @@ pub fn register() {
 extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let part = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-        let passive = matches!(part, LAUNCHER_CARD | CLIP_CARD | HUD | JOURNAL_VEIL | NOTICE | SNOOZE_PILL);
+        let passive = matches!(part, LAUNCHER_CARD | CLIP_CARD | HUD | JOURNAL_VEIL | NOTICE | SNOOZE_PILL | SLEEP_VEIL);
         match msg {
             // The frame stays for DWM's backdrop but takes no room: the client area is the whole window.
             WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
@@ -1832,6 +1897,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             BREAK => crate::breaks::message(hwnd, msg, wparam, lparam),
             JOURNAL | JOURNAL_VEIL => crate::journal::message(hwnd, msg, wparam, lparam),
             SNOOZE_PILL => crate::pill::message(hwnd, msg, wparam, lparam),
+            SLEEP | SLEEP_VEIL => crate::sleep::message(hwnd, msg, wparam, lparam),
             _ => None,
         };
         if msg == WM_PAINT {

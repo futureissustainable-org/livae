@@ -85,12 +85,14 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 #   device = the output's name (empty: every output), bands = 10 dB values 32 Hz to 16 kHz, boost = dB, filters = AutoEq text.\n\
 # [windows]: liquid_glass = true draws Liquid Glass (refraction, as on the Mac); false keeps the frosted glass.\n\
 # [breaks]: break reminders, off until enabled (minutes, seconds; strict breaks cannot be skipped).\n\
+#   mode: \"standard\" (timed breaks with quotes) or \"look-away\" (20 s every 20 min, 3 s warning, no quotes, camera only during breaks).\n\
 # [journal]: the evening note; at = \"HH:MM\", file = the Markdown file it is written to (\"~\" is your user folder).\n\
 #   [[journal.habits]]: label and key, one table per daily Yes/No (add, rename the label, or delete the table; key is\n\
 #   its line name in the journal, so keep it when renaming). snooze_pill = false hides the countdown capsule after a snooze.\n\
 #   evening: \"journal-only\", \"journal-then-game\" (Save moves on to today's drill), \"game-then-journal\" or \"game-only\".\n\
 # [journal.drills]: pool = the drills today's is dealt from: sharp, flaw, dial, verdict, digits, groups, lexis, pulse,\n\
-#   chrono, trivia. mode = \"random\" (one of the pool each day, none twice before the pool is used up) or \"pick\" (always pick = \"id\").\n\n";
+#   chrono, trivia. mode = \"random\" (one of the pool each day, none twice before the pool is used up) or \"pick\" (always pick = \"id\").\n\
+# [sleep]: gentle late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\n";
 
 struct Current {
     settings: Settings,
@@ -192,7 +194,13 @@ pub fn get() -> Settings {
 }
 
 /// Change the settings and save them (a `--test` copy keeps the change in memory only).
-pub fn update(f: impl FnOnce(&mut Settings)) {
+/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits,
+/// returning `(before_in_memory, after_saved)` so callers can propagate every changed subsystem.
+pub fn update(f: impl FnOnce(&mut Settings)) -> (Settings, Settings) {
+    let before = get();
+    if !test_mode() {
+        let _ = reload();
+    }
     let mut s = get();
     f(&mut s);
     if !test_mode() {
@@ -202,9 +210,10 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
     CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         let cur = c.get_or_insert_with(read);
-        cur.settings = s;
+        cur.settings = s.clone();
         cur.stamp = stamp();
     });
+    (before, s)
 }
 
 /// Read the file again if it changed on disk. Returns (before, after) when the settings differ.

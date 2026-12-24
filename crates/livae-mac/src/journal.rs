@@ -375,7 +375,7 @@ impl Ui {
 
     /// The pointer on the face: what is under it lights up; a click presses it.
     fn face_pointer(&self, p: Pointer) {
-        let at = |x: f32, y: f32| self.face().scene.action_at(x, y);
+        let at = |x: f32, y: f32| self.face.action_at(x, y);
         match p {
             Pointer::Move(x, y) | Pointer::Down(x, y) => {
                 let over = at(x, y);
@@ -593,7 +593,7 @@ impl Ui {
             self.centre(W, f.size.height);
         }
         if !was {
-            crate::motion::show(&self.backdrop, crate::motion::Kind::Fade);
+            crate::motion::show_passthrough(&self.backdrop, crate::motion::Kind::Fade);
             crate::motion::show(&self.window, crate::motion::Kind::Bloom);
         }
         if self.in_game() {
@@ -918,7 +918,7 @@ fn more_picked(tag: isize) {
 }
 
 fn schedule() -> Schedule {
-    config::get().journal.schedule()
+    config::with(|s| s.journal.schedule())
 }
 
 /// The journal file: the test file under `--test` or after `show_test`, else the one in Settings.
@@ -969,28 +969,61 @@ pub fn showing() -> bool {
     with_ui(|u| u.showing.get()).unwrap_or(false)
 }
 
-/// Every 30 s and on wake: open the prompt when it is due.
+/// Dynamic one-shot check timer: 0 wakeups/hr when disabled; sleeps directly to `at`, snooze end, or 04:00.
+pub fn reschedule() {
+    TIMER.with(|t| {
+        if let Some(old) = t.borrow_mut().take() {
+            old.invalidate();
+        }
+    });
+    let test = crate::app::test_mode();
+    if test && SCHED.with(|s| s.borrow().test_file.is_none()) {
+        return;
+    }
+    if !config::with(|s| s.journal.enabled) {
+        return;
+    }
+    let (s, now) = (schedule(), core::now());
+    let done = evening_done(core::day(now));
+    let delay = SCHED.with(|x| x.borrow().tracker.next_check_secs(&s, now, done));
+    let tick = RcBlock::new(|_t: NonNull<NSTimer>| check());
+    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay, false, &tick) };
+    timer.setTolerance((delay * 0.05).clamp(0.5, 30.0));
+    TIMER.with(|t| *t.borrow_mut() = Some(timer));
+}
+
+/// On deadline and on wake: open the prompt when it is due.
 fn check() {
     let test = crate::app::test_mode();
     // A `--test` copy asks on its own only after `show_test`, and then only into the test file.
     if test && SCHED.with(|s| s.borrow().test_file.is_none()) {
         return;
     }
-    if !config::get().journal.enabled || showing() {
+    if !config::with(|s| s.journal.enabled) || showing() {
+        reschedule();
+        return;
+    }
+    // Never interrupt an active break or sleep nudge: re-check cleanly after.
+    if crate::breaks::on_screen() || crate::sleep::showing() {
+        reschedule();
         return;
     }
     let (s, now) = (schedule(), core::now());
     if !SCHED.with(|x| x.borrow().tracker.due(&s, now, false)) {
+        reschedule();
         return;
     }
     if (!crate::app::offscreen() && vesper_running()) || evening_done(core::day(now)) {
+        reschedule();
         return;
     }
     open(Mode::Due);
+    reschedule();
 }
 
 fn open(mode: Mode) {
     let mtm = MainThreadMarker::new().unwrap();
+    crate::sleep::hide_for_other();
     if showing() {
         bring_front();
         return;
@@ -1013,6 +1046,9 @@ fn open(mode: Mode) {
 }
 
 fn bring_front() {
+    if crate::breaks::on_screen() || crate::sleep::showing() {
+        return;
+    }
     with_ui(|u| {
         if !u.showing.get() {
             return;
@@ -1054,6 +1090,10 @@ fn escape() {
         }
     });
     with_ui(|u| u.dismiss());
+    if mode == Mode::Due {
+        crate::pill::wake();
+    }
+    reschedule();
     changed();
 }
 
@@ -1133,6 +1173,7 @@ fn saved(result: Result<(), String>) {
                 crate::hud::show("Saved", c);
             }
             crate::year::refresh();
+            reschedule();
             changed();
         }
         Err(e) => {
@@ -1147,15 +1188,12 @@ fn saved(result: Result<(), String>) {
     }
 }
 
-/// Start the schedule: a check every 30 s and on wake, and one now (as Vesper does at launch).
+/// Start the schedule: deadline-scheduled check + wake observer, and one check now (as Vesper does at launch).
 pub fn install(mtm: MainThreadMarker) {
     let target = target(mtm);
     let observer: &AnyObject = &target;
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
     unsafe { center.addObserver_selector_name_object(observer, sel!(wake:), Some(NSWorkspaceDidWakeNotification), None) };
-    let tick = RcBlock::new(|_t: NonNull<NSTimer>| check());
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(30.0, true, &tick) };
-    TIMER.with(|t| *t.borrow_mut() = Some(timer));
     check();
 }
 

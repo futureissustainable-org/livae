@@ -74,18 +74,28 @@ fn close() {
     });
 }
 
-/// Called every few seconds while open, so "Allow…" turns into "Allowed" after the user grants it.
+fn apply_refresh(ui: &Ui) {
+    let ok = crate::access::trusted();
+    ui.allow.setHidden(ok);
+    ui.allowed.setHidden(!ok);
+    let open = crate::access::folders_allowed();
+    ui.folders.setHidden(open);
+    ui.folders_ok.setHidden(!open);
+}
+
+/// Called while open, so "Allow…" turns into "Allowed" after the user grants it.
 pub fn refresh() {
     UI.with(|u| {
-        if let Some(ui) = u.borrow().as_ref() {
-            let ok = crate::access::trusted();
-            ui.allow.setHidden(ok);
-            ui.allowed.setHidden(!ok);
-            let open = crate::access::folders_allowed();
-            ui.folders.setHidden(open);
-            ui.folders_ok.setHidden(!open);
+        if let Some(ui) = u.borrow().as_ref()
+            && ui.window.isVisible()
+        {
+            apply_refresh(ui);
         }
     });
+}
+
+pub fn visible() -> bool {
+    UI.with(|u| u.borrow().as_ref().is_some_and(|ui| ui.window.isVisible()))
 }
 
 fn line(mtm: MainThreadMarker, v: &objc2_app_kit::NSView, y: f64, title: &str, body: &str) {
@@ -114,9 +124,9 @@ pub fn show() {
     if UI.with(|u| u.borrow().is_none()) {
         build(mtm);
     }
-    refresh();
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
+            apply_refresh(ui);
             ui.window.center();
             crate::ui::present(&ui.window);
             crate::motion::show(&ui.window, crate::motion::Kind::Bloom);
@@ -126,6 +136,7 @@ pub fn show() {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
+    crate::app::schedule_housekeeping();
 }
 
 fn build(mtm: MainThreadMarker) {

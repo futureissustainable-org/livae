@@ -121,7 +121,7 @@ mod tests {
             .flat_map(|n| (0..7).map(move |i| format!("{n}{}.{}", if i % 2 == 0 { "" } else { " copy" }, ["pdf", "md", "png"][i % 3])))
             .collect();
         let entry = |i: usize| (names[i].as_str(), (i % 5) as u16);
-        let boost = |i: usize| (i % 4 == 0) as u32 * 50;
+        let boost = |i: usize| i.is_multiple_of(4) as u32 * 50;
         let mut narrow = Narrow::default();
         // Typing, deleting, a new word, a word typed in front, blanks, and the same query twice.
         let typed = [

@@ -2,6 +2,9 @@
 //! uses, so the Mac, the PC and T3 show the same marks (Mateus, 04.11.2026). Only the icons Livae shows are vendored,
 //! unchanged, in `assets/lucide`: a 24 grid, stroke 2, round caps and joins.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::paint::{self, Image};
 
 macro_rules! icons {
@@ -59,6 +62,7 @@ icons! {
     LayoutGrid => "layout-grid",
     Lightbulb => "lightbulb",
     Link => "link",
+    Moon => "moon",
     NotebookPen => "notebook-pen",
     Pause => "pause",
     Pin => "pin",
@@ -84,9 +88,53 @@ icons! {
     Zap => "zap",
 }
 
+type MaskCache = HashMap<(Icon, u32), Arc<[u8]>>;
+
+/// Cached alpha coverage mask per `(Icon, px)` so repeated draws and color changes never re-parse or re-rasterize SVGs.
+fn alpha_mask(icon: Icon, px: u32) -> Arc<[u8]> {
+    static CACHE: OnceLock<Mutex<MaskCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&(icon, px))
+    {
+        return hit.clone();
+    }
+    let rendered = paint::render(&icon.svg().replace("currentColor", "#ffffff"), px, px);
+    let mask: Arc<[u8]> = rendered.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<u8>>().into();
+    if let Ok(mut guard) = cache.lock() {
+        // Bound cache against pathological caller sizes while easily holding every icon at every DPI.
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert((icon, px), mask.clone());
+    }
+    mask
+}
+
 /// `icon` drawn `px` pixels square in `color` (a Mac template image only needs its shape: any colour will do).
 pub fn icon(icon: Icon, px: u32, color: [u8; 3]) -> Image {
-    paint::render(&icon.svg().replace("currentColor", &paint::hex(color)), px, px)
+    let px = px.max(1);
+    let mask = alpha_mask(icon, px);
+    let mut rgba = vec![0u8; mask.len() * 4];
+    let (r, g, b) = (color[0] as u16, color[1] as u16, color[2] as u16);
+    for (dst, &a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            dst[0] = color[0];
+            dst[1] = color[1];
+            dst[2] = color[2];
+            dst[3] = 255;
+        } else {
+            let au = a as u16;
+            dst[0] = ((r * au + 127) / 255) as u8;
+            dst[1] = ((g * au + 127) / 255) as u8;
+            dst[2] = ((b * au + 127) / 255) as u8;
+            dst[3] = a;
+        }
+    }
+    Image { w: px, h: px, rgba }
 }
 
 #[cfg(test)]

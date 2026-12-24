@@ -45,6 +45,9 @@ pub const UPDATE: u32 = 17;
 pub const UPDATE_PAGE: u32 = 18;
 pub const UPDATE_SKIP: u32 = 19;
 pub const UPDATE_CHECK: u32 = 20;
+pub const BREAK_LOOK_AWAY: u32 = 21;
+pub const SLEEP_SHOW: u32 = 22;
+pub const SLEEP_OFF: u32 = 23;
 
 /// What the icon shows: (paused, the dot's colour, light taskbar).
 type Look = (bool, Option<[u8; 3]>, bool);
@@ -53,13 +56,22 @@ thread_local! {
     static ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
     /// What the icon last showed.
     static SHOWN: Cell<Option<Look>> = const { Cell::new(None) };
+    /// Last applied tray state `(Look, tip)` so `update()` skips redundant `Shell_NotifyIconW(NIM_MODIFY)` IPCs.
+    static LAST_APPLIED: RefCell<Option<(Look, String)>> = const { RefCell::new(None) };
     /// Each need's menu icon, made once.
     static MENU_ICONS: RefCell<Vec<([u8; 3], icons::Icon, HBITMAP)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What needs you now: one list for the icon's dot and the menu's first lines.
 fn needs_now() -> Vec<Need> {
-    needs::needs(crate::breaks::due(), crate::hotkeys::taken(), crate::config::broken(), crate::journal::waiting_since(), livae_core::update::available().map(|r| r.tag))
+    needs::needs(
+        crate::breaks::due(),
+        crate::hotkeys::taken(),
+        crate::config::broken(),
+        crate::journal::waiting_since(),
+        crate::sleep::waiting_since(),
+        livae_core::update::available().map(|r| r.tag),
+    )
 }
 
 fn light_taskbar() -> bool {
@@ -103,6 +115,7 @@ fn data(hwnd: HWND, with_icon: bool) -> NOTIFYICONDATAW {
 }
 
 pub fn add(hwnd: HWND) {
+    LAST_APPLIED.with(|l| *l.borrow_mut() = None);
     let nid = data(hwnd, true);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -110,12 +123,25 @@ pub fn add(hwnd: HWND) {
     }
 }
 
-/// Refresh the icon and tooltip (pause, what needs you, or the taskbar theme changed).
+/// Refresh the icon and tooltip only when paused state, dot colour, taskbar theme or tooltip actually changed.
 pub fn update(hwnd: HWND) {
+    let paused = crate::clipboard::paused();
+    let list = needs_now();
+    let tip = match list.first() {
+        Some(Need::ShortcutTaken) => "Livae: another app holds one of your shortcuts; retrying".to_string(),
+        Some(need) => format!("Livae: {}", need.text()),
+        None if paused => "Livae: clipboard history paused".to_string(),
+        None => "Livae".to_string(),
+    };
+    let key = ((paused, needs::dot(&list), light_taskbar()), tip);
+    if LAST_APPLIED.with(|l| l.borrow().as_ref() == Some(&key)) {
+        return;
+    }
     let nid = data(hwnd, true);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
+    LAST_APPLIED.with(|l| *l.borrow_mut() = Some(key));
 }
 
 pub fn remove(hwnd: HWND) {
@@ -142,6 +168,7 @@ pub fn menu(hwnd: HWND) -> u32 {
                 Need::BreakDue => BREAK_NOW,
                 Need::ShortcutTaken | Need::SettingsBroken => SETTINGS,
                 Need::JournalWaits(_) => JOURNAL,
+                Need::SleepTime(_) => SLEEP_SHOW,
                 Need::Update(_) => UPDATE,
             };
             // A new version: update, read about it, or skip it; while it installs, the line only says so.
@@ -183,7 +210,21 @@ pub fn menu(hwnd: HWND) -> u32 {
             sub(MF_STRING, BREAK_PAUSE_HOUR, "Pause for 1 hour");
             sub(MF_STRING, BREAK_PAUSE_MORNING, "Pause until tomorrow");
             sub(MF_STRING, BREAK_RESUME, "Resume");
+            let _ = AppendMenuW(breaks, MF_SEPARATOR, 0, PCWSTR::null());
+            let look_away = s.breaks.mode == livae_core::settings::BreakMode::LookAway;
+            sub(MF_STRING | if look_away { MF_CHECKED } else { MF_UNCHECKED }, BREAK_LOOK_AWAY, "Look-away mode (camera)");
             let _ = AppendMenuW(m, MF_POPUP, breaks.0 as usize, w!("Breaks"));
+        }
+        // Sleep nudge: status, preview/open, or silence for tonight.
+        if let Ok(sleep) = CreatePopupMenu() {
+            let sub = |flags: MENU_ITEM_FLAGS, id: u32, text: &str| {
+                let _ = AppendMenuW(sleep, flags, id as usize, &HSTRING::from(text));
+            };
+            sub(MF_STRING | MF_GRAYED, 0, &crate::sleep::status_line());
+            let _ = AppendMenuW(sleep, MF_SEPARATOR, 0, PCWSTR::null());
+            sub(MF_STRING, SLEEP_SHOW, "Show nudge now");
+            sub(MF_STRING, SLEEP_OFF, "Off for tonight");
+            let _ = AppendMenuW(m, MF_POPUP, sleep.0 as usize, w!("Sleep nudge"));
         }
         // The equaliser: what it is doing, on or off, and where its profiles live (settings.toml, [sound]).
         if let Ok(eq) = CreatePopupMenu() {

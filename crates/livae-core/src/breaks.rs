@@ -8,6 +8,63 @@ use chrono::{Datelike, Duration, Local, NaiveDate, Timelike, Weekday};
 
 pub use chrono::NaiveDateTime;
 
+use crate::settings::BreakMode;
+
+/// Why look-away camera tracking degraded to a timed break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GazeReason {
+    Denied,
+    Unavailable,
+    TooDark,
+    Stalled,
+    ModelMissing,
+    ManualTimed,
+}
+
+impl GazeReason {
+    pub fn line(self) -> &'static str {
+        match self {
+            GazeReason::Denied => "Camera access not allowed: running timed break",
+            GazeReason::Unavailable => "Camera unavailable: running timed break",
+            GazeReason::TooDark => "Too dark to track: running timed break",
+            GazeReason::Stalled => "Camera stopped responding: running timed break",
+            GazeReason::ModelMissing => "Vision model missing: running timed break",
+            GazeReason::ManualTimed => "Switched to timed break",
+        }
+    }
+}
+
+/// Live gaze classification fed into `Scheduler::set_gaze` during a `BreakMode::LookAway` break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GazeState {
+    /// Camera auto-exposure warmup (first ~700 ms).
+    Starting,
+    /// User is looking at the screen: countdown paused.
+    LookingAtScreen,
+    /// User is glancing down with eyes open (keyboard/phone): countdown paused.
+    GlancingDown,
+    /// User is looking away or resting with eyes closed: countdown runs.
+    LookingAway,
+    /// Camera cannot track reliably: degrades to a timed countdown so the user is never trapped.
+    Degraded(GazeReason),
+}
+
+impl GazeState {
+    pub fn counts(self) -> bool {
+        matches!(self, GazeState::LookingAway | GazeState::Degraded(_))
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            GazeState::Starting => "Look far away (6 m) or close your eyes",
+            GazeState::LookingAtScreen => "Paused: look away from the screen",
+            GazeState::GlancingDown => "Paused: look up into the distance, or close your eyes",
+            GazeState::LookingAway => "Resting: keep looking away until the chime",
+            GazeState::Degraded(r) => r.line(),
+        }
+    }
+}
+
 /// "Until tomorrow morning" resumes at this hour (Stretchly's `morningHour`).
 pub const MORNING_HOUR: u32 = 6;
 /// Skips allowed per day for breaks that can be skipped (Stretchly Zen's limit).
@@ -19,6 +76,7 @@ const GAP: f64 = 10.0;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rules {
     pub enabled: bool,
+    pub mode: BreakMode,
     /// Work between two breaks.
     pub every: f64,
     pub mini_seconds: f64,
@@ -44,6 +102,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: BreakMode::Standard,
             every: 20.0 * 60.0,
             mini_seconds: 20.0,
             mini_strict: true,
@@ -87,13 +146,42 @@ pub struct Break {
     pub long: bool,
     pub started: f64,
     pub seconds: f64,
-    /// Cannot be skipped.
+    /// Cannot be skipped with Esc (unless camera degraded in look-away mode).
     pub strict: bool,
+    pub mode: BreakMode,
+    /// Seconds left to count down as of `updated_at`.
+    pub remaining: f64,
+    /// Whether the countdown is actively draining right now.
+    pub counting: bool,
+    /// Timestamp of the last `remaining` update.
+    pub updated_at: f64,
+    /// Live gaze state for look-away breaks (`None` for standard breaks).
+    pub gaze: Option<GazeState>,
 }
 
 impl Break {
+    pub fn show_quotes(&self) -> bool {
+        self.mode == BreakMode::Standard
+    }
+
+    pub fn is_look_away(&self) -> bool {
+        self.mode == BreakMode::LookAway
+    }
+
     pub fn left(&self, now: f64) -> f64 {
-        (self.started + self.seconds - now).max(0.0)
+        if self.counting {
+            (self.remaining - (now - self.updated_at).max(0.0)).max(0.0)
+        } else {
+            self.remaining.max(0.0)
+        }
+    }
+
+    fn advance(&mut self, now: f64) {
+        let dt = (now - self.updated_at).max(0.0);
+        if self.counting {
+            self.remaining = (self.remaining - dt).max(0.0);
+        }
+        self.updated_at = now;
     }
 }
 
@@ -173,6 +261,8 @@ pub struct Scheduler {
     paused_until: Option<NaiveDateTime>,
     /// Seconds away (locked, asleep) in the current stretch.
     away_for: f64,
+    /// True if the previous tick returned early due to suppression (disabled, paused, other_app, weekend, focus, away).
+    suppressed: bool,
     last: Option<Tick>,
     /// Skips used, and on which day.
     skips: Option<(NaiveDate, u32)>,
@@ -188,17 +278,37 @@ impl Scheduler {
     }
 
     pub fn tick(&mut self, r: &Rules, t: Tick) -> Action {
-        let step = self.last.map_or(0.0, |l| (t.now - l.now).max(0.0));
-        self.last = Some(t);
-        let (dt, gap) = if step > GAP { (0.0, step) } else { (step, 0.0) };
+        self.tick_with_interval(r, t, 1.0)
+    }
+
+    /// Like `tick`, when the platform schedules dynamic wakeups (`expected_s` seconds between ticks) to eliminate
+    /// idle polling. Sleep gaps are detected whenever wall-clock elapsed exceeds `expected_s + GAP`.
+    pub fn tick_with_interval(&mut self, r: &Rules, t: Tick, expected_s: f64) -> Action {
+        let prev = self.last.replace(t);
+        let was_suppressed = std::mem::take(&mut self.suppressed);
+        let step = prev.map_or(0.0, |l| (t.now - l.now).max(0.0));
+        let max_step = expected_s.max(1.0) + GAP;
+        let (mut dt, gap) = if step > max_step { (0.0, step) } else { (step, 0.0) };
 
         if self.paused_until.is_some_and(|u| t.local >= u) {
             self.paused_until = None;
             self.restart();
+            // Cap the transition tick to at most 1 s so a 1 h dynamic pause expiry never dumps 3600 s into `worked`,
+            // while 1 s ticks keep the existing "pause ended, this second counts" behavior.
+            dt = dt.min(1.0);
         }
         if !r.enabled || t.other_app || self.paused_until.is_some() {
+            self.suppressed = true;
             self.restart();
             return self.close();
+        }
+        // On a coarse dynamic wakeup exiting any prior suppression (weekend/focus/other-app/disabled/paused),
+        // cap transition credit to 1 s independent of current rules, and also cap weekend/focus/other-app exits
+        // after a manual break finishes on a weekend before Monday rollover.
+        if was_suppressed
+            || prev.is_some_and(|l| l.other_app || l.focus || (r.weekends_off && matches!(l.local.weekday(), Weekday::Sat | Weekday::Sun)))
+        {
+            dt = dt.min(1.0);
         }
 
         // Locked or asleep: the timer waits; long enough away counts as a break.
@@ -210,6 +320,7 @@ impl Scheduler {
                 self.restart();
             }
             if t.away {
+                self.suppressed = true;
                 return ended;
             }
             self.away_for = 0.0;
@@ -219,20 +330,26 @@ impl Scheduler {
         }
         self.away_for = 0.0;
 
-        if let Some(b) = self.running {
-            return if t.now >= b.started + b.seconds { self.finish() } else { Action::None };
+        if let Some(mut b) = self.running {
+            b.advance(t.now);
+            let done = b.remaining <= 0.0;
+            self.running = Some(b);
+            return if done { self.finish() } else { Action::None };
         }
         if r.weekends_off && matches!(t.local.weekday(), Weekday::Sat | Weekday::Sun) {
+            self.suppressed = true;
             self.restart();
             return Action::None;
         }
         // A natural break: no input for long enough.
         if r.natural_reset > 0.0 && t.idle >= r.natural_reset {
+            self.suppressed = true;
             self.restart();
             return Action::None;
         }
         // Focus holds the timer; breaks continue where they were once it ends.
         if t.focus {
+            self.suppressed = true;
             return Action::None;
         }
 
@@ -247,6 +364,59 @@ impl Scheduler {
             return Action::Notice { seconds: left.ceil() as u32, long };
         }
         Action::None
+    }
+
+    /// Recommended seconds until the next `tick_with_interval` call, or `None` when no timer is needed at all
+    /// (breaks disabled, or user locked/asleep/displays off; re-armed by wake/unlock/settings notifications).
+    /// Steps down smoothly to 1 s when entering the warning window or during a break so notices never miss a second.
+    pub fn next_tick_secs(&self, r: &Rules) -> Option<f64> {
+        self.next_tick_secs_at(r, self.last.map(|t| t.local))
+    }
+
+    /// Like `next_tick_secs`, using fresh `now_local` when rescheduling outside a tick (e.g. pause/resume/skip)
+    /// so pause and weekend deadlines never compute from a stale tick timestamp.
+    pub fn next_tick_secs_at(&self, r: &Rules, now_local: Option<NaiveDateTime>) -> Option<f64> {
+        // Keep ticking while a break is on screen even if disabled externally so the disabled cleanup closes it.
+        if self.running.is_some() {
+            return Some(1.0);
+        }
+        if !r.enabled {
+            return None;
+        }
+        let Some(t) = self.last else {
+            return Some(1.0);
+        };
+        let local = now_local.unwrap_or(t.local);
+        if t.other_app {
+            return Some(30.0);
+        }
+        if let Some(until) = self.paused_until {
+            let secs = (until - local).num_milliseconds() as f64 / 1000.0;
+            return Some(secs.clamp(1.0, 3600.0));
+        }
+        if t.away {
+            return None;
+        }
+        if r.weekends_off && matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
+            let days_to_mon = if local.weekday() == Weekday::Sat { 2 } else { 1 };
+            let monday = (local.date() + Duration::days(days_to_mon)).and_hms_opt(0, 0, 0).unwrap_or(local);
+            let secs = (monday - local).num_milliseconds() as f64 / 1000.0;
+            return Some(secs.clamp(1.0, 3600.0));
+        }
+        if t.focus {
+            return Some(15.0);
+        }
+        let left = (self.target(r) - self.worked).max(0.0);
+        let hot_window = r.notice + 5.0;
+        if left <= hot_window {
+            return Some(1.0);
+        }
+        // Cap to 30 s, and tighten near an approaching natural-reset boundary so 5-min idle breaks are observed promptly.
+        let mut cap = if r.natural_reset > 0.0 { (r.natural_reset * 0.5).clamp(1.0, 30.0) } else { 30.0 };
+        if r.natural_reset > 0.0 && t.idle > 0.0 && t.idle < r.natural_reset {
+            cap = cap.min((r.natural_reset - t.idle).max(1.0));
+        }
+        Some((left - hot_window).clamp(1.0, cap))
     }
 
     pub fn status(&self, r: &Rules) -> Status {
@@ -280,12 +450,45 @@ impl Scheduler {
 
     /// Start the coming break now; `long` forces its kind. Never while breaks are off or another break app runs.
     pub fn start_now(&mut self, r: &Rules, now: f64, long: Option<bool>) -> Action {
+        self.start_now_mode(r, now, long, None)
+    }
+
+    /// Start a break now, optionally overriding `mode` (used by `--break look-away` test copies).
+    pub fn start_now_mode(&mut self, r: &Rules, now: f64, long: Option<bool>, mode: Option<BreakMode>) -> Action {
         if !r.enabled || self.running.is_some() || self.last.is_some_and(|t| t.other_app) {
             return Action::None;
         }
+        if let Some(l) = &mut self.last {
+            l.now = now;
+        }
         self.paused_until = None;
-        let long = long.unwrap_or_else(|| self.next_is_long(r));
-        self.begin(r, now, long)
+        let mode = mode.unwrap_or(r.mode);
+        let long = if mode == BreakMode::LookAway { false } else { long.unwrap_or_else(|| self.next_is_long(r)) };
+        self.begin_with_mode(r, now, long, mode)
+    }
+
+    /// Apply a live gaze classification from the camera worker during a `LookAway` break.
+    /// Pauses the countdown while looking at the screen or glancing down, resumes while looking away
+    /// or degraded to timed fallback, and returns `Action::End` immediately once 0 s is reached.
+    /// Once switched manually to timed fallback (`ManualTimed`), later camera updates are ignored.
+    pub fn set_gaze(&mut self, now: f64, state: GazeState) -> Action {
+        let Some(mut b) = self.running else { return Action::None };
+        if b.mode != BreakMode::LookAway {
+            return Action::None;
+        }
+        b.advance(now);
+        if b.gaze != Some(GazeState::Degraded(GazeReason::ManualTimed)) {
+            b.gaze = Some(state);
+            b.counting = state.counts();
+        }
+        let done = b.remaining <= 0.0;
+        self.running = Some(b);
+        if done { self.finish() } else { Action::None }
+    }
+
+    /// Switch a look-away break to a timed fallback manually (sticky for the rest of this break).
+    pub fn force_timed(&mut self, now: f64) -> Action {
+        self.set_gaze(now, GazeState::Degraded(GazeReason::ManualTimed))
     }
 
     pub fn skips_left(&self, day: NaiveDate) -> u32 {
@@ -296,13 +499,22 @@ impl Scheduler {
     }
 
     pub fn can_skip(&self, local: NaiveDateTime) -> bool {
-        self.running.is_some_and(|b| !b.strict) && self.skips_left(local.date()) > 0
+        let Some(b) = self.running else { return false };
+        if matches!(b.gaze, Some(GazeState::Degraded(_))) {
+            return true;
+        }
+        !b.strict && self.skips_left(local.date()) > 0
     }
 
-    /// End the running break early, if it is not strict and skips are left today.
+    /// End the running break early, if it is not strict and skips are left today (or always if camera degraded).
     pub fn skip(&mut self, local: NaiveDateTime) -> Action {
         if !self.can_skip(local) {
             return Action::None;
+        }
+        if self.running.is_some_and(|b| matches!(b.gaze, Some(GazeState::Degraded(_)))) {
+            self.worked = 0.0;
+            self.postponed = false;
+            return self.close();
         }
         let day = local.date();
         self.skips = Some((day, SKIPS_PER_DAY - self.skips_left(day) + 1));
@@ -371,15 +583,35 @@ impl Scheduler {
     }
 
     fn next_is_long(&self, r: &Rules) -> bool {
+        if r.mode == BreakMode::LookAway {
+            return false;
+        }
         self.postponed || (r.long_enabled && self.minis + 1 >= r.long_every.max(1))
     }
 
     fn target(&self, r: &Rules) -> f64 {
-        if self.postponed { r.long_postpone } else { r.every }
+        if self.postponed && r.mode != BreakMode::LookAway { r.long_postpone } else { r.every }
     }
 
     fn begin(&mut self, r: &Rules, now: f64, long: bool) -> Action {
-        let b = Break { long, started: now, seconds: if long { r.long_seconds } else { r.mini_seconds }, strict: !long && r.mini_strict };
+        self.begin_with_mode(r, now, long, r.mode)
+    }
+
+    fn begin_with_mode(&mut self, r: &Rules, now: f64, long: bool, mode: BreakMode) -> Action {
+        let look_away = mode == BreakMode::LookAway;
+        let long = if look_away { false } else { long };
+        let seconds = if long { r.long_seconds } else { r.mini_seconds };
+        let b = Break {
+            long,
+            started: now,
+            seconds,
+            strict: !long && r.mini_strict,
+            mode,
+            remaining: seconds,
+            counting: !look_away,
+            updated_at: now,
+            gaze: look_away.then_some(GazeState::Starting),
+        };
         self.running = Some(b);
         Action::Start(b)
     }
@@ -832,5 +1064,277 @@ mod tests {
         }
         assert_eq!(deck.next(0), None);
         assert!(deck.next(2).unwrap() < 2);
+    }
+
+    #[test]
+    fn look_away_pauses_on_screen_and_glancing_down_and_resumes_away() {
+        let mut r = Rules { mode: BreakMode::LookAway, every: 60.0, mini_seconds: 20.0, notice: 3.0, long_enabled: false, ..Rules::default() };
+        r.natural_reset = 300.0;
+        let mut sim = Sim::new(r);
+        sim.step(0.0);
+        // 3 s warning starts at 57, break starts at 60 with quotes off and paused in Starting.
+        let actions = sim.run(60);
+        assert_eq!(actions[0], (57, Action::Notice { seconds: 3, long: false }));
+        assert_eq!(actions[2], (59, Action::Notice { seconds: 1, long: false }));
+        let Some(b) = sim.s.running() else { panic!("break should be running") };
+        assert!(b.is_look_away() && !b.show_quotes() && !b.counting);
+        assert_eq!(b.gaze, Some(GazeState::Starting));
+
+        // 5 s looking at screen + 5 s glancing down: still full 20 s left.
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAtScreen), Action::None);
+        assert!(sim.run(5).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::GlancingDown), Action::None);
+        assert!(sim.run(5).is_empty());
+        assert!((sim.s.running().unwrap().left(sim.now) - 20.0).abs() < 1e-6);
+
+        // Look away for 8 s -> 12 s left; look back for 4 s -> still 12 s left.
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAway), Action::None);
+        assert!(sim.run(8).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAtScreen), Action::None);
+        assert!(sim.run(4).is_empty());
+        assert!((sim.s.running().unwrap().left(sim.now) - 12.0).abs() < 1e-6);
+
+        // Look away for remaining 12 s -> break finishes cleanly.
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAway), Action::None);
+        let done = sim.run(12);
+        assert_eq!(done, vec![(12, Action::End)]);
+        assert!(sim.s.running().is_none());
+    }
+
+    #[test]
+    fn look_away_degraded_camera_counts_down_and_allows_escape() {
+        let r = Rules { mode: BreakMode::LookAway, every: 60.0, mini_seconds: 5.0, mini_strict: true, notice: 3.0, ..Rules::default() };
+        let mut sim = Sim::new(r);
+        sim.step(0.0);
+        sim.run(60);
+        // While strict and healthy, Esc skip is blocked; Skip break always works.
+        assert!(!sim.s.can_skip(sim.local));
+        // Camera denied -> degrades to timed countdown AND unlocks Esc escape without consuming daily skips.
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::Degraded(GazeReason::Denied)), Action::None);
+        assert!(sim.s.can_skip(sim.local));
+        assert!(sim.s.running().unwrap().counting);
+        let skips_before = sim.s.skips_left(sim.local.date());
+        assert_eq!(sim.s.skip(sim.local), Action::End);
+        assert_eq!(sim.s.skips_left(sim.local.date()), skips_before);
+        assert!(sim.s.running().is_none());
+        // Subsequent ticks must NOT immediately reopen the break (timer restarted cleanly).
+        assert!(sim.run(10).is_empty());
+        assert!(sim.s.running().is_none());
+
+        // Even with 0 daily skips remaining, degraded Esc escape still ends the break cleanly and stays closed.
+        let mut r2 = Rules { mode: BreakMode::Standard, every: 60.0, mini_seconds: 5.0, mini_strict: false, notice: 3.0, ..Rules::default() };
+        let mut sim2 = Sim::new(r2.clone());
+        sim2.step(0.0);
+        for _ in 0..SKIPS_PER_DAY {
+            sim2.run(60);
+            assert_eq!(sim2.s.skip(sim2.local), Action::End);
+        }
+        assert_eq!(sim2.s.skips_left(sim2.local.date()), 0);
+        r2.mode = BreakMode::LookAway;
+        r2.mini_strict = true;
+        sim2.r = r2;
+        sim2.run(60);
+        assert_eq!(sim2.s.set_gaze(sim2.now, GazeState::Degraded(GazeReason::Unavailable)), Action::None);
+        assert!(sim2.s.can_skip(sim2.local));
+        assert_eq!(sim2.s.skip(sim2.local), Action::End);
+        assert!(sim2.run(10).is_empty());
+    }
+
+    #[test]
+    fn look_away_force_timed_sticks_and_postponed_long_never_makes_long_look_away() {
+        let r = Rules { mode: BreakMode::LookAway, every: 60.0, mini_seconds: 10.0, mini_strict: true, notice: 3.0, ..Rules::default() };
+        let mut sim = Sim::new(r);
+        sim.step(0.0);
+        sim.run(60);
+        assert_eq!(sim.s.force_timed(sim.now), Action::None);
+        let b = sim.s.running().unwrap();
+        assert!(b.counting);
+        assert_eq!(b.gaze, Some(GazeState::Degraded(GazeReason::ManualTimed)));
+        assert_eq!(b.gaze.unwrap().prompt(), "Switched to timed break");
+        // Late camera events must not revert manual timed mode back to paused.
+        assert!(sim.run(1).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::GlancingDown), Action::None);
+        assert!(sim.run(1).is_empty());
+        assert_eq!(sim.s.set_gaze(sim.now, GazeState::LookingAtScreen), Action::None);
+        let b2 = sim.s.running().unwrap();
+        assert!(b2.counting);
+        assert_eq!(b2.gaze, Some(GazeState::Degraded(GazeReason::ManualTimed)));
+        let done = sim.run(8);
+        assert_eq!(done, vec![(8, Action::End)]);
+
+        // A postponed Standard long break followed by switching to LookAway must start a 20 s look-away break, never 300 s.
+        let std_long = Rules {
+            mode: BreakMode::Standard,
+            every: 60.0,
+            mini_seconds: 20.0,
+            long_enabled: true,
+            long_every: 1,
+            long_seconds: 300.0,
+            long_postpone: 30.0,
+            notice: 3.0,
+            ..Rules::default()
+        };
+        let mut sim3 = Sim::new(std_long);
+        sim3.step(0.0);
+        sim3.run(60);
+        assert!(sim3.s.running().unwrap().long);
+        assert_eq!(sim3.s.postpone(&sim3.r), Action::End);
+        sim3.r.mode = BreakMode::LookAway;
+        sim3.r.long_enabled = false;
+        let acts = sim3.run(60);
+        let started = acts.iter().find_map(|(_, a)| match a { Action::Start(b) => Some(*b), _ => None }).unwrap();
+        assert!(!started.long && started.mode == BreakMode::LookAway && (started.seconds - 20.0).abs() < 1e-6);
+    }
+
+    fn make_tick(now: f64, local: NaiveDateTime, away: bool, idle: f64) -> Tick {
+        Tick { now, local, idle, away, focus: false, other_app: false }
+    }
+
+    #[test]
+    fn dynamic_tick_interval_eliminates_idle_polling_without_missing_notices_or_sleep() {
+        let mut r = Rules { enabled: false, ..Rules::default() };
+        let mut s = Scheduler::new();
+        assert_eq!(s.next_tick_secs(&r), None, "disabled breaks need zero wakeups");
+
+        r.enabled = true;
+        r.every = 20.0 * 60.0;
+        r.notice = 10.0;
+        r.natural_reset = 5.0 * 60.0;
+        let mut now = 1_000_000.0;
+        let mut local = monday();
+        assert_eq!(s.tick_with_interval(&r, make_tick(now, local, false, 0.0), 1.0), Action::None);
+        // Far from notice: ticks every 30 s (120/hr instead of 3600/hr).
+        assert_eq!(s.next_tick_secs(&r), Some(30.0));
+
+        // Drive the whole 20 min cycle strictly via `next_tick_secs`, verifying exact notice + break start.
+        let mut ticks = 0u32;
+        let mut notices = Vec::new();
+        let mut started = false;
+        while !started && ticks < 200 {
+            let dt = s.next_tick_secs(&r).unwrap();
+            now += dt;
+            local += Duration::milliseconds((dt * 1000.0) as i64);
+            ticks += 1;
+            match s.tick_with_interval(&r, make_tick(now, local, false, 0.0), dt) {
+                Action::Notice { seconds, .. } => notices.push(seconds),
+                Action::Start(_) => started = true,
+                Action::None | Action::End => {}
+            }
+        }
+        assert!(started, "break must start cleanly under dynamic scheduling");
+        assert!(ticks < 60, "20 min cycle should take ~55 ticks instead of 1200, took {ticks}");
+        assert_eq!(notices.first().copied(), Some(10), "must not skip the first warning second: {notices:?}");
+        assert_eq!(notices.last().copied(), Some(1), "must count down to 1 s: {notices:?}");
+
+        // Away (locked/asleep): zero wakeups until OS notification resumes.
+        assert_eq!(s.tick_with_interval(&r, make_tick(now + 1.0, local + Duration::seconds(1), true, 0.0), 1.0), Action::End);
+        assert_eq!(s.next_tick_secs(&r), None);
+
+        // Weekend: sleeps up to an hour at a time instead of every second.
+        let sat = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        let _ = s.tick_with_interval(&r, make_tick(now + 10.0, sat, false, 0.0), 1.0);
+        assert_eq!(s.next_tick_secs(&r), Some(3600.0));
+
+        // Sleep gap detection still catches real sleeps (> expected_s + GAP).
+        let _ = s.tick_with_interval(&r, make_tick(now + 10.0, monday(), false, 0.0), 1.0);
+        let _ = s.tick_with_interval(&r, make_tick(now + 40.0, monday() + Duration::seconds(30), false, 0.0), 30.0);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if (seconds - 1170.0).abs() < 1.0));
+        // Real 600 s sleep while expected_s was 30 s triggers natural_reset (300 s).
+        let _ = s.tick_with_interval(&r, make_tick(now + 640.0, monday() + Duration::seconds(630), false, 0.0), 30.0);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if (seconds - 1200.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn disabling_breaks_mid_break_keeps_ticking_until_closed() {
+        let mut s = Scheduler::new();
+        let mut r = Rules::default();
+        let t0 = monday();
+        assert_eq!(s.tick(&r, make_tick(0.0, t0, false, 0.0)), Action::None);
+        assert!(matches!(s.start_now(&r, 5.0, Some(false)), Action::Start(_)));
+        r.enabled = false;
+        // Must still schedule 1 s cleanup tick rather than returning None while running.
+        assert_eq!(s.next_tick_secs(&r), Some(1.0));
+        assert_eq!(s.tick(&r, make_tick(6.0, t0 + Duration::seconds(6), false, 0.0)), Action::End);
+        assert_eq!(s.running(), None);
+        assert_eq!(s.next_tick_secs(&r), None);
+    }
+
+    #[test]
+    fn pause_expiry_does_not_credit_paused_time_as_work() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        let _ = s.pause_for(t0, 60);
+        assert_eq!(s.next_tick_secs(&r), Some(3600.0));
+        // One hour later, pause expires: must reset cleanly rather than crediting 3600 s and starting a break.
+        let act = s.tick_with_interval(&r, make_tick(3600.0, t0 + Duration::seconds(3600), false, 0.0), 3600.0);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn manual_break_mid_idle_interval_does_not_finish_after_one_second() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        assert_eq!(s.next_tick_secs(&r), Some(30.0));
+        // 20 s into the 30 s idle interval, user starts a manual 20 s mini break.
+        assert!(matches!(s.start_now(&r, 20.0, Some(false)), Action::Start(_)));
+        // 1 s later, dynamic timer fires with expected_s = 1.0: must NOT mistake 21 s for sleep gap.
+        let act = s.tick_with_interval(&r, make_tick(21.0, t0 + Duration::seconds(21), false, 0.0), 1.0);
+        assert_eq!(act, Action::None);
+        assert!(s.running().is_some(), "manual break must still be running 1 s after start");
+    }
+
+    #[test]
+    fn disabling_weekend_suppression_mid_interval_does_not_immediately_start_break() {
+        let mut s = Scheduler::new();
+        let mut r = Rules::default();
+        let sat = NaiveDate::from_ymd_opt(2026, 11, 7).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        assert_eq!(s.tick(&r, make_tick(0.0, sat, false, 0.0)), Action::None);
+        assert_eq!(s.next_tick_secs(&r), Some(3600.0));
+        // 30 minutes into the hourly Saturday interval, user turns off `weekends_off`.
+        r.weekends_off = false;
+        let act = s.tick_with_interval(&r, make_tick(1800.0, sat + Duration::seconds(1800), false, 0.0), 3600.0);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn manual_break_finishing_sunday_night_does_not_trigger_break_at_monday_midnight() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let sun_2330 = NaiveDate::from_ymd_opt(2026, 11, 8).unwrap().and_hms_opt(23, 30, 0).unwrap();
+        let _ = s.tick(&r, make_tick(0.0, sun_2330, false, 0.0));
+        assert!(matches!(s.start_now(&r, 0.0, Some(false)), Action::Start(_)));
+        // Manual 20 s break finishes at Sunday 23:30:20 while `weekends_off` is true.
+        assert_eq!(s.tick(&r, make_tick(20.0, sun_2330 + Duration::seconds(20), false, 0.0)), Action::End);
+        let wait = s.next_tick_secs(&r).unwrap();
+        assert!((wait - 1780.0).abs() < 1.0);
+        // Monday 00:00:00 wakeup after 1780 s of remaining Sunday must NOT dump 1780 s into `worked`.
+        let mon_0000 = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let act = s.tick_with_interval(&r, make_tick(1800.0, mon_0000, false, 0.0), wait);
+        assert_eq!(act, Action::None);
+        assert_eq!(s.running(), None);
+        assert!(matches!(s.status(&r), Status::Next { seconds, .. } if seconds >= r.every - 1.1));
+    }
+
+    #[test]
+    fn next_tick_secs_at_uses_fresh_local_and_tightens_for_natural_reset() {
+        let mut s = Scheduler::new();
+        let r = Rules::default();
+        let t0 = monday();
+        let _ = s.tick(&r, make_tick(0.0, t0, false, 0.0));
+        let _ = s.pause_for(t0, 60);
+        // 50 min later, fresh `now_local` schedules 600 s instead of a stale 3600 s from `last.local`.
+        assert_eq!(s.next_tick_secs_at(&r, Some(t0 + Duration::minutes(50))), Some(600.0));
+        s.resume();
+        // With 295 s of HID idle toward a 300 s natural_reset, next tick tightens to 5 s instead of 30 s.
+        let _ = s.tick(&r, make_tick(1.0, t0 + Duration::seconds(1), false, 295.0));
+        assert_eq!(s.next_tick_secs_at(&r, Some(t0 + Duration::seconds(1))), Some(5.0));
     }
 }

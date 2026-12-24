@@ -8,6 +8,8 @@ mod app;
 #[cfg(windows)]
 mod breaks;
 #[cfg(windows)]
+mod camera;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod config;
@@ -33,6 +35,8 @@ mod motion;
 mod pill;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod sleep;
 #[cfg(windows)]
 mod sound;
 #[cfg(windows)]

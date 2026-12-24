@@ -9,6 +9,8 @@ mod apps;
 #[cfg(target_os = "macos")]
 mod breaks;
 #[cfg(target_os = "macos")]
+mod camera;
+#[cfg(target_os = "macos")]
 mod caret;
 #[cfg(target_os = "macos")]
 mod clipboard;
@@ -43,6 +45,8 @@ mod pill;
 #[cfg(target_os = "macos")]
 mod settings;
 #[cfg(target_os = "macos")]
+mod sleep;
+#[cfg(target_os = "macos")]
 mod sound;
 #[cfg(target_os = "macos")]
 mod system;
@@ -50,6 +54,8 @@ mod system;
 mod ui;
 #[cfg(target_os = "macos")]
 mod update;
+#[cfg(target_os = "macos")]
+mod visual;
 #[cfg(target_os = "macos")]
 mod welcome;
 #[cfg(target_os = "macos")]

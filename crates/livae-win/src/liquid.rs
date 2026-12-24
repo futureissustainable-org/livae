@@ -279,6 +279,8 @@ struct Gpu {
     blurred: u64,
     /// Kept between renders of the same size.
     target: Option<(wgpu::Texture, (u32, u32))>,
+    /// Reusable GPU readback staging buffer grown on demand (avoids alloc/destroy per render).
+    readback: Option<(wgpu::Buffer, u64)>,
 }
 
 impl Gpu {
@@ -316,7 +318,7 @@ impl Gpu {
         crate::glass::perf("liquid_pipelines", t);
         let t = Instant::now();
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let mut gpu = Self { serial, adapter: format!("{} {:?}", info.name, info.backend), device, queue, renderer, broken, blurred: 0, target: None };
+        let mut gpu = Self { serial, adapter: format!("{} {:?}", info.name, info.backend), device, queue, renderer, broken, blurred: 0, target: None, readback: None };
         // One small glass now, so the first panel pays no first-use costs (pipelines, heaps, the readback path).
         let warm = Pixels { w: 96, h: 64, data: vec![255; 96 * 64 * 4] };
         let size = wgpu::Extent3d { width: warm.w, height: warm.h, depth_or_array_layers: 1 };
@@ -375,27 +377,32 @@ impl Gpu {
         self.renderer.render(&self.device, &self.queue, &mut encoder, &frame, &scene);
         self.blurred = content.id;
         let row = (4 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("livae glass readback"),
-            size: u64::from(row) * u64::from(h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let needed = u64::from(row) * u64::from(h);
+        if self.readback.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("livae glass readback"),
+                size: needed,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback = Some((buf, needed));
+        }
+        let Some((readback, _)) = self.readback.as_ref() else { return Err(Broken) };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: target, mip_level: 0, origin: wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::TexelCopyBufferInfo { buffer: readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.queue.submit([encoder.finish()]);
         let mapped = Arc::new(AtomicBool::new(false));
         let done = mapped.clone();
-        readback.map_async(wgpu::MapMode::Read, .., move |r| done.store(r.is_ok(), Ordering::SeqCst));
+        readback.map_async(wgpu::MapMode::Read, 0..needed, move |r| done.store(r.is_ok(), Ordering::SeqCst));
         // A GPU that does not answer within a second is treated as failed; the panels fall back to frost.
         self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(1)) }).map_err(|_| Broken)?;
         if !mapped.load(Ordering::SeqCst) {
             return Err(Broken);
         }
-        let data = readback.get_mapped_range(..).map_err(|_| Broken)?;
+        let data = readback.get_mapped_range(0..needed).map_err(|_| Broken)?;
         let mut px = Vec::with_capacity((4 * w * h) as usize);
         for r in 0..h as usize {
             let start = r * row as usize;

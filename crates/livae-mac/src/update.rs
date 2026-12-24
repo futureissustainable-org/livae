@@ -277,7 +277,7 @@ fn refresh() {
 
 /// Something of Livae's is open that a restart would close.
 fn busy() -> bool {
-    let mut open = crate::journal::showing() || crate::breaks::on_screen();
+    let mut open = crate::journal::showing() || crate::breaks::on_screen() || crate::sleep::showing();
     crate::launcher::with(|l| open |= crate::motion::shown(&l.panel));
     crate::clipboard::with(|c| open |= crate::motion::shown(&c.panel));
     open

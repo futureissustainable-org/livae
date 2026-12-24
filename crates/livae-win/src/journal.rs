@@ -112,6 +112,8 @@ struct Ui {
     /// Where the journal's panel rests (pixels), and the work area it was centred in: a drill's panel is centred there too.
     origin: POINT,
     work: RECT,
+    /// Last painted face scene, cached so `WM_MOUSEMOVE` / `WM_LBUTTONUP` hit-test in O(hits) without rebuilding layout.
+    last_scene: gview::Scene,
 }
 
 thread_local! {
@@ -469,6 +471,7 @@ fn build() -> Ui {
         tracking: false,
         origin: POINT::default(),
         work: RECT::default(),
+        last_scene: gview::Scene::default(),
     }
 }
 
@@ -635,6 +638,7 @@ impl Ui {
             }
             crate::games::draw(c, &laid.scene, 0.0, 0.0, 1.0);
         });
+        self.last_scene = laid.scene;
         self.finish_motion();
     }
 
@@ -1044,7 +1048,7 @@ impl Ui {
             WM_MOUSEMOVE => {
                 self.track_leave();
                 let (x, y) = point(lparam, self.scale);
-                let over = self.face().scene.action_at(x, y);
+                let over = self.last_scene.action_at(x, y);
                 if over != self.hover {
                     self.hover = over;
                     self.paint();
@@ -1103,7 +1107,7 @@ impl Ui {
             WM_CHAR => Some(LRESULT(0)),
             WM_LBUTTONUP => {
                 let (x, y) = point(lparam, self.scale);
-                if let Some(run) = self.face().scene.action_at(x, y).and_then(|a| self.press(a)) {
+                if let Some(run) = self.last_scene.action_at(x, y).and_then(|a| self.press(a)) {
                     app::on_main(run);
                 }
                 Some(LRESULT(0))
@@ -1189,7 +1193,21 @@ fn tab(back: bool) {
     with(|u| u.tab(back));
 }
 
-/// Every 30 s and on wake: open the prompt when it is due.
+/// Dynamic deadline in ms until the journal next needs checking, or `None` when disabled (0 wakeups/hr).
+pub fn next_check_ms() -> Option<u32> {
+    if config::test_mode() && SCHED.with(|s| s.borrow().test_file.is_none()) {
+        return None;
+    }
+    if !config::get().journal.enabled {
+        return None;
+    }
+    let (s, now) = (schedule(), core::now());
+    let done = evening_done(core::day(now));
+    let secs = SCHED.with(|x| x.borrow().tracker.next_check_secs(&s, now, done));
+    Some((secs * 1000.0).round().clamp(1000.0, 3_600_000.0) as u32)
+}
+
+/// On deadline and on wake: open the prompt when it is due.
 pub fn check() {
     // A `--test` copy asks on its own only after `show_test`, and then only into the test file.
     if config::test_mode() && SCHED.with(|s| s.borrow().test_file.is_none()) {
@@ -1205,8 +1223,8 @@ pub fn check() {
     if (!config::offscreen() && vesper_running()) || evening_done(core::day(now)) {
         return;
     }
-    // Never over a break: the check after it asks.
-    if crate::breaks::on_screen() {
+    // Never over a break or active sleep nudge: the check after it asks.
+    if crate::breaks::on_screen() || crate::sleep::showing() {
         return;
     }
     open(Mode::Due);
@@ -1214,6 +1232,7 @@ pub fn check() {
 
 fn open(mode: Mode) {
     // Busy (a broadcast arrived in the middle of our own work): the next check asks again.
+    crate::sleep::hide_for_other();
     let Ok(state) = UI.with(|u| u.try_borrow().map(|u| u.as_ref().map(|u| u.showing))) else { return };
     match state {
         Some(true) => return bring_front(),
@@ -1230,7 +1249,7 @@ fn open(mode: Mode) {
     let day = core::day(core::now());
     let first = flow().first(todays_drill(day), drill_done(day));
     with(|u| {
-        if !u.panel.visible() {
+        if !u.showing {
             u.prepare(mode);
         }
         u.present();
@@ -1241,7 +1260,7 @@ fn open(mode: Mode) {
 }
 
 fn bring_front() {
-    if crate::breaks::on_screen() {
+    if crate::breaks::on_screen() || crate::sleep::showing() {
         return;
     }
     let Some((panel, veil, note, focus)) = with(|u| u.showing.then_some((u.panel.hwnd, u.veil, u.note, u.focus.is_none() && u.role.is_none()))).flatten() else { return };
@@ -1276,6 +1295,8 @@ fn escape() {
         }
     });
     with(|u| u.dismiss());
+    app::reschedule_journal();
+    app::reschedule_breaks();
 }
 
 /// The evening's drill was played to its end or skipped: kept, so it is not dealt again today; then the journal
@@ -1351,6 +1372,11 @@ fn saved(result: Result<(), String>) {
             .flatten();
             if let Some(c) = centre {
                 glass::toast("Saved", c);
+            }
+            app::reschedule_journal();
+            app::reschedule_breaks();
+            if !config::test_mode() {
+                crate::tray::update(app::main_hwnd());
             }
         }
         Err(e) => {
