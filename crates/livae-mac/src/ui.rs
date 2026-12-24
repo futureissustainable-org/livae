@@ -157,40 +157,6 @@ pub fn lane_image(size: NSSize) -> Retained<NSImage> {
     })
 }
 
-/// A sky lit from one point (`livae_core::paint::light`): `w` x `h` points lit from `source` in `color`, `strength`
-/// strong, its top corners rounded by `corner`. The last one made is kept: the sleep nudge's moon moves once a
-/// minute, and every redraw in between (the pointer over a button) shows the same light.
-pub fn light_image(w: f32, h: f32, source: (f32, f32), color: [u8; 3], strength: f32, corner: f32) -> Retained<NSImage> {
-    type Key = ([u32; 6], [u8; 3]);
-    thread_local! {
-        static LIGHT: RefCell<Option<(Key, Retained<NSImage>)>> = const { RefCell::new(None) };
-    }
-    let key = ([w, h, source.0, source.1, strength, corner].map(f32::to_bits), color);
-    LIGHT.with(|c| {
-        let mut kept = c.borrow_mut();
-        match &*kept {
-            Some((k, img)) if *k == key => img.clone(),
-            _ => {
-                let draw = |scale: f32| paint::light(w, h, scale, source, color, strength, corner);
-                let img = image([draw(1.0), draw(2.0)], NSSize::new(w as f64, h as f64));
-                *kept = Some((key, img.clone()));
-                img
-            }
-        }
-    })
-}
-
-/// Cached 512 x 1 white fading hairline bitmap for views and custom canvases.
-pub fn hairline_image() -> Retained<NSImage> {
-    thread_local! {
-        static LINE: Retained<NSImage> = {
-            let strip = paint::hairline(512);
-            image([strip.clone(), strip], NSSize::new(512.0, 1.0))
-        };
-    }
-    LINE.with(Retained::clone)
-}
-
 /// A group's hairline (`livae_core::paint::hairline`): 1 pt tall, starting at the panel's edge and fading right, in
 /// `tint` (white on Livae's panels). Give it its frame.
 pub fn hairline(mtm: MainThreadMarker, tint: &NSColor) -> Retained<NSImageView> {

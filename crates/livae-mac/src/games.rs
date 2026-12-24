@@ -1,19 +1,19 @@
-//! Draws a game's `Scene` (`livae_core::games::view`) with AppKit, and passes the pointer on: one flipped view,
-//! `Canvas`, that fills a glass panel (a game) or sits inside the evening note (the games picker). The layout comes
-//! from the core, the same on the PC; here each shape, text and icon is drawn with the system's own drawing.
+//! Draws the evening's `Scene` (`livae_core::games::view`) with AppKit, and passes the pointer on: one flipped view,
+//! `Canvas`, on the evening's black panel (`crate::pane`, which puts the window's light under it). The layout comes from
+//! the core, the same on the PC; here each shape, text and icon is drawn with the system's own drawing.
 
 use std::cell::{Cell, RefCell};
 
-use livae_core::games::view::{Action, Align, Color, Item, Scene, Weight};
+use livae_core::games::view::{metrics, Action, Align, Color, Item, Scene, Style, Weight, CORNER};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSEventType, NSFontAttributeName, NSFontWeightMedium, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSKernAttributeName, NSLineBreakMode, NSLineCapStyle, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSResponder,
-    NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSApplication, NSAttributedStringNSStringDrawing, NSBezierPath, NSColor, NSColorSpace, NSCompositingOperation, NSEvent, NSEventModifierFlags, NSEventType, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSKernAttributeName, NSLineBreakMode,
+    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSRectClip, NSRectFillUsingOperation, NSResponder, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
 };
-use objc2_foundation::{MainThreadMarker, NSAttributedString, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString};
 
 use crate::ui;
 
@@ -24,7 +24,9 @@ pub enum Pointer {
     Move(f32, f32),
     Up(f32, f32),
     Leave,
-    /// The keyboard came to the canvas or left it (the picker draws or drops its ring).
+    /// The other button, or Control and a click.
+    Menu(f32, f32),
+    /// The keyboard came to the canvas or left it (the face draws or drops its ring).
     Focus,
 }
 
@@ -32,8 +34,8 @@ pub struct CanvasIvars {
     scene: RefCell<Scene>,
     /// Who hears about the pointer.
     on_pointer: Cell<Option<fn(Pointer)>>,
-    /// A click moves the keyboard here too (a game); otherwise only Tab does (the picker), so a click on a tile
-    /// never leaves a keyboard ring behind.
+    /// A click moves the keyboard here too (a game); otherwise only Tab does (the journal's face), so a click on it
+    /// never takes the keyboard from the thought.
     focus_on_click: Cell<bool>,
     focused: Cell<bool>,
 }
@@ -89,7 +91,8 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let (x, y) = self.point(event);
-            self.send(Pointer::Down(x, y));
+            let menu = event.modifierFlags().contains(NSEventModifierFlags::Control);
+            self.send(if menu { Pointer::Menu(x, y) } else { Pointer::Down(x, y) });
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -102,6 +105,12 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             let (x, y) = self.point(event);
             self.send(Pointer::Up(x, y));
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let (x, y) = self.point(event);
+            self.send(Pointer::Menu(x, y));
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -135,14 +144,21 @@ impl Canvas {
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
     }
 
-    /// Show `scene`. The view's own points are the scene's: a frame smaller than the scene (a game shrunk to fit a
-    /// low screen) scales the drawing and the pointer alike.
+    /// Show `scene`; the same one again draws nothing. The view's own points are the scene's: a frame smaller than the
+    /// scene (a panel shrunk to fit a low screen) scales the drawing and the pointer alike.
     pub fn show(&self, scene: Scene) {
+        if *self.ivars().scene.borrow() == scene {
+            return;
+        }
         if scene.w > 0.0 && scene.h > 0.0 {
             self.setBoundsSize(NSSize::new(scene.w as f64, scene.h as f64));
         }
         *self.ivars().scene.borrow_mut() = scene;
         self.setNeedsDisplay(true);
+    }
+
+    pub fn take_clicks(&self, on: bool) {
+        self.ivars().focus_on_click.set(on);
     }
 
     /// The keyboard is on this canvas.
@@ -181,17 +197,14 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> NSRect {
     NSRect::new(NSPoint::new(x as f64, y as f64), NSSize::new(w as f64, h as f64))
 }
 
-fn point(p: (f32, f32)) -> NSPoint {
-    NSPoint::new(p.0 as f64, p.1 as f64)
-}
-
-/// Text in the scene's styles: Livae Sans by weight, figures of one width and the caps tracking where asked.
-#[allow(clippy::too_many_arguments)]
-pub fn styled(text: &str, size: f32, weight: Weight, ink: Color, align: Align, wrap: bool, line: f32, tabular: bool, caps: bool) -> Retained<NSAttributedString> {
+/// One line of text in the scene's styles: Livae Sans by weight, figures of one width where asked, `track` ems between
+/// letters.
+pub fn styled(text: &str, size: f32, weight: Weight, ink: Color, align: Align, tabular: bool, track: f32) -> Retained<NSAttributedString> {
     let w = match weight {
         Weight::Regular => 0.0,
         Weight::Medium => unsafe { NSFontWeightMedium },
         Weight::SemiBold => unsafe { NSFontWeightSemibold },
+        Weight::Bold => unsafe { NSFontWeightBold },
     };
     let font = if tabular { crate::font::digits(size as f64, w) } else { crate::font::sans(size as f64, w) };
     let para = NSMutableParagraphStyle::new();
@@ -200,17 +213,9 @@ pub fn styled(text: &str, size: f32, weight: Weight, ink: Color, align: Align, w
         Align::Center => NSTextAlignment::Center,
         Align::Right => NSTextAlignment::Right,
     });
-    if wrap {
-        para.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        if line > 0.0 {
-            para.setMinimumLineHeight(line as f64);
-            para.setMaximumLineHeight(line as f64);
-        }
-    } else {
-        para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    }
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     let ink = color(ink);
-    let kern = NSNumber::new_f64(if caps { 0.05 * size as f64 } else { 0.0 });
+    let kern = NSNumber::new_f64((track * size) as f64);
     let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName, NSParagraphStyleAttributeName, NSKernAttributeName] };
     let values: [&AnyObject; 4] = [&ink, &font, &para, &kern];
     let attrs = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values);
@@ -219,92 +224,81 @@ pub fn styled(text: &str, size: f32, weight: Weight, ink: Color, align: Align, w
 
 /// Draw `scene` into the current (flipped) graphics context, its top left at the origin.
 pub fn draw(scene: &Scene) {
-    for item in &scene.items {
+    items(&scene.items, scene);
+}
+
+fn rounded(r: NSRect, radius: f64) -> Retained<NSBezierPath> {
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius)
+}
+
+/// What `draw` clips and sets is undone after it.
+fn kept(draw: impl FnOnce()) {
+    NSGraphicsContext::saveGraphicsState_class();
+    draw();
+    NSGraphicsContext::restoreGraphicsState_class();
+}
+
+/// The panel's edge: a hairline inside it, brightest at the top left where the light comes in.
+fn edge(w: f32, h: f32) {
+    let corner = CORNER as f64;
+    let ring = rounded(rect(0.0, 0.0, w, h), corner);
+    ring.appendBezierPath(&rounded(rect(1.0, 1.0, w - 2.0, h - 2.0), corner - 1.0));
+    ring.setWindingRule(NSWindingRule::EvenOdd);
+    let colors = [0.62, 0.10, 0.05, 0.30].map(|a| NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, a));
+    let stops = [0.0, 0.26, 0.58, 1.0];
+    let gradient = unsafe { NSGradient::initWithColors_atLocations_colorSpace(NSGradient::alloc(), &NSArray::from_retained_slice(&colors), stops.as_ptr(), &NSColorSpace::sRGBColorSpace()) };
+    // From corner to corner, with the other two corners exactly half way.
+    let k = 2.0 * w * h / (w * w + h * h);
+    let to = NSPoint::new((k * h) as f64, (k * w) as f64);
+    kept(|| {
+        ring.addClip();
+        if let Some(g) = gradient {
+            g.drawFromPoint_toPoint_options(NSPoint::new(0.0, 0.0), to, NSGradientDrawingOptions::DrawsBeforeStartingLocation | NSGradientDrawingOptions::DrawsAfterEndingLocation);
+        }
+    });
+}
+
+fn items(list: &[Item], scene: &Scene) {
+    for item in list {
         match item {
+            // The light lies under the canvas (`crate::pane`).
+            Item::Window => {}
+            Item::Edge => edge(scene.w, scene.h),
             Item::Fill { x, y, w, h, radius, color: c } => {
-                let r = radius.min(w.min(*h) / 2.0) as f64;
                 color(*c).setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(*x, *y, *w, *h), r, r).fill();
+                if *radius <= 0.0 {
+                    NSRectFillUsingOperation(rect(*x, *y, *w, *h), NSCompositingOperation::SourceOver);
+                } else {
+                    rounded(rect(*x, *y, *w, *h), radius.min(w.min(*h) / 2.0) as f64).fill();
+                }
             }
             Item::Stroke { x, y, w, h, radius, width, color: c } => {
                 // Inside the box: the path runs half the line's width in from the edge.
                 let half = width / 2.0;
-                let r = (radius.min(w.min(*h) / 2.0) - half).max(0.0) as f64;
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(x + half, y + half, w - width, h - width), r, r);
+                let path = rounded(rect(x + half, y + half, w - width, h - width), (radius.min(w.min(*h) / 2.0) - half).max(0.0) as f64);
                 path.setLineWidth(*width as f64);
                 color(*c).setStroke();
                 path.stroke();
             }
-            Item::Line { x1, y1, x2, y2, width, color: c } => {
-                let path = NSBezierPath::bezierPath();
-                path.moveToPoint(point((*x1, *y1)));
-                path.lineToPoint(point((*x2, *y2)));
-                path.setLineWidth(*width as f64);
-                path.setLineCapStyle(NSLineCapStyle::Round);
-                color(*c).setStroke();
-                path.stroke();
-            }
-            Item::Curve { from, c1, c2, to, width, color: c } => {
-                let path = NSBezierPath::bezierPath();
-                path.moveToPoint(point(*from));
-                path.curveToPoint_controlPoint1_controlPoint2(point(*to), point(*c1), point(*c2));
-                path.setLineWidth(*width as f64);
-                path.setLineCapStyle(NSLineCapStyle::Round);
-                color(*c).setStroke();
-                path.stroke();
-            }
-            Item::Triangle { a, b, c: third, color: c } => {
-                let path = NSBezierPath::bezierPath();
-                path.moveToPoint(point(*a));
-                path.lineToPoint(point(*b));
-                path.lineToPoint(point(*third));
-                path.closePath();
-                color(*c).setFill();
-                path.fill();
-            }
-            Item::Text { x, y, w, h, text, size, weight, color: c, align, wrap, line, tabular, caps } => {
-                let s = styled(text, *size, *weight, *c, *align, *wrap, *line, *tabular, *caps);
-                if *wrap {
-                    s.drawInRect(rect(*x, *y, *w, *h));
-                } else {
-                    // One line, centred on the box's height; a point of room on the right for rounded widths.
+            Item::Text { x, y, w, h, text, size, weight, color: c, align, wrap, line, tabular, track } => {
+                let style = Style { size: *size, weight: *weight, line: *line, tabular: *tabular, track: *track };
+                // A little room on the right for widths that round up.
+                let (rows, h, spare) = if *wrap { (metrics::broken(text, *w, style), *line, 12.0) } else { (vec![text.as_str()], *h, 1.0) };
+                for (i, row) in rows.into_iter().enumerate() {
+                    let s = styled(row, *size, *weight, *c, *align, *tabular, *track);
+                    // Centred on its line's height.
                     let th = s.size().height as f32;
-                    s.drawInRect(rect(*x, y + ((h - th) / 2.0).round(), w + 1.0, th));
+                    s.drawInRect(rect(*x, y + i as f32 * h + (h - th) / 2.0, w + spare, th));
                 }
             }
             Item::Icon { icon, x, y, size, color: c } => {
                 let image = ui::icon_in(*icon, *size as f64, [c.r, c.g, c.b]);
                 unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *size, *size), NSRect::ZERO, NSCompositingOperation::SourceOver, c.a as f64, true, None) };
             }
-            Item::Lane { x, y, w, h } => {
-                let image = ui::lane_image(NSSize::new(*w as f64, *h as f64));
-                unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *w, *h), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0, true, None) };
-            }
-            Item::Hairline { x, y, w } => {
-                let image = ui::hairline_image();
-                unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *w, 1.0), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0, true, None) };
-            }
-            Item::Light { x, y, w, h, sx, sy, corner, color: c } => {
-                // The core's own pixels, as on Windows: the box's top left is the image's.
-                let image = ui::light_image(*w, *h, (sx - x, sy - y), [c.r, c.g, c.b], c.a, *corner);
-                unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(rect(*x, *y, *w, *h), NSRect::ZERO, NSCompositingOperation::SourceOver, 1.0, true, None) };
-            }
-            Item::Arc { cx, cy, r, start_deg, sweep_deg, width, color: c } => {
-                let path = NSBezierPath::bezierPath();
-                // In our flipped NSView (isFlipped = true), positive angle runs clockwise from +x, matching Scene::Arc.
-                let end_deg = start_deg + sweep_deg;
-                path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
-                    point((*cx, *cy)),
-                    *r as f64,
-                    *start_deg as f64,
-                    end_deg as f64,
-                    *sweep_deg < 0.0,
-                );
-                path.setLineWidth(*width as f64);
-                path.setLineCapStyle(NSLineCapStyle::Round);
-                color(*c).setStroke();
-                path.stroke();
-            }
+            Item::Clip { x, y, w, h, items: inside } => kept(|| {
+                NSRectClip(rect(*x, *y, *w, *h));
+                items(inside, scene);
+            }),
         }
     }
 }

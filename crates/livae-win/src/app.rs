@@ -4,10 +4,9 @@
 //!
 //! Flags: `--show` opens the launcher, `--clipboard` the clipboard, `--query <text>` fills the open panel's field;
 //! sent to an already running Livae they open its panel. `--break mini|long` shows a break at once, `--journal
-//! [file]` the journal on `journal-test.md` in the data folder (seeded from `file`); with `--game <id>` (sharp,
-//! drills, flaw, dial, verdict, digits, groups, lexis, pulse, chrono, trivia) it opens on that page. `--snooze-pill [seconds]` (test
-//! copies) shows the snooze capsule counting down, and the test note when it runs out. `--test` makes a throwaway copy
-//! (see config.rs), `--offscreen` keeps its windows off every screen, `--dump <file>` writes what the open panel
+//! [file]` the journal on `journal-test.md` in the data folder (seeded from `file`); with `--game run|board` it
+//! opens on that game. `--snooze-pill [seconds]` (test copies) shows the snooze capsule counting down, and the test note
+//! when it runs out. `--test` makes a throwaway copy (see config.rs), `--offscreen` keeps its windows off every screen, `--dump <file>` writes what the open panel
 //! shows and quits. `--install-startup` / `--remove-startup` add or remove the Startup-folder shortcut; `--quit`
 //! closes Livae. `--year` opens the year board; `--streak` chooses its habit tab and `--hover YYYY-MM-DD` its card.
 
@@ -350,7 +349,7 @@ pub fn run() {
             breaks::show_test(kind == "long");
         }
     }
-    // `--game <id>` opens the test note too, then that page in it.
+    // `--game <id>` opens the test note too, then that game in it.
     let game = config::value("--game").and_then(|id| livae_core::games::view::Place::from_id(&id));
     if config::flag("--journal") || game.is_some() {
         journal::show_test(config::value("--journal").filter(|v| !v.starts_with("--")).map(std::path::PathBuf::from));
@@ -413,8 +412,8 @@ fn reopen_tick() {
     if left.is_multiple_of(2) { launcher::hide() } else { launcher::show() }
 }
 
-/// `--dump`: once the launcher has its apps and file index (or after 15 s), or a break has faded in (or after 5 s),
-/// write what the open panel shows.
+/// `--dump`: once the launcher has its apps and file index (or after 15 s), a break has faded in (or after 5 s), or
+/// the evening's light rests (or after 15 s), write what the open panel shows.
 fn dump_tick() {
     let clip = config::flag("--clipboard");
     let waited = START.get().map_or(0, |s| s.elapsed().as_secs());
@@ -433,8 +432,14 @@ fn dump_tick() {
     } else if config::flag("--snooze-pill") {
         pill::dump()
     } else if config::flag("--sleep-nudge") {
+        if !sleep::settled() && waited < 15 {
+            return;
+        }
         sleep::dump()
     } else if config::flag("--journal") || config::flag("--game") {
+        if !journal::settled() && waited < 15 {
+            return;
+        }
         journal::dump()
     } else {
         if !clip && !launcher::ready() && waited < 15 {

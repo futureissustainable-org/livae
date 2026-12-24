@@ -73,7 +73,7 @@ fn draw(p: &mut Pill) {
         let y = (H - DOT) / 2.0;
         c.round(11.0 - 3.0, y - 3.0, DOT + 6.0, DOT + 6.0, (DOT + 6.0) / 2.0, Rgba(dot.0, dot.1, dot.2, 0.22));
         c.round(11.0, y, DOT, DOT, DOT / 2.0, dot);
-        if let Some(l) = crate::games::text_layout(&text, W - 25.0 - 11.0, H, 13.0, Weight::Medium, Align::Left, false, 0.0, true, false) {
+        if let Some(l) = crate::games::text_layout(&text, W - 25.0 - 11.0, H, 13.0, Weight::Medium, Align::Left, true, 0.0) {
             c.layout(&l, 25.0, 0.0, ink);
         }
     });

@@ -21,11 +21,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BRUSH_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_DASH_STYLE_CUSTOM, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_DASH_STYLE_CUSTOM, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     ID2D1StrokeStyle, D2D1_LAYER_PARAMETERS, ID2D1DeviceContext, ID2D1Effect, ID2D1CommandList, ID2D1Image,
     CLSID_D2D1GaussianBlur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_INTERPOLATION_MODE_LINEAR,
     ID2D1PathGeometry, D2D1_BITMAP_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_MAP_OPTIONS_READ,
@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
     ReleaseDC, SelectObject, SetWindowRgn, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     SRCCOPY, WINDING,
 };
@@ -364,17 +364,26 @@ pub struct Surface {
     /// The window's render target; an offscreen test copy started over SSH draws into a bitmap instead.
     target: Option<ID2D1RenderTarget>,
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
-    /// This window's own blurred screen copy, in place of the panels' shared one (breaks, the journal).
+    /// This window's own blurred screen copy, in place of the panels' shared one (a break).
     pub backdrop: Option<Rc<Backdrop>>,
-    /// Drawn on the CPU and handed over with GDI, so native child controls and the drawing share one surface.
-    software: bool,
     /// Liquid Glass: this window's glass shape and tint (None: frosted glass only).
     pub look: Option<liquid::Look>,
     /// Where the window rests on the screen (pixels, top-left): its glass is drawn for that place, also while the
     /// window falls into it. None: where it is now.
     pub rest: Option<POINT>,
-    /// The window region in use: the glass outline for this size and look (None: no region, DWM's own corners).
-    region: Option<(u32, u32, liquid::Look)>,
+    /// The window region in use, for this size (None: no region, DWM's own corners).
+    region: Option<(u32, u32, Shape)>,
+    /// More is on its way: this picture is not one to keep (`test_shot`).
+    pub busy: bool,
+}
+
+/// The outline a window takes in place of DWM's own frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// Liquid Glass, over the whole window.
+    Glass(liquid::Look),
+    /// A solid panel at the window's top, `h` pixels high; the rest of the window is not there.
+    Panel { h: u32, corner: f32 },
 }
 
 impl Surface {
@@ -409,10 +418,10 @@ impl Surface {
                 target: None,
                 bitmaps: HashMap::new(),
                 backdrop: None,
-                software: false,
                 look: None,
                 rest: None,
                 region: None,
+                busy: false,
             }
         }
     }
@@ -426,19 +435,6 @@ impl Surface {
             let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
             SetWindowLongPtrW(self.hwnd, GWL_STYLE, style & !(WS_THICKFRAME.0 as isize));
             let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        }
-    }
-
-    /// For a window with native child controls: GDI draws them opaque only outside DWM's glass, so the window
-    /// gives up the glass frame (its own drawing is opaque anyway) and keeps its children out of its drawing. It
-    /// draws on the CPU: a GPU target presents through its own DWM surface, which leaves a hole where a child is.
-    pub fn host_controls(&mut self) {
-        self.software = true;
-        self.target = None;
-        unsafe {
-            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &MARGINS::default());
-            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
         }
     }
 
@@ -497,18 +493,6 @@ impl Surface {
         }
     }
 
-    /// With the EDIT clipped away, DWM can composite the journal's painted frame too.
-    pub fn animate_controls(&mut self) {
-        if self.software {
-            self.software = false;
-            self.target = None;
-            unsafe {
-                let _ = DwmExtendFrameIntoClientArea(self.hwnd, &MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 });
-            }
-        }
-        self.bitmaps.remove("note-motion");
-    }
-
     /// DWM's acrylic backdrop, round corners and window frame (the frosted path), or none of them (Liquid Glass,
     /// which paints every pixel inside its outline itself).
     fn dwm_frame(&self, on: bool) {
@@ -550,9 +534,10 @@ impl Surface {
     /// With Liquid Glass the window takes the glass's own outline, 2 px wider so the glass's antialiased edge is
     /// whole: clicks around a capsule's ends and a card's corners go to what is behind (the drawing there is
     /// transparent, see `liquid_glass`). DWM's own glass, corners and frame go too: with a region DWM still painted its acrylic over the
-    /// whole window rectangle, the grey corners Mateus saw (08.11.2026). Without Liquid Glass, all of it comes back.
-    fn shape_window(&mut self, size: D2D_SIZE_U, scale: f32, liquid: bool) {
-        let want = if liquid { self.look.map(|l| (size.width, size.height, l)) } else { None };
+    /// whole window rectangle, the grey corners Mateus saw (08.11.2026). A solid panel does the same with its own
+    /// outline. Without either, all of it comes back.
+    fn shape_window(&mut self, size: D2D_SIZE_U, scale: f32, shape: Option<Shape>) {
+        let want = shape.map(|s| (size.width, size.height, s));
         if want == self.region {
             return;
         }
@@ -560,8 +545,8 @@ impl Surface {
             self.dwm_frame(want.is_none());
         }
         unsafe {
-            match want {
-                Some((w, h, look)) => {
+            let rgn = match want {
+                Some((w, h, Shape::Glass(look))) => {
                     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
                     // Rounded away from the centre, so the region never cuts into the glass.
                     let away = |v: f32, c: f32| if v < c { v.floor() as i32 } else { v.ceil() as i32 };
@@ -569,17 +554,24 @@ impl Surface {
                         .into_iter()
                         .map(|(x, y)| POINT { x: away(x * scale, cx), y: away(y * scale, cy) })
                         .collect();
-                    let rgn = CreatePolygonRgn(&pts, WINDING);
-                    if rgn.is_invalid() || SetWindowRgn(self.hwnd, Some(rgn), false) == 0 {
-                        if !rgn.is_invalid() {
-                            let _ = DeleteObject(rgn.into());
-                        }
-                        return;
+                    Some(CreatePolygonRgn(&pts, WINDING))
+                }
+                // A rounder outline would cut into the drawn corner: this one leaves it 2 px of air.
+                Some((w, _, Shape::Panel { h, corner })) => {
+                    let across = ((corner * scale - 2.0) * 2.0).max(1.0) as i32;
+                    Some(CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, across, across))
+                }
+                None => None,
+            };
+            if let Some(rgn) = rgn {
+                if rgn.is_invalid() || SetWindowRgn(self.hwnd, Some(rgn), false) == 0 {
+                    if !rgn.is_invalid() {
+                        let _ = DeleteObject(rgn.into());
                     }
+                    return;
                 }
-                None => {
-                    SetWindowRgn(self.hwnd, None, false);
-                }
+            } else {
+                SetWindowRgn(self.hwnd, None, false);
             }
         }
         self.region = want;
@@ -599,7 +591,7 @@ impl Surface {
             let size = D2D_SIZE_U { width: (r.right - r.left).max(1) as u32, height: (r.bottom - r.top).max(1) as u32 };
             if self.target.is_none() {
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: if self.software { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT },
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                     ..Default::default()
                 };
@@ -667,10 +659,10 @@ impl Surface {
                 look: self.look,
                 rest: self.rest,
                 clipped: false,
-                liquid: false,
+                shape: None,
             };
             f(&mut canvas);
-            let (clipped, liquid) = (canvas.clipped, canvas.liquid);
+            let (clipped, shape) = (canvas.clipped, canvas.shape);
             if clipped {
                 t.PopLayer();
             }
@@ -680,7 +672,7 @@ impl Surface {
                 t.PopLayer();
             }
             t.SetTransform(&Matrix3x2::identity());
-            if !progress.active(now) {
+            if !progress.active(now) && !self.busy {
                 test_shot(&t, self.hwnd, size);
             }
             if let Err(e) = t.EndDraw(None, None) && e.code() == D2DERR_RECREATE_TARGET {
@@ -691,7 +683,7 @@ impl Surface {
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
                 return;
             }
-            self.shape_window(size, scale, liquid);
+            self.shape_window(size, scale, shape);
             let _ = ValidateRect(Some(self.hwnd), None);
             if !progress.active(now) {
                 self.motion_done.set(true);
@@ -725,10 +717,10 @@ pub struct Canvas<'a> {
     px: (u32, u32),
     look: Option<liquid::Look>,
     rest: Option<POINT>,
-    /// The contents are clipped to the liquid glass (a layer the surface pops after drawing).
+    /// The contents are clipped to the glass or the panel (a layer the surface pops after drawing).
     clipped: bool,
-    /// This frame drew Liquid Glass.
-    liquid: bool,
+    /// The outline this frame drew itself.
+    shape: Option<Shape>,
 }
 
 #[allow(clippy::too_many_arguments)] // drawing calls take a box, a radius and a colour
@@ -818,7 +810,7 @@ impl Canvas<'_> {
         }
         let Some(Some(bmp)) = self.bitmaps.get(&key).cloned() else { return false };
         let (w, h) = (self.w, self.h);
-        self.liquid = true;
+        self.shape = Some(Shape::Glass(look));
         unsafe {
             let Some(shape) = glass_outline(look, w, h) else {
                 self.t.DrawBitmap(&bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
@@ -852,12 +844,62 @@ impl Canvas<'_> {
         true
     }
 
+    /// A panel of pure black `h` DIPs high at the window's top, as wide as the window; what is drawn after it is cut
+    /// to its round corners, and the window below it is not there. All of it moves together.
+    pub fn solid(&mut self, h: f32, corner: f32) {
+        let h = h.min(self.h);
+        let (s, b) = (self.progress.frame(self.now).scale, self.base);
+        let bounds = rect(0.0, 0.0, self.w, h);
+        unsafe {
+            // The panel shrinks around its own middle, not the window's.
+            self.t.SetTransform(&Matrix3x2 { M11: b.M11 * s, M22: b.M22 * s, M31: b.M11 * self.w / 2.0 * (1.0 - s), M32: b.M22 * h / 2.0 * (1.0 - s), ..b });
+            let Ok(shape) = gfx().d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: bounds, radiusX: corner, radiusY: corner }) else { return };
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: bounds,
+                geometricMask: std::mem::ManuallyDrop::new(shape.cast().ok()),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.t.PushLayer(&params, None);
+            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        }
+        self.clipped = true;
+        self.shape = Some(Shape::Panel { h: (h * self.scale).ceil() as u32, corner });
+        self.fill(0.0, 0.0, self.w, h, Rgba(0.0, 0.0, 0.0, 1.0));
+    }
+
+    /// The solid panel's edge: a hairline inside it, brightest at the top left where the light comes in.
+    pub fn edge(&self, w: f32, h: f32, corner: f32) {
+        let stops = [(0.0, 0.62), (0.26, 0.10), (0.58, 0.05), (1.0, 0.30)].map(|(position, a)| D2D1_GRADIENT_STOP { position, color: color(white(a)) });
+        let across = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2::new(0.0, 0.0), endPoint: Vector2::new(1.0, 1.0) };
+        let over = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2::scale(w, h) };
+        let rr = D2D1_ROUNDED_RECT { rect: rect(0.5, 0.5, w - 1.0, h - 1.0), radiusX: corner - 0.5, radiusY: corner - 0.5 };
+        unsafe {
+            if let Ok(coll) = self.t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                && let Ok(b) = self.t.CreateLinearGradientBrush(&across, Some(&over), &coll)
+            {
+                self.t.DrawRoundedRectangle(&rr, &b, 1.0, None);
+            }
+        }
+    }
+
+    /// Only what lies in the box shows, until `pop_clip`.
+    pub fn push_clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        unsafe { self.t.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe { self.t.PopAxisAlignedClip() };
+    }
+
     /// Over clear Liquid Glass, a faint dark glow behind one line of text that runs from `x` for `w` DIPs, over the
     /// window's height: just enough that the line stays readable over a bright, busy backdrop (Mateus,
     /// 08.11.2026: the fix is the smallest local scrim behind the text, not frost on the glass). Nothing with
     /// frosted glass, whose blur already does it.
     pub fn text_scrim(&mut self, x: f32, w: f32) {
-        if !self.liquid || w <= 0.0 {
+        if !matches!(self.shape, Some(Shape::Glass(_))) || w <= 0.0 {
             return;
         }
         // A soft glow, not a band: 18 % black on the text line, fading to nothing at the window's top and bottom and
@@ -1026,20 +1068,6 @@ impl Canvas<'_> {
         }
     }
 
-    /// A sky lit from one point (`livae_core::paint::light`) on (x, y, w, h): lit from `source` (DIPs from the box's
-    /// top left) in `c`, its alpha the light's strength, the top corners rounded by `corner`. Only the last one made
-    /// is kept: the sleep nudge's moon moves once a minute.
-    #[allow(clippy::too_many_arguments)] // a box, a point, a radius, a colour
-    pub fn light(&mut self, x: f32, y: f32, w: f32, h: f32, source: (f32, f32), corner: f32, c: Rgba) {
-        let rgb = [c.0, c.1, c.2].map(|v| (v * 255.0).round() as u8);
-        let key = format!("light:{w}x{h}:{},{}:{corner}:{}:{}:{}", source.0, source.1, paint::hex(rgb), c.3, self.scale);
-        if !self.bitmaps.contains_key(&key) {
-            self.bitmaps.retain(|k, _| !k.starts_with("light:"));
-        }
-        let Some(bmp) = self.painted(key, |scale| paint::light(w, h, scale, source, rgb, c.3, corner)) else { return };
-        unsafe { self.t.DrawBitmap(&bmp, Some(&rect(x, y, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
-    }
-
     /// A group's hairline: 1 DIP from (x, y), `w` long, white fading right (`livae_core::paint::HAIRLINE_STOPS`).
     pub fn hairline(&self, x: f32, y: f32, w: f32) {
         let stops: Vec<D2D1_GRADIENT_STOP> =
@@ -1097,17 +1125,6 @@ impl Canvas<'_> {
         }
         let Some(Some(bmp)) = self.bitmaps.get(key) else { return };
         unsafe { self.t.DrawBitmap(bmp, Some(&rect(0.0, 0.0, self.w, self.h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
-    }
-
-    /// A native control captured once, painted with the rest of its parent's motion.
-    pub fn control(&mut self, p: &Pixels, x: f32, y: f32, w: f32, h: f32) {
-        if !self.bitmaps.contains_key("note-motion") {
-            let bitmap = self.bitmap_from(p, 96.0);
-            self.bitmaps.insert("note-motion".to_string(), bitmap);
-        }
-        if let Some(Some(bitmap)) = self.bitmaps.get("note-motion") {
-            unsafe { self.t.DrawBitmap(bitmap, Some(&rect(x, y, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
-        }
     }
 
     /// This window's part of the blurred backdrop (its own, else the panels' shared one), stretched back up from
@@ -1200,8 +1217,7 @@ pub struct Backdrop {
     /// Top-left of the captured area in screen pixels.
     x: i32,
     y: i32,
-    /// The blur: made with the copy in the frosted path; in the liquid one only if the GPU fails (or the journal's
-    /// veil asks for it).
+    /// The blur: made with the copy in the frosted path; in the liquid one only if the GPU fails.
     small: OnceCell<blur::Small>,
     /// What the blur is made from, while it is not made yet: the copy's scale and dim.
     pending: Option<(f32, f32)>,
@@ -1243,20 +1259,6 @@ pub fn capture_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f32) -> Option<Rc
 /// `full`, a screen copy taken at (x, y), kept sharp for Liquid Glass; the blur waits until something needs it.
 pub fn liquid_backdrop(full: Pixels, x: i32, y: i32, scale: f32) -> Rc<Backdrop> {
     Rc::new(Backdrop { id: next_backdrop_id(), x, y, small: OnceCell::new(), pending: Some((scale, DIM)), sharp: Some((x, y, full)), liquid: Some(OnceCell::new()) })
-}
-
-/// `panel` (screen pixels) with the liquid margin around it: what a screen copy must cover for glass there.
-pub fn with_liquid_margin(panel: RECT, scale: f32) -> RECT {
-    let m = (LIQUID_MARGIN * scale).round() as i32;
-    RECT { left: panel.left - m, top: panel.top - m, right: panel.right + m, bottom: panel.bottom + m }
-}
-
-/// Liquid Glass over a picture that is not the screen itself (the journal's dimmed blur): the part of `px` (taken
-/// at x, y) around `panel`, with the liquid margin. `panel` is everything the window may come to cover while this
-/// copy serves it (the journal's note, and a game's taller panel in its place).
-pub fn liquid_over(px: &Pixels, x: i32, y: i32, panel: RECT, scale: f32) -> Option<Rc<Backdrop>> {
-    let (cx, cy, part) = crop(px, x, y, with_liquid_margin(panel, scale))?;
-    Some(liquid_backdrop(part, cx, cy, scale))
 }
 
 fn next_backdrop_id() -> u64 {
@@ -1486,11 +1488,6 @@ fn draw_sharp(t: &ID2D1RenderTarget, hwnd: HWND, bitmaps: &mut HashMap<String, O
 
 
 impl Backdrop {
-    /// The screen area the sharp copy covers (x, y, width, height in pixels), for `--dump`.
-    pub fn area(&self) -> Option<(i32, i32, u32, u32)> {
-        self.sharp.as_ref().map(|(x, y, px)| (*x, *y, px.w, px.h))
-    }
-
     /// The blur back at `w` x `h` pixels (bilinear), under `wash` black, as BGRA with alpha 255.
     pub fn full_size(&self, w: usize, h: usize, wash: f32) -> Vec<u8> {
         self.small().full_size(w, h, wash)
@@ -1848,6 +1845,15 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     }
                 } else {
                     let _ = KillTimer(Some(hwnd), wparam.0);
+                }
+                return LRESULT(0);
+            }
+            // The light has a new picture. It is painted once nothing else waits: a posted message goes before the
+            // mouse and the keyboard, and pictures come faster than they are shown.
+            crate::pane::WM_LIGHT => {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                if !IsWindowVisible(hwnd).as_bool() && shown(hwnd) {
+                    SendMessageW(hwnd, WM_PAINT, None, None);
                 }
                 return LRESULT(0);
             }

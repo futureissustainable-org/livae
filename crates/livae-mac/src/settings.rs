@@ -20,10 +20,9 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSObject, NS
 
 use crate::config;
 use crate::glass::Glass;
-use livae_core::evening;
 use livae_core::gaze;
 use livae_core::icons::Icon;
-use livae_core::settings::{BreakMode, DrillMode, EveningFlow};
+use livae_core::settings::{BreakMode, EveningFlow, Tonight};
 use livae_core::tokens;
 
 const W: f64 = 720.0;
@@ -106,10 +105,9 @@ struct Ui {
     habits_help: Retained<NSTextField>,
     rename: Retained<NSPopUpButton>,
     remove: Retained<NSPopUpButton>,
-    /// The evening's order, the drills it deals from, and how it picks one.
+    /// The evening's order, and tonight's game.
     evening: Retained<NSPopUpButton>,
-    pool: Retained<NSPopUpButton>,
-    pick: Retained<NSPopUpButton>,
+    game: Retained<NSPopUpButton>,
     private_allow: Retained<NSButton>,
     login: Retained<NSSwitch>,
     updates: Retained<NSSwitch>,
@@ -433,30 +431,13 @@ define_class!(
             }
         }
 
-        /// A tick in the pool's menu: the drill joins the pool or leaves it.
-        #[unsafe(method(poolPicked:))]
-        fn pool_picked(&self, sender: Option<&AnyObject>) {
-            let Some(i) = picked(sender) else { return };
-            if let Some(&place) = evening::DRILLS.get(i) {
-                config::update(|s| s.journal.drills.toggle(place));
+        #[unsafe(method(gameChanged:))]
+        fn game_changed(&self, sender: Option<&AnyObject>) {
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
+                let i = p.indexOfSelectedItem().clamp(0, Tonight::ALL.len() as isize - 1) as usize;
+                config::update(|s| s.journal.game = Tonight::ALL[i]);
+                refresh();
             }
-            refresh();
-        }
-
-        /// "Random from the pool", or always one drill.
-        #[unsafe(method(pickChanged:))]
-        fn pick_changed(&self, sender: Option<&AnyObject>) {
-            let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) else { return };
-            let i = p.indexOfSelectedItem();
-            let drill = usize::try_from(i - 1).ok().and_then(|i| evening::DRILLS.get(i));
-            config::update(|s| match drill {
-                Some(place) => {
-                    s.journal.drills.mode = DrillMode::Pick;
-                    s.journal.drills.pick = place.id().to_string();
-                }
-                None => s.journal.drills.mode = DrillMode::Random,
-            });
-            refresh();
         }
 
         #[unsafe(method(clearHistory:))]
@@ -637,7 +618,7 @@ define_class!(
     }
 );
 
-/// The tag of the item picked in a pull-down (the habit or drill it stands for).
+/// The tag of the item picked in a pull-down (the habit it stands for).
 fn picked(sender: Option<&AnyObject>) -> Option<usize> {
     let p = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())?;
     usize::try_from(p.selectedItem()?.tag()).ok()
@@ -975,23 +956,9 @@ fn refresh_now() {
             fill_pulldown(&ui.remove, "Remove", &names, |_| false);
             let at = EveningFlow::ALL.iter().position(|f| *f == s.journal.evening).unwrap_or(1);
             ui.evening.selectItemAtIndex(at as isize);
-            let drills: Vec<String> = evening::DRILLS.iter().map(|d| evening::title(*d).to_string()).collect();
-            let pool = s.journal.drills.places();
-            let title = match pool.as_slice() {
-                [] => "Daily Sharp only".to_string(),
-                [one] => evening::title(*one).to_string(),
-                many => format!("{} drills", many.len()),
-            };
-            fill_pulldown(&ui.pool, &title, &drills, |i| pool.contains(&evening::DRILLS[i]));
-            let picked = match s.journal.drills.mode {
-                DrillMode::Random => 0,
-                DrillMode::Pick => evening::DRILLS.iter().position(|d| d.id() == s.journal.drills.pick).map_or(1, |i| i + 1),
-            };
-            ui.pick.selectItemAtIndex(picked as isize);
-            // The journal alone deals no drill, and one picked drill needs no pool.
-            let deals = s.journal.evening != EveningFlow::JournalOnly;
-            ui.pool.setEnabled(deals && s.journal.drills.mode == DrillMode::Random);
-            ui.pick.setEnabled(deals);
+            ui.game.selectItemAtIndex(Tonight::ALL.iter().position(|g| *g == s.journal.game).unwrap_or(0) as isize);
+            // The journal alone has no game after it.
+            ui.game.setEnabled(s.journal.evening != EveningFlow::JournalOnly);
         }
         // App names for the ignored bundle ids; an id with no installed app shows as itself.
         let names: Vec<String> = s
@@ -1394,15 +1361,11 @@ fn build(mtm: MainThreadMarker) {
     let habits_help = help();
     p.row("Habits", &[(&remove, BUTTON_W, CONTROL_H), (&rename, BUTTON_W, CONTROL_H), (&add_habit, BUTTON_W, CONTROL_H)], Some(&habits_help));
     p.group();
-    // One thing at a time: the journal, today's drill, or one after the other.
+    // One thing at a time: the journal, tonight's game, or one after the other.
     let evening_menu = popup(EveningFlow::ALL.iter().map(|f| f.label().to_string()).collect(), 1, sel!(eveningChanged:));
     p.row("Evening", &[(&evening_menu, VALUE_W, CONTROL_H)], None);
-    let pool = pulldown(sel!(poolPicked:));
-    p.row("Drill pool", &[(&pool, VALUE_W, CONTROL_H)], None);
-    let mut picks = vec!["Random from the pool".to_string()];
-    picks.extend(evening::DRILLS.iter().map(|d| evening::title(*d).to_string()));
-    let pick = popup(picks, 0, sel!(pickChanged:));
-    p.row("Today's drill", &[(&pick, VALUE_W, CONTROL_H)], None);
+    let game = popup(Tonight::ALL.iter().map(|g| g.label().to_string()).collect(), 0, sel!(gameChanged:));
+    p.row("Tonight's game", &[(&game, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
     // Sound: the devices kept in use, and the equaliser.
@@ -1516,7 +1479,7 @@ fn build(mtm: MainThreadMarker) {
             window, glass, glass_slider: slider, launcher, clipboard, results, recent, folders, home_only: reset, paste, keep, ignored, ignore_reset, history_count,
             breaks_on, breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, weekends, camera_access,
             journal_on, journal_at: at, journal_status, sleep_on, sleep_status, sleep_after, sleep_every,
-            habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            habits_help, rename, remove, evening: evening_menu, game, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });

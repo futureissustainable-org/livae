@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/livae-core", "crates/livae-mac", "crates/livae-win"]
+members = ["crates/livae-core", "crates/livae-light", "crates/livae-mac", "crates/livae-win"]
 
 [workspace.package]
 version = "0.3.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/futureissustainable/livae"
 
 [workspace.dependencies]
 livae-core = { path = "crates/livae-core" }
+livae-light = { path = "crates/livae-light" }
 global-hotkey = "0.9"
 
 [profile.release]

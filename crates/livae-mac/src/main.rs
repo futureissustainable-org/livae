@@ -41,6 +41,8 @@ mod motion;
 #[cfg(target_os = "macos")]
 mod panel;
 #[cfg(target_os = "macos")]
+mod pane;
+#[cfg(target_os = "macos")]
 mod pill;
 #[cfg(target_os = "macos")]
 mod settings;

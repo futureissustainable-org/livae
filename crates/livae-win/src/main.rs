@@ -32,6 +32,10 @@ mod liquid;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
+mod note;
+#[cfg(windows)]
+mod pane;
+#[cfg(windows)]
 mod pill;
 #[cfg(windows)]
 mod shell;

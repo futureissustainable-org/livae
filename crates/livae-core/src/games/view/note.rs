@@ -1,49 +1,34 @@
-//! The evening journal's one screen (Mateus, 07.12.2026; design 03 with 02's open writing area,
-//! `work/Agents/WIP/Design/livae-journal-simplification 07.12.2026/`), laid out once for both apps as the games are:
-//! the date, the day's five words, each habit with a check and a cross, the open note over one hairline that fills
-//! to the 90-character floor, and More, the dismiss text and Save in the footer. The note's text itself is the
-//! system's own text field, placed on `Laid::note`; everything else is this scene.
+//! The evening journal's one screen (Mateus, 24.12.2026), laid out once for both apps: the window's light, the date,
+//! the day's own word as the title, one open thought, and the answers as the bottom of the panel, edge to edge: the
+//! day's five words over one line of their five colours, each habit with a check and a cross, and Snooze and Save.
+//! The thought itself is the system's own text field, placed on `Laid::note`; everything else is this scene.
 
 use chrono::NaiveDate;
 
+use super::cells::note_foot;
 use super::*;
 use crate::journal::{Draft, DAY_LABELS, MIN_CHARS};
 use crate::settings::Habit;
 
-/// The panel's width; its height follows the habits.
-pub const W: f32 = 600.0;
-pub const SIDE: f32 = 32.0;
-pub const INNER: f32 = W - 2.0 * SIDE;
-const TOP: f32 = 28.0;
-const DATE_H: f32 = 20.0;
-const RATING_Y: f32 = TOP + DATE_H + 16.0;
-/// The day's five words, in whole points so the chosen chip's edge stays sharp.
-const CHIP_H: f32 = 32.0;
-const CHIP_GAP: f32 = 4.0;
-const CHIP_W: f32 = (INNER - 4.0 * CHIP_GAP) / 5.0;
-/// A habit: its name, then the check and the cross, 28 pt circles 4 apart; a press counts on the whole 32 pt square
-/// around each.
-const HABIT_H: f32 = 32.0;
-const MARK: f32 = 28.0;
-const MARK_GAP: f32 = 4.0;
-/// From a habit's name to the right edge of its cross.
-const MARKS_W: f32 = 8.0 + 2.0 * MARK + MARK_GAP;
-const HABIT_GAP: f32 = 24.0;
-const LINE_GAP: f32 = 4.0;
-/// The note: 20 pt text on 30 pt lines, five of them.
-pub const NOTE_SIZE: f32 = 20.0;
-pub const NOTE_LINE: f32 = 30.0;
-const NOTE_H: f32 = 5.0 * NOTE_LINE;
-const ERROR_H: f32 = 20.0;
-const FOOTER_H: f32 = 40.0;
-/// Left and right of a footer button's text.
-const PILL_PAD: f32 = 12.0;
-const SAVE_W: f32 = 96.0;
-const BOTTOM: f32 = 24.0;
+/// The thought: 22 pt on 32 pt lines, three of them to start, six at most, then it scrolls.
+pub const NOTE_SIZE: f32 = 22.0;
+pub const NOTE_LINE: f32 = 32.0;
+pub const NOTE_TRACK: f32 = -0.008;
+const NOTE_LINES: (usize, usize) = (3, 6);
+const NOTE_Y: f32 = 222.0;
+const DAY_H: f32 = 76.0;
+/// The line of colour under the five words; the pointer lifts it.
+const COLOUR: f32 = 5.0;
+const COLOUR_HOT: f32 = 14.0;
+const HABIT_H: f32 = 64.0;
+const MARK_W: f32 = 58.0;
+const MARK: f32 = 22.0;
+/// From a habit's cell's edge to its name: the left column stands under the title.
+const NAME_X: [f32; 2] = [PAD, 20.0];
 pub const ERROR_TEXT: &str = "Could not save. Check the file and retry.";
-pub const PLACEHOLDER: &str = "What did today teach you?";
+pub const PLACEHOLDER: &str = "One thought about today";
 
-/// What a press on the note's face does (`Action::Note`); the dismiss text is `Action::Dismiss`.
+/// What a press on the note's face does (`Action::Note`); the left cell is `Action::Dismiss`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
     /// One of the day's five words.
@@ -53,14 +38,12 @@ pub enum Press {
     No(usize),
     /// A habit's name: unanswered, Yes, No, Yes.
     Habit(usize),
-    /// Year view, Edit habits, the drills.
-    More,
     Save,
 }
 
 impl Press {
-    /// A press on the day or a habit, written into `draft`. False for More and Save (the app's own) and for a habit
-    /// the settings no longer have.
+    /// A press on the day or a habit, written into `draft`. False for Save (the app's own) and for a habit the
+    /// settings no longer have.
     pub fn apply(self, draft: &mut Draft, habits: &[Habit]) -> bool {
         match self {
             Press::Day(i) if i < DAY_LABELS.len() => draft.day = Some(i),
@@ -77,6 +60,52 @@ impl Press {
     }
 }
 
+/// What the window's light does on the face: the day's word clears the sky or closes it.
+pub fn sky(day: Option<usize>) -> Sky {
+    Sky { cover: day.map_or(COVER[3], |d| COVER[d.min(4)]), ..Sky::default() }
+}
+
+/// What moves on the face: its lines arrive, the chosen word's colour rises, the panel follows the thought's height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    since: u32,
+    day: [f32; 5],
+    height: f32,
+}
+
+impl Motion {
+    /// The face as it opens on `day`.
+    pub fn opening(day: Option<usize>) -> Self {
+        Self { since: 0, day: std::array::from_fn(|i| (day == Some(i)) as u8 as f32), height: 0.0 }
+    }
+
+    /// Everything in its place (Reduce Motion).
+    pub fn settled(day: Option<usize>) -> Self {
+        Self { since: SETTLED_MS, ..Self::opening(day) }
+    }
+
+    /// Time passing. True while something still moves.
+    pub fn tick(&mut self, ms: u32, day: Option<usize>, height: f32) -> bool {
+        self.since = (self.since + ms).min(SETTLED_MS);
+        let step = |at: &mut f32, to: f32, tau: f32, near: f32| {
+            *at += (to - *at) * (1.0 - (-(ms as f32) / tau).exp());
+            if (to - *at).abs() < near {
+                *at = to;
+            }
+            *at != to
+        };
+        let mut moving = self.since < SETTLED_MS;
+        for (i, at) in self.day.iter_mut().enumerate() {
+            moving |= step(at, (day == Some(i)) as u8 as f32, 90.0, 0.003);
+        }
+        // The first height is where it starts, not where it goes.
+        if self.height == 0.0 {
+            self.height = height;
+        }
+        moving | step(&mut self.height, height, 80.0, 0.4)
+    }
+}
+
 /// What the face shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Face {
@@ -84,8 +113,9 @@ pub struct Face {
     pub day: Option<usize>,
     /// Each habit's name and answer, in the settings' order.
     pub habits: Vec<(String, Option<bool>)>,
-    /// The note's length as Save counts it.
+    /// The note's length as Save counts it, and how many lines it takes in its field.
     pub chars: usize,
+    pub lines: usize,
     pub complete: bool,
     pub saving: bool,
     /// The last Save failed.
@@ -95,34 +125,23 @@ pub struct Face {
     /// Under the pointer, and where the keyboard is.
     pub hover: Option<Action>,
     pub focus: Option<Action>,
+    pub motion: Motion,
 }
 
 /// The face, and where the note's own text field goes (x, y, w, h).
 pub struct Laid {
     pub scene: Scene,
     pub note: (f32, f32, f32, f32),
-}
-
-/// Each habit's place: its line, x, and the width of its name.
-fn habit_places(habits: &[(String, Option<bool>)]) -> Vec<(usize, f32, f32)> {
-    let mut out = Vec::new();
-    let (mut x, mut line) = (0.0f32, 0usize);
-    for (name, _) in habits {
-        let name_w = LABEL.width(name).ceil().min(INNER - MARKS_W);
-        let w = name_w + MARKS_W;
-        if x > 0.0 && x + w > INNER {
-            line += 1;
-            x = 0.0;
-        }
-        out.push((line, x, name_w));
-        x += w + HABIT_GAP;
-    }
-    out
+    /// The height the panel settles at, for `Motion::tick`; the scene's own is where it is now.
+    pub height: f32,
+    /// How much of the note's text shows while the face arrives, and how far below its place it still is.
+    pub note_arrives: (f32, f32),
 }
 
 impl Face {
     /// What `draft` holds for `date`, with `note` in the text field: the day, each of `habits` with its answer, and
-    /// whether Save has all it needs. The app adds what only it knows (saving, the error, the pointer, the keyboard).
+    /// whether Save has all it needs. The app adds what only it knows (saving, the error, the pointer, the keyboard,
+    /// the note's lines, the motion).
     pub fn of(draft: &Draft, habits: &[Habit], note: String, date: NaiveDate) -> Self {
         let entry = draft.entry(note);
         let keys: Vec<&str> = habits.iter().map(|h| h.key.as_str()).collect();
@@ -132,134 +151,123 @@ impl Face {
             habits: habits.iter().map(|h| (h.label.clone(), draft.answer(&h.key))).collect(),
             chars: entry.note_len(),
             complete: entry.is_complete(&keys),
+            motion: Motion::settled(draft.day),
             ..Self::default()
         }
+    }
+
+    /// The highest this face gets: a thought of six lines or more.
+    pub fn tallest(&self) -> f32 {
+        Self { lines: NOTE_LINES.1, ..self.clone() }.lay().height
     }
 
     fn hot(&self, a: Action) -> bool {
         self.hover == Some(a)
     }
 
-    #[allow(clippy::too_many_arguments)] // a box, a radius
-    fn ring(&self, s: &mut Scene, a: Action, x: f32, y: f32, w: f32, h: f32, radius: f32) {
-        if self.focus == Some(a) {
-            s.ring(x, y, w, h, radius);
+    pub fn lay(&self) -> Laid {
+        let mut s = Scene::panel(W);
+        let since = self.motion.since;
+        let label = self.date.map(crate::journal::date_label).unwrap_or_default();
+        // A failed save says so where the eye starts.
+        let (line, ink) = if self.error { (ERROR_TEXT.to_string(), AMBER) } else { (label, TEXT) };
+        s.text(line, PAD, LINE_Y, INNER, 20.0, LINE, ink, Align::Left);
+        s.rise(1, 0, since);
+        let from = s.items.len();
+        s.text(self.day.map_or("How was today?", |d| DAY_LABELS[d.min(4)]), PAD - 1.0, TITLE_Y, INNER, TITLE.line, TITLE, TEXT, Align::Left);
+        s.rise(from, 1, since);
+
+        let lines = self.lines.clamp(NOTE_LINES.0, NOTE_LINES.1);
+        let note = (PAD, NOTE_Y, INNER, lines as f32 * NOTE_LINE);
+        let share = arrived(since, 2);
+        let mut y = NOTE_Y + note.3 + 20.0;
+        let from = s.items.len();
+        // The answers' top line fills as the thought grows, and is full at 90 characters.
+        s.rule(y);
+        let written = (self.chars as f32 / MIN_CHARS as f32).min(1.0);
+        if written > 0.0 {
+            s.fill(0.0, y, (W * written).round(), 1.0, 0.0, Color::white(1.0));
+        }
+        self.days(&mut s, y + 1.0);
+        y += DAY_H;
+        s.rise(from, 3, since);
+
+        let from = s.items.len();
+        y = self.habits(&mut s, y);
+        s.rise(from, 4, since);
+        let from = s.items.len();
+        let ready = self.complete || self.saving;
+        note_foot(&mut s, y, &self.dismiss, (if self.saving { "Saving\u{2026}" } else { "Save" }, Action::Note(Press::Save), ready));
+        s.rise(from, 5, since);
+        if let Some(hit) = self.focus.and_then(|a| s.hit_of(a)) {
+            s.ring(hit);
+        }
+        s.items.push(Item::Edge);
+        let height = s.h;
+        if self.motion.height > 0.0 {
+            s.h = self.motion.height;
+        }
+        Laid { scene: s, note, height, note_arrives: (share, 12.0 * (1.0 - share)) }
+    }
+
+    /// The five words, each over its colour; the chosen one's colour fills its cell.
+    fn days(&self, s: &mut Scene, y: f32) {
+        let (w, h) = (W / 5.0, DAY_H - 1.0);
+        for (i, word) in DAY_LABELS.iter().enumerate() {
+            let (x, a) = (i as f32 * w, Action::Note(Press::Day(i)));
+            let low = if self.hot(a) { COLOUR_HOT } else { COLOUR };
+            let filled = self.motion.day[i];
+            let tall = low + (h - low) * filled;
+            s.fill(x, y + h - tall, w, tall, 0.0, Color::day(i));
+            // Dark on its colour, light on the black: the word turns as the colour passes it.
+            let on = filled > 0.5;
+            s.text(*word, x, y, w, h - 1.0, if on { CHOSEN } else { CELL }, if on { INK } else { TEXT }, Align::Center);
+            s.hit(x, y, w, h, a);
         }
     }
 
-    pub fn lay(&self) -> Laid {
-        let mut s = Scene::new(W, 0.0);
-        let label = self.date.map(crate::journal::date_label).unwrap_or_default();
-        s.text(label, SIDE, TOP, INNER, DATE_H, LABEL, SECONDARY, Align::Left);
-
-        // The day's five words: the chosen one a chip tinted in its colour (the word itself stays in the text colour,
-        // which every tint carries), the others quiet.
-        for (i, word) in DAY_LABELS.iter().enumerate() {
-            let x = SIDE + i as f32 * (CHIP_W + CHIP_GAP);
-            let a = Action::Note(Press::Day(i));
-            let ink = if self.day == Some(i) {
-                s.fill(x, RATING_Y, CHIP_W, CHIP_H, CHIP_H / 2.0, Color::day(i).alpha(0.2));
-                s.stroke(x, RATING_Y, CHIP_W, CHIP_H, CHIP_H / 2.0, 1.0, Color::day(i).alpha(0.48));
-                TEXT
-            } else if self.hot(a) {
-                s.fill(x, RATING_Y, CHIP_W, CHIP_H, CHIP_H / 2.0, SURFACE);
-                TEXT
-            } else {
-                SECONDARY
-            };
-            s.text(*word, x, RATING_Y, CHIP_W, CHIP_H, BUTTON, ink, Align::Center);
-            self.ring(&mut s, a, x, RATING_Y, CHIP_W, CHIP_H, CHIP_H / 2.0);
-            s.hit(x, RATING_Y, CHIP_W, CHIP_H, a);
-        }
-
-        let habits_y = RATING_Y + CHIP_H + 20.0;
-        let places = habit_places(&self.habits);
-        let lines = places.last().map_or(0, |p| p.0 + 1);
-        for (i, ((name, answer), (line, dx, name_w))) in self.habits.iter().zip(places).enumerate() {
-            let (x, y) = (SIDE + dx, habits_y + line as f32 * (HABIT_H + LINE_GAP));
+    /// The habits, two in a row while their names fit, each with a check and a cross. Returns where they end.
+    fn habits(&self, s: &mut Scene, y: f32) -> f32 {
+        let half = W / 2.0;
+        let fits = |i: usize, name: &str| CELL.width(name) <= half - NAME_X[i % 2] - 2.0 * MARK_W - 8.0;
+        let columns = if self.habits.iter().enumerate().all(|(i, h)| fits(i, &h.0)) && self.habits.len() > 1 { 2 } else { 1 };
+        let w = W / columns as f32;
+        for (i, (name, answer)) in self.habits.iter().enumerate() {
+            let (col, row) = (i % columns, i / columns);
+            let (x, top) = (col as f32 * w, y + row as f32 * HABIT_H);
+            if col == 0 && row > 0 {
+                s.rule(top);
+            }
+            if col == 1 {
+                s.fill(x, top, 1.0, HABIT_H, 0.0, EDGE);
+            }
             let whole = Action::Note(Press::Habit(i));
-            // The name's box reaches a little into the gap: a system that sets the name a hair wider must not cut it.
-            let ink = if answer.is_some() || self.hot(whole) { TEXT } else { SECONDARY };
-            s.text(name.clone(), x, y, name_w + 4.0, HABIT_H, LABEL, ink, Align::Left);
-            s.hit(x, y, name_w + 8.0 - MARK_GAP / 2.0, HABIT_H, whole);
+            let name_x = x + NAME_X[col];
+            let marks_x = x + w - 2.0 * MARK_W;
+            s.text(name.clone(), name_x, top, marks_x - name_x, HABIT_H, CELL, TEXT, Align::Left);
+            s.hit(x, top, marks_x - x, HABIT_H, whole);
             for (k, (icon, value)) in [(Icon::Check, true), (Icon::X, false)].into_iter().enumerate() {
-                let mx = x + name_w + 8.0 + k as f32 * (MARK + MARK_GAP);
-                let my = y + (HABIT_H - MARK) / 2.0;
+                let mx = marks_x + k as f32 * MARK_W;
                 let a = Action::Note(if value { Press::Yes(i) } else { Press::No(i) });
                 let chosen = *answer == Some(value);
-                if chosen || self.hot(a) {
-                    s.fill(mx, my, MARK, MARK, MARK / 2.0, if chosen { SURFACE_STRONG } else { SURFACE });
+                if chosen {
+                    s.fill(mx, top, MARK_W, HABIT_H, 0.0, ACTION);
                 }
-                s.icon(icon, mx + 6.0, my + 6.0, 16.0, if chosen || self.hot(a) { TEXT } else { TERTIARY });
-                s.hit(mx - MARK_GAP / 2.0, y, MARK + MARK_GAP, HABIT_H, a);
+                let ink = if chosen { INK } else if answer.is_some() && !self.hot(a) { Color::white(0.34) } else { TEXT };
+                s.icon(icon, mx + (MARK_W - MARK) / 2.0, top + (HABIT_H - MARK) / 2.0, MARK, ink);
+                s.hit(mx, top, MARK_W, HABIT_H, a);
             }
-            self.ring(&mut s, whole, x - 6.0, y, 6.0 + name_w + MARKS_W + MARK_GAP / 2.0, HABIT_H, R_MENU);
         }
-
-        let note_y = if lines == 0 { habits_y } else { habits_y + lines as f32 * HABIT_H + (lines - 1) as f32 * LINE_GAP + 24.0 };
-        let note = (SIDE, note_y, INNER, NOTE_H);
-
-        // The note's floor as one hairline: it fills from the left as the note grows and is full at 90.
-        let meter_y = note_y + NOTE_H + 12.0;
-        let share = (self.chars as f32 / MIN_CHARS as f32).min(1.0);
-        s.fill(SIDE, meter_y, INNER, 1.0, 0.0, Color::white(0.10));
-        if share > 0.0 {
-            s.fill(SIDE, meter_y, (INNER * share).round(), 1.0, 0.0, if share >= 1.0 { TEXT } else { Color::white(0.55) });
-        }
-
-        // The footer, 20 under the hairline; a failed save says so in between, nearer the Save it belongs to.
-        let mut y = meter_y + 1.0 + 20.0;
-        if self.error {
-            let top = meter_y + 1.0 + 12.0;
-            let w = LABEL.width(ERROR_TEXT).ceil() + 1.0;
-            s.icon(Icon::TriangleAlert, W - SIDE - w - 24.0, top + 2.0, 16.0, Color::rgb(tokens::color::status::ERROR));
-            s.text(ERROR_TEXT, W - SIDE - w, top, w, ERROR_H, LABEL, TEXT, Align::Right);
-            y = top + ERROR_H + 8.0;
-        }
-
-        // More on the left; the dismiss text and Save on the right.
-        let more = Action::Note(Press::More);
-        let more_x = SIDE - PILL_PAD;
-        let more_w = PILL_PAD + 16.0 + 8.0 + LABEL.width("More").ceil() + PILL_PAD;
-        if self.hot(more) {
-            s.fill(more_x, y, more_w, FOOTER_H, FOOTER_H / 2.0, SURFACE);
-        }
-        let ink = if self.hot(more) { TEXT } else { SECONDARY };
-        s.icon(Icon::SlidersVertical, SIDE, y + (FOOTER_H - 16.0) / 2.0, 16.0, ink);
-        s.text("More", SIDE + 24.0, y, more_w - 24.0 - PILL_PAD, FOOTER_H, LABEL, ink, Align::Left);
-        self.ring(&mut s, more, more_x, y, more_w, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(more_x, y, more_w, FOOTER_H, more);
-
-        // Save waits at 45% until the day is complete.
-        let save = Action::Note(Press::Save);
-        let save_x = W - SIDE - SAVE_W;
-        let ready = self.complete || self.saving;
-        s.fill(save_x, y, SAVE_W, FOOTER_H, FOOTER_H / 2.0, if ready { ACTION } else { ACTION.alpha(0.45) });
-        s.text(if self.saving { "Saving\u{2026}" } else { "Save" }, save_x, y, SAVE_W, FOOTER_H, BUTTON, INK, Align::Center);
-        self.ring(&mut s, save, save_x, y, SAVE_W, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(save_x, y, SAVE_W, FOOTER_H, save);
-
-        let dismiss_w = BUTTON.width(&self.dismiss).ceil() + 2.0 * PILL_PAD;
-        let dismiss_x = save_x - 8.0 - dismiss_w;
-        if self.hot(Action::Dismiss) {
-            s.fill(dismiss_x, y, dismiss_w, FOOTER_H, FOOTER_H / 2.0, SURFACE);
-        }
-        s.text(self.dismiss.clone(), dismiss_x, y, dismiss_w, FOOTER_H, BUTTON, if self.hot(Action::Dismiss) { TEXT } else { SECONDARY }, Align::Center);
-        self.ring(&mut s, Action::Dismiss, dismiss_x, y, dismiss_w, FOOTER_H, FOOTER_H / 2.0);
-        s.hit(dismiss_x, y, dismiss_w, FOOTER_H, Action::Dismiss);
-
-        s.h = y + FOOTER_H + BOTTOM;
-        Laid { scene: s, note }
+        y + self.habits.len().div_ceil(columns) as f32 * HABIT_H
     }
 }
 
-/// The keyboard's stops, top down: the day (its chosen word, or the first; the arrows move along it), each habit, the
-/// note (`None`), More, the dismiss text, Save.
+/// The keyboard's stops, top down: the note (`None`), the day (its chosen word, or the first; the arrows move along
+/// it), each habit, the left cell, Save.
 pub fn stops(day: Option<usize>, habits: usize) -> Vec<Option<Action>> {
-    let mut v = vec![Some(Action::Note(Press::Day(day.unwrap_or(0))))];
+    let mut v = vec![None, Some(Action::Note(Press::Day(day.unwrap_or(0))))];
     v.extend((0..habits).map(|i| Some(Action::Note(Press::Habit(i)))));
-    v.push(None);
-    v.extend([Some(Action::Note(Press::More)), Some(Action::Dismiss), Some(Action::Note(Press::Save))]);
+    v.extend([Some(Action::Dismiss), Some(Action::Note(Press::Save))]);
     v
 }
 
@@ -267,9 +275,9 @@ pub fn stops(day: Option<usize>, habits: usize) -> Vec<Option<Action>> {
 pub fn tab(at: Option<Action>, day: Option<usize>, habits: usize, back: bool) -> Option<Action> {
     let stops = stops(day, habits);
     let here = match at {
-        Some(Action::Note(Press::Day(_))) => 0,
-        Some(Action::Note(Press::Yes(i) | Press::No(i))) => 1 + i,
-        at => stops.iter().position(|s| *s == at).unwrap_or(1 + habits),
+        Some(Action::Note(Press::Day(_))) => 1,
+        Some(Action::Note(Press::Yes(i) | Press::No(i))) => 2 + i,
+        at => stops.iter().position(|s| *s == at).unwrap_or(0),
     };
     let n = stops.len();
     stops[if back { (here + n - 1) % n } else { (here + 1) % n }]
