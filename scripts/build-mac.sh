@@ -7,17 +7,20 @@ cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target/livae}"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Rust is missing: install it with https://rustup.rs (user-level, no sudo)"; exit 1; }
-cargo build --release -p livae-mac
-PACKAGE=0; [ "${1:-}" = "--package" ] && PACKAGE=1
+PACKAGE=0; LOCKED=""; [ "${1:-}" = "--package" ] && PACKAGE=1 && LOCKED=--locked
+cargo build --release -p livae-mac $LOCKED
 APP="$HOME/Applications/Livae.app"; [ $PACKAGE = 1 ] && mkdir -p dist && APP="$PWD/dist/Livae.app"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 rm -rf "$APP.new"
 mkdir -p "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources"
 cp assets/Livae.icns "$APP.new/Contents/Resources/Livae.icns"
 mkdir -p "$APP.new/Contents/Resources/Fonts" && cp assets/fonts/LivaeSans-*.ttf "$APP.new/Contents/Resources/Fonts/"   # Livae Sans (OFL)
+# The licences of what is inside go with every copy.
+cp LICENSE THIRD_PARTY_*.md "$APP.new/Contents/Resources/"
+cp assets/fonts/OFL.txt "$APP.new/Contents/Resources/Livae Sans OFL.txt"
 # macOS draws an app's menus and switches by the SDK it was linked with. This one is the design's, whatever Xcode the
 # machine has, so an update built on GitHub looks like a copy built here.
-vtool -set-build-version macos 11.0 15.2 -replace -output "$APP.new/Contents/MacOS/Livae" "$CARGO_TARGET_DIR/release/livae" 2>/dev/null
+SAID=$(vtool -set-build-version macos 11.0 15.2 -replace -output "$APP.new/Contents/MacOS/Livae" "$CARGO_TARGET_DIR/release/livae" 2>&1) || { echo "vtool (Xcode command line tools) failed: $SAID"; exit 1; }
 chmod 755 "$APP.new/Contents/MacOS/Livae"
 cat > "$APP.new/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,7 +45,8 @@ cat > "$APP.new/Contents/Info.plist" <<PLIST
 PLIST
 if [ $PACKAGE = 1 ]; then
   codesign --force --sign - "$APP.new" >/dev/null
-  rm -rf "$APP" && mv "$APP.new" "$APP"
+  rm -rf "$APP"
+  mv "$APP.new" "$APP"
   ZIP="dist/Livae-$VERSION-macos-apple-silicon.zip"; rm -f "$ZIP"; ditto -c -k --keepParent "$APP" "$ZIP"
   echo "packaged $ZIP"; exit 0
 fi
@@ -58,7 +62,8 @@ fi
 # Stop only the everyday copy (no arguments; --test copies keep running), swap the bundle, then start it again.
 MAIN=$(ps -eo pid=,args= | awk -v exe="$APP/Contents/MacOS/Livae" '$2 == exe && NF == 2 {print $1}')
 [ -n "$MAIN" ] && kill $MAIN && for _ in $(seq 50); do kill -0 $MAIN 2>/dev/null || break; sleep 0.1; done
-rm -rf "$APP" && mv "$APP.new" "$APP"
+rm -rf "$APP"
+mv "$APP.new" "$APP"
 # -n: a running --test copy shares the bundle, and a plain open would only activate it.
 [ -n "$MAIN" ] && open -n -g "$APP"
 echo "installed $APP${MAIN:+ (restarted)}"

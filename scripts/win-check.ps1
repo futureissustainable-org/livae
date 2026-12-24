@@ -37,6 +37,14 @@ paste = true
 history = 500
 file_search = ['$files']
 recent_apps = false
+
+[[journal.habits]]
+label = "Worked out"
+key = "Exercise"
+
+[[journal.habits]]
+label = "Distancing"
+key = "Metacognitive distancing"
 "@
 
 # A 64 x 32 image for the image row.
@@ -59,7 +67,6 @@ function Entry([int]$back, [string]$day, [string]$ex, [string]$dist) {
     "## $(Day $back) - 20:00`nDay: $day`n$note`nExercise: $ex`nMetacognitive distancing: $dist`n"
 }
 $past = @((Entry 1 'Great' 'Yes' 'Yes'), (Entry 2 'Ok' 'Yes' 'No'), (Entry 3 'Decent' 'Yes' 'No'))
-Write-Text "$root\journal-past.md" ("# Daily Learnings`n`n" + ($past -join "`n"))
 Write-Text "$root\journal-today.md" ("# Daily Learnings`n`n" + ((@(Entry 0 'Perfect' 'Yes' 'No') + $past) -join "`n"))
 
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -98,14 +105,17 @@ try {
     Check 'break-mini' '--break mini'
     Check 'break-long' '--break long'
     Check 'journal-new' '--journal'
-    Check 'journal-streaks' "--journal `"$root\journal-past.md`""
     Check 'journal-edit' "--journal `"$root\journal-today.md`""
+    # The year view reads the test copies' own journal, which the checks above start afresh.
+    Write-Text "$data\journal-test.md" ("# Daily Learnings`n`n" + ($past -join "`n"))
+    Check 'year-streaks' '--year --streak'
 } finally {
     Remove-Item Env:\LIVAE_DATA -ErrorAction SilentlyContinue
 }
 Write-Output "Fixture and dumps: $root"
 Write-Output 'Expect: launcher-files lists "report 2026.pdf" and "report notes.md" only (no node_modules or hidden file);'
 Write-Output 'clipboard lists 6 rows with the pinned file first; launcher-calc shows 14.'
-Write-Output 'break-mini: strict, no controls, quote "Breathe out." by "Livae check"; break-long: time 5:00, Postpone 5 min | Skip.'
-Write-Output 'journal-new: empty note, counter 0 / 90, outline Save; journal-streaks: "Worked out" 3 days;'
-Write-Output 'journal-edit: mode Edit, [Perfect], the note, Worked out yes 4 days, distancing no, primary Save.'
+Write-Output 'break-mini: strict yes, Skip break, quote "Breathe out." by "Livae check"; break-long: time 5:00, Postpone 5 min | Skip break.'
+Write-Output 'journal-new: note (placeholder), meter 0 / 90, both habits unanswered, save quiet;'
+Write-Output 'journal-edit: mode Edit, [Perfect], the note, meter 90 / 90, Worked out yes, Distancing no, save ready.'
+Write-Output 'year-streaks: streak Exercise 3, streak Metacognitive distancing 1.'
