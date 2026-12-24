@@ -672,8 +672,7 @@ impl Surface {
                 t.PopLayer();
             }
             t.SetTransform(&Matrix3x2::identity());
-            // Not while more input waits: a picture takes longer to save than a letter to type.
-            if !progress.active(now) && !self.busy && GetQueueStatus(QS_ALLINPUT) >> 16 == 0 {
+            if !progress.active(now) && !self.busy {
                 test_shot(&t, self.hwnd, size);
             }
             if let Err(e) = t.EndDraw(None, None) && e.code() == D2DERR_RECREATE_TARGET {

@@ -330,7 +330,8 @@ impl Ui {
 
     fn paint(&mut self) {
         self.blink();
-        self.panel.busy = self.beat.running() || self.light.as_ref().is_some_and(|l| !l.at_rest());
+        // Nor while more input waits: a test picture takes longer to save than a letter to type.
+        self.panel.busy = self.beat.running() || self.light.as_ref().is_some_and(|l| !l.at_rest()) || unsafe { GetQueueStatus(QS_INPUT | QS_POSTMESSAGE) } >> 16 != 0;
         let light = self.light.as_ref().and_then(Window::frame);
         if let Some(scene) = self.playing().map(Session::scene) {
             self.panel.draw(self.scale, |c| {
@@ -1148,6 +1149,7 @@ pub fn dump() -> String {
     let path = file();
     let status = status_line();
     with(|u| {
+        u.paint();
         let mut s = String::new();
         let rect = |h: HWND| {
             if h.is_invalid() || !unsafe { IsWindowVisible(h) }.as_bool() {
