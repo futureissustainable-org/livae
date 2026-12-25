@@ -41,6 +41,11 @@ jobs:
           if-no-files-found: error
   windows:
     runs-on: windows-latest
+    # This build is thrown away: it proves that the app compiles and links with Microsoft's tools. The program people get
+    # comes from windows-package, so optimising this one only cost time.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
