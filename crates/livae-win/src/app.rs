@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use livae_core::settings::{BreakMode, Settings};
+use livae_core::settings::{BreakMode, EveningFlow, Settings};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Ole::OleInitialize;
@@ -518,6 +518,10 @@ fn command(cmd: u32) {
         tray::BREAK_LOOK_AWAY => {
             let mode = if config::with(|s| s.breaks.mode) == BreakMode::LookAway { BreakMode::Standard } else { BreakMode::LookAway };
             change(|s| s.breaks.mode = mode);
+        }
+        tray::GAME => {
+            let evening = if config::with(|s| s.journal.evening) == EveningFlow::JournalOnly { EveningFlow::default() } else { EveningFlow::JournalOnly };
+            change(|s| s.journal.evening = evening);
         }
         tray::EQ_TOGGLE => {
             let on = !config::with(|s| s.sound.eq);

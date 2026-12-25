@@ -15,9 +15,7 @@ pub use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use chrono::{TimeDelta, Timelike};
 use std::collections::BTreeMap;
 use std::{fs, io, path::Path};
-use unicode_segmentation::UnicodeSegmentation;
 
-pub const MIN_CHARS: usize = 90;
 pub const DAY_LABELS: [&str; 5] = ["Bad", "Ok", "Decent", "Great", "Perfect"];
 pub const DAY_EMOJIS: [&str; 5] = ["🔴", "🟠", "🟡", "🟢", "🔵"];
 /// Vesper's day colours, sRGB.
@@ -65,11 +63,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Note length the way Vesper counts it: trimmed, in user-perceived characters.
-    pub fn note_len(&self) -> usize {
-        self.note.trim().graphemes(true).count()
-    }
-
     pub fn habit(&self, key: &str) -> Option<bool> {
         answer_to(&self.habits, key)
     }
@@ -79,9 +72,10 @@ impl Entry {
         put(&mut self.habits, key, answer);
     }
 
-    /// Saving needs the day, an answer for every habit in `keys`, and the note floor (as Vesper did).
+    /// Saving needs the day and an answer for every habit in `keys`. The note may be as short as it likes, or empty
+    /// (Mateus, 25.12.2026; Vesper asked for 90 characters).
     pub fn is_complete<K: AsRef<str>>(&self, keys: &[K]) -> bool {
-        self.day.is_some_and(|d| d < DAY_LABELS.len()) && keys.iter().all(|k| self.habit(k.as_ref()).is_some()) && self.note_len() >= MIN_CHARS
+        self.day.is_some_and(|d| d < DAY_LABELS.len()) && keys.iter().all(|k| self.habit(k.as_ref()).is_some())
     }
 
     fn body(&self) -> String {
@@ -92,7 +86,8 @@ impl Entry {
         // A note line the file would read as its own gets a backslash, so it stays in its note.
         let lines: Vec<&str> = self.note.trim().split('\n').collect();
         let note: Vec<String> = lines.iter().enumerate().map(|(i, l)| if is_ours(l, i + 1 == lines.len()) { format!("\\{l}") } else { l.to_string() }).collect();
-        let mut lines = vec![format!("Day: {day}"), note.join("\n")];
+        let mut lines = vec![format!("Day: {day}")];
+        lines.extend(Some(note.join("\n")).filter(|n| !n.is_empty()));
         let legacy = (!self.legacy_exercise.is_empty()).then(|| format!("Exercise notes: {}", self.legacy_exercise));
         for (key, answer) in &self.habits {
             let answer = match answer {
@@ -687,10 +682,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Journal.md");
         let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
-        let note = "x".repeat(MIN_CHARS);
+        let note = "A day like any other.";
         fs::write(&path, format!("# Daily Learnings\r\n\r\n## 2026-11-11 - 20:05\r\nDay: 🟢 Great\r\n{note}\r\nExercise: Yes\r\n")).unwrap();
         let e = parse(&path, date).unwrap().unwrap();
-        assert_eq!((e.day, e.note.as_str(), e.habit(EXERCISE)), (Some(3), note.as_str(), Some(true)));
+        assert_eq!((e.day, e.note.as_str(), e.habit(EXERCISE)), (Some(3), note, Some(true)));
         save(&path, &e, 0, date.and_hms_opt(21, 0, 0).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("# Daily Learnings\n\n## 2026-11-11 - 20:05\nDay: 🟢 Great\n{note}\nExercise: Yes\n"));
     }
@@ -701,7 +696,7 @@ mod tests {
         let path = dir.path().join("Journal.md");
         let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
         // A plain heading is written as typed; a line that reads as a day's header is escaped in the file only.
-        let note = "## Plan\n## 2026-11-12 - dentist\n".to_string() + &"x".repeat(MIN_CHARS);
+        let note = "## Plan\n## 2026-11-12 - dentist\nand home".to_string();
         let e = Entry { day: Some(1), note: note.clone(), ..Entry::default() };
         save(&path, &e, 0, date.and_hms_opt(20, 0, 0).unwrap()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -1217,14 +1212,20 @@ mod tests {
     }
 
     #[test]
-    fn completeness_needs_every_answer_and_90_characters() {
+    fn an_entry_needs_its_day_and_every_answer_but_no_words() {
         let keys = [EXERCISE, DISTANCING];
-        let mut e = entry(&"x".repeat(89));
-        assert!(!e.is_complete(&keys));
-        e.note.push('é');
+        let mut e = entry("");
         assert!(e.is_complete(&keys));
+        // It is written without an empty line, reads back the same, and the day counts as written.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j.md");
+        save(&p, &e, 0, at(31, 20, 0)).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.split_once("Day: ").unwrap().1.contains("\n\n"), "{text}");
+        assert_eq!((parse(&p, day(31)).unwrap().unwrap(), has_entry(&p, day(31)).unwrap()), (e.clone(), true));
         e.set_habit(EXERCISE, None);
         assert!(!e.is_complete(&keys));
+        assert!(!Entry { day: None, ..entry("A long day.") }.is_complete(&keys));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use livae_core::games;
 use livae_core::games::state::GamesState;
 use livae_core::games::view::note::{self as face, Face, Press};
 use livae_core::games::view::{Action, Clock, Key as GameKey, Outcome, Place, Session, Sky, CORNER, TALLEST, W};
-use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS, MIN_CHARS};
+use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS};
 use livae_core::settings::{EveningFlow, Habit};
 use livae_light::{Pane, Window};
 use windows::core::{w, HSTRING};
@@ -1203,7 +1203,6 @@ pub fn dump() -> String {
         } else {
             let _ = writeln!(s, "note {:?}", entry.note);
         }
-        let _ = writeln!(s, "meter {} / {MIN_CHARS}", entry.note_len().min(MIN_CHARS));
         for h in habits() {
             let answer = match u.draft.answer(&h.key) {
                 Some(true) => "yes",

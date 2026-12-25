@@ -10,17 +10,8 @@ use super::{day_index, deal};
 pub const CARDS: usize = 7;
 /// Where the sun stands with none right, one, two… all seven.
 pub const HOURS: [f32; CARDS + 1] = [7.5, 9.0, 10.5, 12.5, 14.5, 16.5, 18.0, 20.5];
-/// From this confidence on, an answer counts as a sure one.
-const SURE: u8 = 75;
 /// The run's id in the log.
 pub const ID: &str = "run";
-
-/// How a card went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Told {
-    pub ok: bool,
-    pub sure: Option<u8>,
-}
 
 /// What was answered on the card that shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,7 +25,8 @@ pub enum Answer {
 pub struct Run {
     date: NaiveDate,
     cards: [Card; CARDS],
-    told: Vec<Told>,
+    /// How each answered card went: right or not.
+    told: Vec<bool>,
     /// The answer to the card that shows: it stays until the next one.
     answer: Option<Answer>,
     /// The number as it stands now.
@@ -60,7 +52,7 @@ impl Run {
         Self::of(date, cards, log.run(date))
     }
 
-    pub(super) fn of(date: NaiveDate, cards: [Card; CARDS], told: Vec<Told>) -> Self {
+    pub(super) fn of(date: NaiveDate, cards: [Card; CARDS], told: Vec<bool>) -> Self {
         let mut run = Self { date, cards, told, answer: None, number: 0.0 };
         run.turn();
         run
@@ -82,7 +74,8 @@ impl Run {
         }
     }
 
-    pub fn told(&self) -> &[Told] {
+    /// How each answered card went.
+    pub fn told(&self) -> &[bool] {
         &self.told
     }
 
@@ -91,7 +84,7 @@ impl Run {
     }
 
     pub fn right(&self) -> usize {
-        self.told.iter().filter(|t| t.ok).count()
+        self.told.iter().filter(|ok| **ok).count()
     }
 
     /// All seven are answered.
@@ -104,23 +97,23 @@ impl Run {
         HOURS[self.right()]
     }
 
-    /// Answer the card that shows. `sure`: how sure, for Halves. Returns the round to write down; None when the
-    /// answer does not fit the card, or it is answered already.
-    pub fn say(&mut self, answer: Answer, sure: u8) -> Option<Round> {
+    /// Answer the card that shows. Returns the round to write down; None when the answer does not fit the card, or it
+    /// is answered already.
+    pub fn say(&mut self, answer: Answer) -> Option<Round> {
         if self.answer.is_some() || self.finished() {
             return None;
         }
-        let (ok, sure) = match (self.card(), answer) {
-            (Card::Halves(c), Answer::Half(i)) => (i == c.right, Some(sure.clamp(50, 99))),
-            (Card::Statement(c), Answer::Said(yes)) => (yes == c.holds, None),
+        let ok = match (self.card(), answer) {
+            (Card::Halves(c), Answer::Half(i)) => i == c.right,
+            (Card::Statement(c), Answer::Said(yes)) => yes == c.holds,
             // Nobody has it wrong.
-            (Card::Dilemma(_), Answer::Said(_)) => (true, None),
-            (Card::Number(c), Answer::Number(v)) if v > 0.0 => ((v / c.answer - 1.0).abs() <= c.within + 1e-9, None),
+            (Card::Dilemma(_), Answer::Said(_)) => true,
+            (Card::Number(c), Answer::Number(v)) if v > 0.0 => (v / c.answer - 1.0).abs() <= c.within + 1e-9,
             _ => return None,
         };
         self.answer = Some(answer);
-        self.told.push(Told { ok, sure });
-        Some(Round { day: key(self.date), game: ID.into(), q: self.told.len().to_string(), sure, ok, ..Round::default() })
+        self.told.push(ok);
+        Some(Round { day: key(self.date), game: ID.into(), q: self.told.len().to_string(), ok, ..Round::default() })
     }
 
     /// On to the next card, once this one is answered. False when there is none.
@@ -134,13 +127,7 @@ impl Run {
 
     /// The cards that were missed.
     pub fn missed(&self) -> impl Iterator<Item = Card> + '_ {
-        self.told.iter().zip(self.cards).filter(|(t, _)| !t.ok).map(|(_, c)| c)
-    }
-
-    /// How often an answer was a sure one, and how often that was right.
-    pub fn sure(&self) -> (usize, usize) {
-        let sure = || self.told.iter().filter(|t| t.sure.is_some_and(|s| s >= SURE));
-        (sure().count(), sure().filter(|t| t.ok).count())
+        self.told.iter().zip(self.cards).filter(|(ok, _)| !**ok).map(|(_, c)| c)
     }
 
     /// "5/7".
@@ -197,8 +184,8 @@ mod tests {
             let right = i % 2 == 0 || matches!(run.card(), Card::Dilemma(_));
             let before = run.hour();
             assert!(!run.go_on(), "an open card is not passed over");
-            assert!(run.say(reply(&run, right), 80).is_some());
-            assert!(run.say(reply(&run, right), 80).is_none(), "one answer a card");
+            assert!(run.say(reply(&run, right)).is_some());
+            assert!(run.say(reply(&run, right)).is_none(), "one answer a card");
             assert_eq!((run.at(), run.hour() > before), (i, right));
             assert_eq!(run.go_on(), i + 1 < CARDS);
         }
@@ -212,13 +199,12 @@ mod tests {
         let mut log = GamesState::default();
         let mut run = Run::daily(day(1), &log);
         for right in [true, false, true] {
-            let round = run.say(reply(&run, right), 90).unwrap();
+            let round = run.say(reply(&run, right)).unwrap();
             assert!(log.add(round));
             run.go_on();
         }
         let again = Run::daily(day(1), &log);
         assert_eq!((again.at(), again.told(), again.hour()), (3, run.told(), run.hour()));
-        assert_eq!(again.sure(), run.sure());
         // Another day starts at sunrise.
         assert_eq!(Run::daily(day(2), &log).at(), 0);
     }
@@ -227,13 +213,13 @@ mod tests {
     fn a_number_counts_within_its_margin() {
         let mut run = Run::daily(day(0), &GamesState::default());
         for _ in 0..3 {
-            run.say(reply(&run, true), 60);
+            run.say(reply(&run, true));
             run.go_on();
         }
         let Card::Number(c) = run.card() else { panic!("the fourth card is a number") };
         assert_eq!(run.number, c.start);
         let mut off = run.clone();
-        assert!(run.say(Answer::Number(c.answer * (1.0 + c.within * 0.9)), 0).unwrap().ok);
-        assert!(!off.say(Answer::Number(c.answer * (1.0 + c.within * 1.5)), 0).unwrap().ok);
+        assert!(run.say(Answer::Number(c.answer * (1.0 + c.within * 0.9))).unwrap().ok);
+        assert!(!off.say(Answer::Number(c.answer * (1.0 + c.within * 1.5))).unwrap().ok);
     }
 }

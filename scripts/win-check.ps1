@@ -120,6 +120,6 @@ Write-Output "Fixture and dumps: $root"
 Write-Output 'Expect: launcher-files lists "report 2026.pdf" and "report notes.md" only (no node_modules or hidden file);'
 Write-Output 'clipboard lists 6 rows with the pinned file first; launcher-calc shows 14.'
 Write-Output 'break-mini: strict yes, Skip break, quote "Breathe out." by "Livae check"; break-long: time 5:00, Postpone 5 min | Skip break.'
-Write-Output 'journal-new: note (placeholder), meter 0 / 90, both habits unanswered, save quiet;'
-Write-Output 'journal-edit: mode Edit, [Perfect], the note, meter 90 / 90, Worked out yes, Distancing no, save ready.'
+Write-Output 'journal-new: note (placeholder), both habits unanswered, save quiet;'
+Write-Output 'journal-edit: mode Edit, [Perfect], the note, Worked out yes, Distancing no, save ready.'
 Write-Output 'year-streaks: streak Exercise 3, streak Metacognitive distancing 1.'

@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 
 use livae_core::icons;
 use livae_core::needs::{self, Need};
+use livae_core::settings::EveningFlow;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -48,6 +49,7 @@ pub const UPDATE_CHECK: u32 = 20;
 pub const BREAK_LOOK_AWAY: u32 = 21;
 pub const SLEEP_SHOW: u32 = 22;
 pub const SLEEP_OFF: u32 = 23;
+pub const GAME: u32 = 24;
 
 /// What the icon shows: (paused, the dot's colour, light taskbar).
 type Look = (bool, Option<[u8; 3]>, bool);
@@ -229,6 +231,7 @@ pub fn menu(hwnd: HWND) -> u32 {
             item(sub, checked(s.sound.bypass) | if s.sound.eq { MF_ENABLED } else { MF_GRAYED }, EQ_COMPARE, "Filters off (compare)");
             item(sub, MF_STRING, EQ_EDIT, "Edit profiles\u{2026}");
         });
+        item(m, checked(s.journal.evening != EveningFlow::JournalOnly), GAME, "Evening game");
         item(m, checked(crate::clipboard::paused()), PAUSE, "Pause clipboard history");
         separator(m);
         item(m, MF_STRING, SETTINGS, "Settings");

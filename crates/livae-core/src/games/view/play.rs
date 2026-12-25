@@ -1,6 +1,6 @@
 //! What a press, a key and the clock do to the game that shows, and how its screen moves.
 
-use super::cells::{sureness, WORD_H, WORD_W};
+use super::cells::{WORD_H, WORD_W};
 use super::*;
 use crate::games::board::Try;
 use crate::games::cards::Card;
@@ -162,7 +162,7 @@ impl Session {
         }
     }
 
-    /// The pointer over a half says how sure you are. True when that changed.
+    /// White runs up to the pointer over a half. True when that changed.
     pub(super) fn follow(&mut self, x: f32) -> bool {
         let lean = match self.hover {
             Some(Action::Half(i)) if self.run.answer().is_none() => Some((i, (x / W).clamp(0.0, 1.0))),
@@ -228,8 +228,7 @@ impl Session {
     }
 
     fn say(&mut self, answer: Answer) -> bool {
-        let sure = self.lean.map_or(80, |(_, f)| sureness(f));
-        let Some(round) = self.run.say(answer, sure) else { return false };
+        let Some(round) = self.run.say(answer) else { return false };
         (self.lean, self.typed, self.pull) = (None, None, None);
         (self.motion.told, self.motion.rolled) = (0.0, self.run.number);
         self.cursor = 0;
@@ -333,22 +332,17 @@ impl Session {
                 self.cursor = (key == Key::Left) as usize;
                 Outcome::Redraw
             }
-            // Halves: up and down choose the answer, left and right how sure you are.
+            // Halves, one over the other: up and down choose, and the chosen one is white.
             (Stage::Run, Action::Half(i), _) => match key {
                 Key::Up | Key::Down => {
                     self.cursor = (key == Key::Down) as usize;
-                    self.lean = Some((self.cursor, self.lean.map_or(0.61, |l| l.1)));
-                    Outcome::Redraw
-                }
-                Key::Left | Key::Right => {
-                    let f = self.lean.map_or(0.61, |l| l.1) + if key == Key::Left { -0.1 } else { 0.1 };
-                    self.lean = Some((i, f.clamp(0.0, 1.0)));
+                    self.lean = Some((self.cursor, 1.0));
                     Outcome::Redraw
                 }
                 // The first press only shows where the keyboard is.
                 Key::Enter | Key::Space if self.lean.is_some() => self.act(Action::Half(i)),
                 Key::Enter | Key::Space => {
-                    self.lean = Some((i, 0.61));
+                    self.lean = Some((i, 1.0));
                     Outcome::Redraw
                 }
                 _ => Outcome::None,

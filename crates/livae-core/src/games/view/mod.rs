@@ -199,7 +199,7 @@ pub enum Item {
 pub enum Action {
     /// The note's left cell: what closing it does (snooze, close or cancel).
     Dismiss,
-    /// Leave the game: Stop, and Done.
+    /// Leave the game: Skip game, Stop, and Done.
     Leave,
     /// The next card, or how the run went.
     Next,
@@ -420,7 +420,7 @@ pub enum Outcome {
     None,
     /// Draw again; and ask `Session::sky` again.
     Redraw,
-    /// The game was left: Stop, Done, or Esc.
+    /// The game was left: Skip game, Stop, Done, or Esc.
     Leave,
 }
 
@@ -452,7 +452,7 @@ pub struct Session {
     said: String,
     hover: Option<Action>,
     pressed: Option<Action>,
-    /// How sure the pointer or the keyboard is, and on which half.
+    /// The half under the pointer or the keyboard, and how far the white has run into it.
     lean: Option<(usize, f32)>,
     /// A drag on the number: where it began, and the number then.
     pull: Option<(f32, f64)>,
@@ -545,8 +545,8 @@ impl Session {
             Stage::Run => {
                 let cover = match self.run.told().last().filter(|_| self.run.answer().is_some()) {
                     None => COVER[3],
-                    Some(t) if t.ok => 0.0,
-                    Some(_) => 1.0,
+                    Some(true) => 0.0,
+                    Some(false) => 1.0,
                 };
                 Sky { hour: Some(self.run.hour()), cover, glow: 1.0 }
             }
