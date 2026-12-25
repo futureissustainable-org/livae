@@ -1,5 +1,5 @@
 //! Livae's own painted marks, drawn here once for both apps (Mateus, 04.11.2026): the lit lane under the selected
-//! row, the hairline that parts groups, and the cut for the menu-bar mark's dot. Each app shows the bitmap (or, for
+//! row, the hairline that parts groups, and Livae's logo with its dot. Each app shows the bitmap (or, for
 //! the hairline, the same stops), so the Mac and the PC draw the same pixels.
 
 use resvg::tiny_skia::{self, Pixmap, Transform};
@@ -113,20 +113,70 @@ pub fn hairline(w: u32) -> Image {
     render(&svg, w, 1)
 }
 
-/// The menu-bar mark's dot (see `needs`): its centre and diameter as parts of the mark's side. It takes the place of
-/// the top-right day of the 3 x 3 grid, so the cut around it is that day's own space.
-pub const DOT_CENTER: (f32, f32) = (0.83, 0.17);
-pub const DOT_SIZE: f32 = 0.28;
-pub const DOT_CUT: f32 = 0.17;
+/// Livae's logo (Mateus, 26.12.2026): evening light through a window of six panes, the lit ones an L. This is the light on
+/// the wall, so the sides are upright and the bars climb to the right by `SLOPE`.
+const SLOPE: f32 = 0.42;
+/// An unlit pane, against a lit one.
+const UNLIT: f32 = 0.35;
 
-/// `mark` (a PNG) with the dot's place cut out, as a PNG; None if it cannot be read.
-pub fn mark_with_cut(mark: &[u8]) -> Option<Vec<u8>> {
-    let mut p = Pixmap::decode_png(mark).ok()?;
-    let side = p.width().min(p.height()) as f32;
-    let circle = tiny_skia::PathBuilder::from_circle(DOT_CENTER.0 * p.width() as f32, DOT_CENTER.1 * p.height() as f32, DOT_CUT * side)?;
-    let paint = tiny_skia::Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Default::default() };
-    p.fill_path(&circle, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
-    p.encode_png().ok()
+/// The menu-bar mark's dot (see `needs`): its centre and diameter as parts of the mark's side. It takes the place of the
+/// top-right pane, and `DOT_CUT` is the clear ring around it.
+pub const DOT_CENTER: (f32, f32) = (0.71, 0.155);
+pub const DOT_SIZE: f32 = 0.28;
+const DOT_CUT: f32 = 0.20;
+
+/// What stands in the mark's top-right pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    Pane,
+    /// Nothing: the Mac lays the dot over it, as its menu bar colours the mark by itself.
+    Cut,
+    Dot([u8; 3]),
+}
+
+/// The six panes as SVG paths in a box `side` high, their left top corner at (`x`, `y`): each with its row, its column.
+fn panes(side: f32, x: f32, y: f32) -> impl Iterator<Item = (usize, usize, String)> {
+    // As drawn: 214 by 196 with 30 between, 840 high. Small, the upright sides stand on whole pixels and the gaps stay wide
+    // enough to see.
+    let (w, gap, bar) = if side > 64.0 { (side * 0.2548, side * 0.0357, side * 0.0357) } else { ((side * 0.285).round(), (side * 0.055).round().max(1.0), (side * 0.068).max(1.3)) };
+    let wide = 2.0 * w + gap;
+    let h = (side - 2.0 * bar - wide * SLOPE) / 3.0;
+    let x = x + if side > 64.0 { (side - wide) / 2.0 } else { ((side - wide) / 2.0).floor() };
+    let top = move |at: f32, row: usize| y + (wide - (at - x)) * SLOPE + row as f32 * (h + bar);
+    (0..3).flat_map(move |row| {
+        (0..2).map(move |col| {
+            let a = x + col as f32 * (w + gap);
+            let b = a + w;
+            let (ta, tb) = (top(a, row), top(b, row));
+            (row, col, format!("M{a} {ta}L{b} {tb}V{}L{a} {}Z", tb + h, ta + h))
+        })
+    })
+}
+
+/// The mark for the menu bar and the tray, `px` square, in `ink` at `strength` (0 to 1). `done`: the day is written, and
+/// every pane is lit.
+pub fn mark(px: u32, ink: [u8; 3], strength: f32, done: bool, corner: Corner) -> Image {
+    let (side, ink) = (px as f32, hex(ink));
+    let edge = side * 0.02;
+    let mut body = String::new();
+    for (row, col, d) in panes(side - 2.0 * edge, 0.0, edge) {
+        if corner != Corner::Pane && (row, col) == (0, 1) {
+            continue;
+        }
+        let light = if done || col == 0 || row == 2 { strength } else { strength * UNLIT };
+        body += &format!(r#"<path d="{d}" fill="{ink}" fill-opacity="{light}"/>"#);
+    }
+    if corner != Corner::Pane {
+        let (x, y) = (DOT_CENTER.0 * side, DOT_CENTER.1 * side);
+        body = format!(
+            r##"<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="{px}" height="{px}"><path d="M0 0H{px}V{px}H0Z" fill="#fff"/><circle cx="{x}" cy="{y}" r="{}" fill="#000"/></mask><g mask="url(#m)">{body}</g>"##,
+            DOT_CUT * side
+        );
+        if let Corner::Dot(color) = corner {
+            body += &format!(r#"<circle cx="{x}" cy="{y}" r="{}" fill="{}"/>"#, DOT_SIZE / 2.0 * side, hex(color));
+        }
+    }
+    render(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="0 0 {px} {px}">{body}</svg>"#), px, px)
 }
 
 #[cfg(test)]
@@ -145,6 +195,106 @@ mod tests {
         assert_eq!(wash(0.9), 0);
         // Soft top edge: the first pixel row is fainter than the row below it.
         assert!(l.at(200, 0)[3] < l.at(200, 3)[3]);
+    }
+
+    #[test]
+    fn the_mark_is_a_lit_l_and_its_dot_stands_clear() {
+        for px in [16, 18, 20, 24, 32, 36, 40, 64] {
+            let ink = |corner, done| mark(px, SELECTED, 1.0, done, corner);
+            // The brightest point a little above and below (x, y): the bars between the panes pass there too.
+            let alpha = |m: &Image, x: f32, y: f32| (-6..=6).map(|d| m.at((x * px as f32) as u32, ((y + d as f32 / 100.0) * px as f32) as u32)[3]).max().unwrap();
+            let m = ink(Corner::Pane, false);
+            // The left column and the foot are lit, the top right is not; once the day is written it is.
+            assert!(alpha(&m, 0.35, 0.45) > 200 && alpha(&m, 0.65, 0.78) > 200, "{px}");
+            assert!((60..=110).contains(&alpha(&m, 0.65, 0.18)), "{px}: {}", alpha(&m, 0.65, 0.18));
+            assert!(alpha(&ink(Corner::Pane, true), 0.65, 0.18) > 200, "{px}");
+            // Nothing is cut off at the edges, and the panes' upright sides are not blurred.
+            let edge = (0..px).any(|i| m.at(0, i)[3] > 0 || m.at(px - 1, i)[3] > 0);
+            let column = |x: u32| (0..px).map(|y| m.at(x, y)[3]).max().unwrap();
+            let first = (0..px).find(|x| column(*x) > 0).unwrap();
+            assert!(!edge && (px == 64 || column(first) > 200), "{px}: {}", column(first));
+            // The dot is there, and a ring of nothing around it.
+            let dot = ink(Corner::Dot([255, 0, 0]), false);
+            let (cx, cy) = DOT_CENTER;
+            assert_eq!(dot.at((cx * px as f32) as u32, (cy * px as f32) as u32), [255, 0, 0, 255], "{px}");
+            assert_eq!(ink(Corner::Cut, true).at((cx * px as f32) as u32, (cy * px as f32) as u32)[3], 0, "{px}");
+        }
+    }
+
+    /// The app's icon, `px` square: the mark on Livae's black, a little larger where there are few pixels for it.
+    fn app_icon(px: u32) -> Image {
+        let s = px as f32;
+        let small = px <= 48;
+        let edge = if small { (s * 0.06).round() } else { s * 0.0977 };
+        let (a, c, r) = (s / 2.0 - edge, s / 2.0, 4.6);
+        let round: String = (0..256)
+            .map(|i| {
+                let (sin, cos) = (i as f32 / 128.0 * std::f32::consts::PI).sin_cos();
+                let at = |v: f32| c + a * v.signum() * v.abs().powf(2.0 / r);
+                format!("{}{} {}", if i == 0 { "M" } else { "L" }, at(cos), at(sin))
+            })
+            .collect();
+        let share = match px {
+            ..=20 => 0.86,
+            21..=24 => 0.78,
+            25..=48 => 0.72,
+            _ => 0.605,
+        };
+        let side = if small { (2.0 * a * share).round() } else { 2.0 * a * share };
+        let at = |v: f32| if small { v.round() } else { v };
+        let body: String = panes(side, at(c - side / 2.0), at(c - side / 2.0))
+            .map(|(row, col, d)| format!(r##"<path d="{d}" fill="#ecedf0" fill-opacity="{}"/>"##, if col == 0 || row == 2 { 1.0 } else { 0.2 }))
+            .collect();
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="0 0 {px} {px}"><defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#151516"/><stop offset="1" stop-color="#070708"/></linearGradient></defs><path d="{round}Z" fill="url(#b)"/>{body}</svg>"##
+        );
+        render(&svg, px, px)
+    }
+
+    /// `LIVAE_ASSETS=<the repo> cargo test -p livae-core -- --ignored write_icons`: every icon file, from the one drawing.
+    #[test]
+    #[ignore]
+    fn write_icons() {
+        let Some(repo) = std::env::var_os("LIVAE_ASSETS").map(std::path::PathBuf::from) else { return };
+        let save = |name: &str, bytes: Vec<u8>| std::fs::write(repo.join(name), bytes).unwrap();
+        save("assets/icon-1024.png", app_icon(1024).png());
+        for px in [16, 32, 48, 128] {
+            save(&format!("extensions/livae-for-zen/icons/icon-{px}.png"), app_icon(px).png());
+        }
+        // Windows: a directory of pictures. The small ones are plain bitmaps, as some programs read no others: a header for
+        // twice the height, the rows from the bottom up in straight alpha, and an empty mask.
+        let sizes = [16u32, 20, 24, 32, 40, 48, 64, 256];
+        let bitmap = |px: u32| -> Vec<u8> {
+            let image = app_icon(px);
+            let mut out: Vec<u8> = [40, px, px * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            for (x, y) in (0..px).rev().flat_map(|y| (0..px).map(move |x| (x, y))) {
+                let [r, g, b, a] = image.at(x, y);
+                let straight = |v: u8| (v as u32 * 255 + a as u32 / 2).checked_div(a as u32).unwrap_or(0).min(255) as u8;
+                out.extend([straight(b), straight(g), straight(r), a]);
+            }
+            out.resize(out.len() + (px.div_ceil(32) * 4 * px) as usize, 0);
+            out
+        };
+        let files: Vec<Vec<u8>> = sizes.iter().map(|px| if *px <= 64 { bitmap(*px) } else { app_icon(*px).png() }).collect();
+        let mut ico = [0u16, 1, sizes.len() as u16].map(u16::to_le_bytes).concat();
+        let mut at = 6 + 16 * sizes.len() as u32;
+        for (px, file) in sizes.iter().zip(&files) {
+            ico.extend([*px as u8, *px as u8, 0, 0, 1, 0, 32, 0]); // 256 is written as 0
+            ico.extend((file.len() as u32).to_le_bytes());
+            ico.extend(at.to_le_bytes());
+            at += file.len() as u32;
+        }
+        save("assets/livae.ico", [ico, files.concat()].concat());
+        // The Mac: each size by its name, the "@2x" ones too.
+        let kinds = [("ic07", 128), ("ic08", 256), ("ic09", 512), ("ic10", 1024), ("ic11", 32), ("ic12", 64), ("ic13", 256), ("ic14", 512)];
+        let chunks: Vec<u8> = kinds
+            .iter()
+            .flat_map(|(name, px)| {
+                let png = app_icon(*px).png();
+                [name.as_bytes().to_vec(), (png.len() as u32 + 8).to_be_bytes().to_vec(), png].concat()
+            })
+            .collect();
+        save("assets/Livae.icns", [b"icns".to_vec(), (chunks.len() as u32 + 8).to_be_bytes().to_vec(), chunks].concat());
     }
 
     /// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored proof`: every bitmap the apps draw, as PNG files,
@@ -169,7 +319,11 @@ mod tests {
             save(&format!("lane-{w}x{h}@2x.png"), &lane(w, h, 2.0));
         }
         save("hairline-512.png", &hairline(512));
-        let mark = include_bytes!("../../livae-mac/src/menubar.png");
-        std::fs::write(dir.join("mark-cut.png"), mark_with_cut(mark).unwrap()).unwrap();
+        for px in [16, 20, 24, 32, 36, 40] {
+            for (name, corner, done) in [("plain", Corner::Pane, false), ("done", Corner::Pane, true), ("dot", Corner::Dot([0x55, 0xce, 0x75]), false), ("cut", Corner::Cut, true)] {
+                save(&format!("mark-{name}-{px}.png"), &mark(px, SELECTED, 1.0, done, corner));
+                save(&format!("mark-{name}-{px}-dark.png"), &mark(px, [0x14, 0x17, 0x1c], 1.0, done, corner));
+            }
+        }
     }
 }

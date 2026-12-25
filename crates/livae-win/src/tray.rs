@@ -1,23 +1,19 @@
 //! The tray icon and its menu: first what needs you (each with its icon in its colour), then Search, Clipboard, the
 //! journal and its status, Pause clipboard history, Breaks (what is next, take one now, skip, pause, resume),
-//! Settings, Check for updates (and the version), Quit. The icon is the Mac's menu-bar mark, drawn at the tray's size in the taskbar's theme colour:
-//! dimmed while the history is paused; a dot in the top-right day's place while something needs you (one list,
+//! Settings, Check for updates (and the version), Quit. The icon is Livae's logo, as in the Mac's menu bar, drawn at the tray's size in the taskbar's theme colour:
+//! dimmed while the history is paused; a dot in the top-right pane's place while something needs you (one list,
 //! `livae_core::needs`, feeds the dot and the menu).
 
 use std::cell::{Cell, RefCell};
 
 use livae_core::icons;
 use livae_core::needs::{self, Need};
+use livae_core::paint::{self, Corner};
 use livae_core::settings::EveningFlow;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP};
-use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -283,46 +279,13 @@ unsafe fn dib(size: u32, px: &[u8]) -> Option<HBITMAP> {
     Some(bitmap)
 }
 
-/// Livae's mark in `ink` at the system's small-icon size: a 3 x 3 grid of days with the middle day lit, the other
-/// days faint; with `dot`, a dot in that colour takes the top-right day's place.
+/// Livae's logo in `ink` at the system's small-icon size; with `dot`, a dot in that colour takes the top-right pane's place.
 fn mark(ink: Rgba, dot: Option<[u8; 3]>) -> Option<HICON> {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let bmp = wic.CreateBitmap(size, size, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            ..Default::default()
-        };
-        let d2d = &glass::gfx().d2d;
-        let rt = d2d.CreateWicBitmapRenderTarget(&bmp, &props).ok()?;
-        rt.BeginDraw();
-        rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        let s = size as f32;
-        let (cell, gap) = (s * 0.26, s * 0.08);
-        let o = (s - (3.0 * cell + 2.0 * gap)) / 2.0;
-        for r in 0..3 {
-            for c in 0..3 {
-                if dot.is_some() && (r, c) == (0, 2) {
-                    continue;
-                }
-                let lit = r == 1 && c == 1;
-                let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: ink.0, g: ink.1, b: ink.2, a: ink.3 * if lit { 1.0 } else { 0.35 } }, None).ok()?;
-                let (x, y) = (o + c as f32 * (cell + gap), o + r as f32 * (cell + gap));
-                let rect = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + cell, bottom: y + cell }, radiusX: cell * 0.2, radiusY: cell * 0.2 };
-                rt.FillRoundedRectangle(&rect, &brush);
-            }
-        }
-        if let Some(d) = dot {
-            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: d[0] as f32 / 255.0, g: d[1] as f32 / 255.0, b: d[2] as f32 / 255.0, a: 1.0 }, None).ok()?;
-            let radius = livae_core::paint::DOT_SIZE * s / 2.0;
-            let center = windows_numerics::Vector2 { X: o + 2.0 * (cell + gap) + cell / 2.0, Y: o + cell / 2.0 };
-            rt.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius }, &brush);
-        }
-        rt.EndDraw(None, None).ok()?;
-        let mut px = vec![0u8; (size * size * 4) as usize];
-        bmp.CopyPixels(std::ptr::null(), size * 4, &mut px).ok()?;
-        // Icons take straight alpha: undo Direct2D's premultiplied colour.
+        let rgb = [ink.0, ink.1, ink.2].map(|v| (v * 255.0).round() as u8);
+        let mut px = paint::mark(size, rgb, ink.3, false, dot.map_or(Corner::Pane, Corner::Dot)).bgra();
+        // Icons take straight alpha: undo the premultiplied colour.
         for p in px.as_chunks_mut::<4>().0 {
             let a = p[3] as u32;
             for v in &mut p[..3] {
@@ -336,5 +299,33 @@ fn mark(ink: Rgba, dot: Option<[u8; 3]>) -> Option<HICON> {
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
         icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetPixel, SelectObject};
+
+    /// The icon as Windows draws it, on black: the L in the ink, the dot in its own colour, nothing round it.
+    #[test]
+    fn the_tray_icon_draws_in_its_colours() {
+        unsafe {
+            let size = GetSystemMetrics(SM_CXSMICON).max(16);
+            let icon = mark(Rgba(1.0, 0.5, 0.0, 1.0), Some([0x55, 0xce, 0x75])).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let sheet = dib(size as u32, &vec![0; (size * size * 4) as usize]).unwrap();
+            let was = SelectObject(dc, sheet.into());
+            DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).unwrap();
+            let at = |x: f32, y: f32| GetPixel(dc, (x * size as f32) as i32, (y * size as f32) as i32).0.to_le_bytes();
+            let near = |got: [u8; 4], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12);
+            // Somewhere down the left column: the gaps between its panes are dark.
+            let left: Vec<_> = (30..80).map(|y| at(0.35, y as f32 / 100.0)).collect();
+            assert!(left.iter().any(|c| near(*c, [255, 128, 0])), "{left:?}");
+            let dot = at(paint::DOT_CENTER.0, paint::DOT_CENTER.1);
+            assert!(near(dot, [0x55, 0xce, 0x75]) && near(at(0.97, 0.90), [0, 0, 0]), "{dot:?}");
+            SelectObject(dc, was);
+            let _ = (DeleteDC(dc), DeleteObject(sheet.into()), DestroyIcon(icon));
+        }
     }
 }

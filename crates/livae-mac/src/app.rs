@@ -222,8 +222,8 @@ pub fn refresh_mark() {
     });
 }
 
-/// Livae's grid of days, today lit; all nine squares once today's journal is written. What needs you (a break due,
-/// a shortcut another app holds, the journal waiting) shows as a dot in its colour in place of the top-right day;
+/// Livae's logo: a window with an L of its panes lit; all six once today's journal is written. What needs you (a break due,
+/// a shortcut another app holds, the journal waiting) shows as a dot in its colour in place of the top-right pane;
 /// ⏸ after the mark: clipboard history paused.
 fn paint_mark(s: &Shortcuts) {
     let Some(button) = s.status.button(MainThreadMarker::new().unwrap()) else { return };
@@ -247,7 +247,7 @@ fn paint_mark(s: &Shortcuts) {
     s.dot.setHidden(dot.is_none());
     *s.last_mark.borrow_mut() = Some(state);
     let (Some(color), Some(cell)) = (dot, button.cell()) else { return };
-    // Where the mark is drawn in the button; the dot sits on the top-right day's place, cut out of the mark.
+    // Where the mark is drawn in the button; the dot sits on the top-right pane's place, left out of the mark.
     let mark = cell.imageRectForBounds(button.bounds());
     let side = mark.size.width.min(mark.size.height);
     let d = side * f64::from(paint::DOT_SIZE);
@@ -576,7 +576,7 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: objc2::runtime::Sel, ke
 }
 
 /// The menu-bar mark (a template image, so it follows the menu bar's light or dark look), made once per state;
-/// `cut` leaves the top-right day's place empty for the dot.
+/// `cut` leaves the top-right pane's place empty for the dot.
 fn mark_image(done: bool, cut: bool) -> Retained<NSImage> {
     thread_local! {
         static MARKS: RefCell<[Option<Retained<NSImage>>; 4]> = const { RefCell::new([None, None, None, None]) };
@@ -584,8 +584,7 @@ fn mark_image(done: bool, cut: bool) -> Retained<NSImage> {
     MARKS.with(|m| {
         m.borrow_mut()[done as usize * 2 + cut as usize]
             .get_or_insert_with(|| {
-                let bytes: &[u8] = if done { include_bytes!("menubar-done.png") } else { include_bytes!("menubar.png") };
-                let bytes = if cut { paint::mark_with_cut(bytes).unwrap_or_else(|| bytes.to_vec()) } else { bytes.to_vec() };
+                let bytes = paint::mark(36, [0, 0, 0], 1.0, done, if cut { paint::Corner::Cut } else { paint::Corner::Pane }).png();
                 let img = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes)).expect("menu-bar mark");
                 img.setSize(NSSize::new(18.0, 18.0));
                 img.setTemplate(true);
