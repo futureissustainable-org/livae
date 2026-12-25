@@ -3,11 +3,10 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSButton, NSColor,
-    NSImage, NSImageView, NSTextAlignment, NSTextField, NSWindow, NSWindowTitleVisibility,
+    NSApplication, NSButton, NSImage, NSImageView, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
@@ -41,6 +40,15 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Target {}
 
+    unsafe impl NSWindowDelegate for Target {
+        /// Closed without a choice below: the focus goes back, as from Settings.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
+            ui::leave(sender);
+            false
+        }
+    }
+
     impl Target {
         #[unsafe(method(allow:))]
         fn allow(&self, _s: Option<&AnyObject>) {
@@ -66,6 +74,7 @@ define_class!(
     }
 );
 
+/// Fade out for the window that opens next, which takes the focus.
 fn close() {
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
@@ -145,14 +154,8 @@ fn build(mtm: MainThreadMarker) {
     let target: Retained<Target> = unsafe { msg_send![super(this), init] };
     let tgt = Some(&*target as &AnyObject);
     let window = crate::ui::titled_window(mtm, NSSize::new(W, H));
-    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Welcome to Livae"));
-    window.setTitlebarAppearsTransparent(true);
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setMovableByWindowBackground(true);
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     let glass = Glass::new(mtm, 0.0, s.glass.max(0.85));
     window.setContentView(Some(&glass.root));
     let v = &glass.content;

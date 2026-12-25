@@ -123,7 +123,9 @@ impl Note {
     pub fn new(panel: HWND) -> Self {
         unsafe {
             let instance = GetModuleHandleW(None).unwrap_or_default();
-            let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
+            // An EDIT paints each line as it is typed, and by its class (CS_PARENTDC) anywhere on its parent, whatever its
+            // own window is cut to; WS_CLIPSIBLINGS holds it to its own window.
+            let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
             let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR::null(), style, 0, 0, 10, 10, Some(panel), None, Some(instance.into()), None).unwrap_or_default();
             let original = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, note_proc as *const () as isize);
             EDIT_PROC.store(original, Ordering::SeqCst);
@@ -473,5 +475,41 @@ fn delete_word_before(note: HWND) {
         }
         let empty = [0u16];
         SendMessageW(note, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(empty.as_ptr() as isize)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{GetPixel, PatBlt, BLACKNESS};
+
+    /// Typing made its whole line white for a moment: the field painted it over the panel, though its window is cut to
+    /// nothing (Mateus, 25.12.2026).
+    #[test]
+    fn the_field_paints_nothing_as_letters_are_typed() {
+        unsafe {
+            // On the screen, as only there Windows keeps what is painted, and wholly transparent.
+            let style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            let panel = CreateWindowExW(style, w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 500, 200, None, None, None, None).unwrap();
+            SetLayeredWindowAttributes(panel, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let _ = SetWindowPos(panel, Some(HWND_BOTTOM), 0, 0, 500, 200, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let mut note = Note::new(panel);
+            note.rescale(1.0);
+            note.place((20.0, 20.0, 400.0, 96.0), 1.0);
+            let dc = GetDC(Some(panel));
+            let _ = PatBlt(dc, 0, 0, 500, 200, BLACKNESS);
+            if GetPixel(dc, 100, 30).0 != 0 {
+                return eprintln!("no screen in this session: nothing was checked");
+            }
+            for c in "It was a good day".chars() {
+                note.send(WM_CHAR, c as usize, 1);
+            }
+            assert_eq!(note.text(), "It was a good day");
+            let painted = (0..500).step_by(5).flat_map(|x| (0..200).step_by(4).map(move |y| (x, y))).filter(|&(x, y)| GetPixel(dc, x, y).0 != 0).count();
+            ReleaseDC(Some(panel), dc);
+            let _ = DestroyWindow(panel);
+            assert_eq!(painted, 0, "points of the panel the field painted over");
+        }
     }
 }

@@ -15,6 +15,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSDictionary, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 
+use crate::glass::Glass;
+
 /// Which panel owns the list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
@@ -217,7 +219,20 @@ thread_local! {
 }
 
 impl List {
-    pub fn new(mtm: MainThreadMarker, owner: Owner) -> Retained<Self> {
+    /// The list on its card, whose shape clips the lane, which runs into the panel's edge.
+    pub fn on_card(mtm: MainThreadMarker, owner: Owner, card: &Glass, radius: f64) -> Retained<Self> {
+        let list = Self::new(mtm, owner);
+        // No autoresizing: layout() sets the frame; a stretchy mask on top of that shrank it twice inside the glass.
+        card.content.addSubview(&list);
+        list.setWantsLayer(true);
+        if let Some(layer) = list.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+        }
+        list
+    }
+
+    fn new(mtm: MainThreadMarker, owner: Owner) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             owner: Cell::new(owner),
             scrolled: Cell::new(0.0),

@@ -44,14 +44,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// A match: (score with boost, folder depth, length of the name, index).
 type Hit = (u32, u16, usize, usize);
 
-/// Indices of the best `limit` entries, best first. Each entry is (lower-case name, folder depth); `boost(i)` (opened
-/// before, recently used) is asked only for matches and outranks the name; shallower, shorter names win ties.
-pub fn rank<'a>(query: &str, entries: impl Iterator<Item = (&'a str, u16)>, boost: impl Fn(usize) -> u32, limit: usize) -> Vec<usize> {
-    let words = words(query);
-    let hits = entries.enumerate().filter_map(|(i, (name, depth))| Some((score(&words, name)? + boost(i), depth, name.len(), i))).collect();
-    best(hits, limit)
-}
-
 /// The best `limit` of `hits`, best first, as indices.
 fn best(mut hits: Vec<Hit>, limit: usize) -> Vec<usize> {
     // Only the best `limit` are sorted; the index breaks the last ties, as a stable sort of all hits would.
@@ -64,9 +56,9 @@ fn best(mut hits: Vec<Hit>, limit: usize) -> Vec<usize> {
     hits.into_iter().map(|h| h.3).collect()
 }
 
-/// `rank` for one list searched again on every keystroke (the file index): while the query only grows ("pro", then
-/// "proj", then "proj no"), a name can match only if it matched before, so only those are looked at again. Same
-/// results as `rank`. Keep one per list: it must see the same entries on every call.
+/// Ranks one list searched again on every keystroke (the file index): while the query only grows ("pro", then "proj",
+/// then "proj no"), a name can match only if it matched before, so only those are looked at again. Keep one per list:
+/// it must see the same entries on every call.
 #[derive(Debug, Default)]
 pub struct Narrow {
     /// The last query's words, the size of the list, and every entry that matched.
@@ -74,7 +66,9 @@ pub struct Narrow {
 }
 
 impl Narrow {
-    /// As `rank`, over entries 0..`len` read through `entry`.
+    /// Indices of the best `limit` of entries 0..`len`, best first. `entry` gives each one's lower-case name and folder
+    /// depth; `boost(i)` (opened before, recently used) is asked only for matches and outranks the name; shallower,
+    /// shorter names win ties.
     pub fn rank<'a>(&mut self, query: &str, len: usize, entry: impl Fn(usize) -> (&'a str, u16), boost: impl Fn(usize) -> u32, limit: usize) -> Vec<usize> {
         let words = words(query);
         // Every earlier word is inside a word of this query: whatever matches now matched then.
@@ -97,6 +91,11 @@ impl Narrow {
 mod tests {
     use super::*;
 
+    /// A list searched for the first time: every entry is looked at.
+    fn rank(query: &str, entries: &[(&str, u16)], boost: impl Fn(usize) -> u32, limit: usize) -> Vec<usize> {
+        Narrow::default().rank(query, entries.len(), |i| entries[i], boost, limit)
+    }
+
     #[test]
     fn noise_and_hidden_folders_are_skipped() {
         for name in ["node_modules", "AppData", ".git", ".cache", "$RECYCLE.BIN", "Target"] {
@@ -115,12 +114,13 @@ mod tests {
     }
 
     #[test]
-    fn narrow_ranks_as_rank_does() {
+    fn narrowing_ranks_as_a_first_search_does() {
         let names: Vec<String> = ["report", "project notes", "pro", "notes_project", "résumé été", "old report", "report final v2", "x"]
             .iter()
             .flat_map(|n| (0..7).map(move |i| format!("{n}{}.{}", if i % 2 == 0 { "" } else { " copy" }, ["pdf", "md", "png"][i % 3])))
             .collect();
-        let entry = |i: usize| (names[i].as_str(), (i % 5) as u16);
+        let entries: Vec<(&str, u16)> = names.iter().enumerate().map(|(i, n)| (n.as_str(), (i % 5) as u16)).collect();
+        let entry = |i: usize| entries[i];
         let boost = |i: usize| i.is_multiple_of(4) as u32 * 50;
         let mut narrow = Narrow::default();
         // Typing, deleting, a new word, a word typed in front, blanks, and the same query twice.
@@ -130,24 +130,23 @@ mod tests {
         ];
         for q in typed {
             for limit in [3, 100] {
-                let all = rank(q, names.iter().enumerate().map(|(i, n)| (n.as_str(), (i % 5) as u16)), boost, limit);
+                let all = rank(q, &entries, boost, limit);
                 assert_eq!(narrow.rank(q, names.len(), entry, boost, limit), all, "{q}");
             }
         }
         // Another list (a shorter one here) starts over.
-        assert_eq!(narrow.rank("pro", 3, entry, boost, 100), rank("pro", names.iter().take(3).enumerate().map(|(i, n)| (n.as_str(), (i % 5) as u16)), boost, 100));
+        assert_eq!(narrow.rank("pro", 3, entry, boost, 100), rank("pro", &entries[..3], boost, 100));
     }
 
     #[test]
     fn names_rank_by_fit_then_boost_then_depth() {
-        let names = ["old report.pdf", "report.pdf", "myreport.txt", "notes.md", "report.pdf"];
-        let entries = || names.iter().enumerate().map(|(i, n)| (*n, if i == 4 { 1 } else { 3 }));
+        let entries = [("old report.pdf", 3), ("report.pdf", 3), ("myreport.txt", 3), ("notes.md", 3), ("report.pdf", 1)];
         // Starts-with first; the shallower of two equal names wins.
-        assert_eq!(rank("rep", entries(), |_| 0, 10), vec![4, 1, 0, 2]);
-        assert_eq!(rank("report pdf", entries(), |_| 0, 10), vec![4, 1, 0]);
-        assert!(rank("zzz", entries(), |_| 0, 10).is_empty());
-        assert!(rank("  ", entries(), |_| 0, 10).is_empty());
+        assert_eq!(rank("rep", &entries, |_| 0, 10), vec![4, 1, 0, 2]);
+        assert_eq!(rank("report pdf", &entries, |_| 0, 10), vec![4, 1, 0]);
+        assert!(rank("zzz", &entries, |_| 0, 10).is_empty());
+        assert!(rank("  ", &entries, |_| 0, 10).is_empty());
         // A file opened before beats a better name.
-        assert_eq!(rank("rep", entries(), |i| if i == 2 { 1000 } else { 0 }, 1), vec![2]);
+        assert_eq!(rank("rep", &entries, |i| if i == 2 { 1000 } else { 0 }, 1), vec![2]);
     }
 }

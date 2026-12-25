@@ -63,21 +63,8 @@ pub fn day_index(date: NaiveDate) -> i64 {
     (date - start).num_days()
 }
 
-/// Today's `per_day` items out of a pack of `len`: the pack is dealt in a shuffled order and only reshuffled once it
-/// has been used up, so nothing repeats until the whole pack has been seen.
-pub fn rotation(date: NaiveDate, salt: &str, len: usize, per_day: usize) -> Vec<usize> {
-    if len == 0 || per_day == 0 {
-        return Vec::new();
-    }
-    let days = (len / per_day).max(1) as i64;
-    let index = day_index(date);
-    let (cycle, at) = (index.div_euclid(days), index.rem_euclid(days) as usize);
-    let order = Rng::new(seed(&format!("{salt}/cycle/{cycle}"))).order(len);
-    (0..per_day).map(|k| order[(at * per_day + k) % len]).collect()
-}
-
-/// The `n`th item ever dealt from a pack of `len`: as `rotation`, the whole pack in a shuffled order, then again in
-/// another one.
+/// The `n`th item ever dealt from a pack of `len`: the whole pack in a shuffled order, then again in another one, so
+/// nothing repeats until all of it has been seen.
 pub fn deal(n: i64, salt: &str, len: usize) -> usize {
     let len = len.max(1) as i64;
     Rng::new(seed(&format!("{salt}/cycle/{}", n.div_euclid(len)))).order(len as usize)[n.rem_euclid(len) as usize]
@@ -119,22 +106,14 @@ mod tests {
 
     #[test]
     fn a_pack_is_used_up_before_anything_repeats() {
-        // 60 items, 5 a day: 12 days without a repeat, each day's five distinct.
-        let start = day(2026, 1, 1);
-        let mut seen = std::collections::HashSet::new();
-        for d in 0..12 {
-            let today = rotation(start + chrono::TimeDelta::days(d), "verdict", 60, 5);
-            assert_eq!(today.len(), 5);
-            assert!(today.iter().all(|i| seen.insert(*i)), "day {d} repeats");
+        // Every cycle deals all 60, also the ones before the first day, and each in its own order.
+        let cycle = |c: i64| (c * 60..(c + 1) * 60).map(|n| deal(n, "board", 60)).collect::<Vec<_>>();
+        for c in [-1, 0, 1] {
+            let mut all = cycle(c);
+            all.sort_unstable();
+            assert_eq!(all, (0..60).collect::<Vec<_>>());
         }
-        assert_eq!(seen.len(), 60);
-        let dealt: std::collections::HashSet<usize> = (60..120).map(|n| deal(n, "board", 60)).collect();
-        assert_eq!((dealt.len(), deal(-1, "board", 60) < 60), (60, true));
-        // Dates before the start work the same way.
-        assert_eq!(rotation(day(2025, 6, 1), "verdict", 60, 5).len(), 5);
-        assert_eq!(day_index(day(2025, 12, 31)), -1);
-        assert!(rotation(start, "x", 0, 3).is_empty());
-        // A pack smaller than a day's draw still fills the day.
-        assert_eq!(rotation(start, "x", 2, 3).len(), 3);
+        assert_ne!(cycle(0), cycle(1));
+        assert_eq!((day_index(day(2025, 12, 31)), day_index(day(2026, 1, 1))), (-1, 0));
     }
 }

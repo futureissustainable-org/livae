@@ -13,7 +13,7 @@ pub mod run;
 pub mod state;
 pub mod view;
 
-pub use rng::{day_index, deal, rotation, seed, Rng};
+pub use rng::{day_index, deal, seed, Rng};
 
 /// 1234567 as "1,234,567".
 pub fn grouped(n: u64) -> String {

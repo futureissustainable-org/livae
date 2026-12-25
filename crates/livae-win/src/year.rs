@@ -1,19 +1,20 @@
-//! Mac's year board in Direct2D: Monday-first weeks, Mood/Streak, matching-day focus and a passive hover card.
+//! The year board in Direct2D: the days, their groups and their counts are the core's (`livae_core::year`), the same as
+//! on the Mac; here they are drawn, with a small glass card for the day under the pointer.
 //! These surfaces subclass the existing glass window locally, keeping the shared drawing code unchanged.
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use livae_core::journal::{self as core, DAY_COLORS, DAY_LABELS, Datelike, DaySummary, NaiveDate};
+use livae_core::journal::{self as core, DAY_COLORS, DAY_LABELS, Datelike, NaiveDate};
 use livae_core::settings::Habit;
+use livae_core::year::{alpha, cell, done, Group, Tab, Year, MONTHS, WEEKDAYS, WEEKS};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_METRICS,
     IDWriteTextLayout,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -27,7 +28,7 @@ const CELL: f32 = 12.0;
 const PITCH: f32 = 17.0;
 const GRID_X: f32 = 26.0;
 const GRID_Y: f32 = 26.0;
-const GRID_W: f32 = GRID_X + 54.0 * PITCH;
+const GRID_W: f32 = GRID_X + WEEKS as f32 * PITCH;
 const GRID_H: f32 = GRID_Y + 7.0 * PITCH;
 const BOARD_Y: f32 = PAD_Y + 28.0 + 22.0;
 const FOOT_Y: f32 = BOARD_Y + GRID_H + 18.0;
@@ -35,39 +36,17 @@ const W: f32 = 2.0 * PAD_X + GRID_W;
 const CARD_W: f32 = 300.0;
 const CARD_X: f32 = 18.0;
 const CARD_Y: f32 = 16.0;
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+/// A day without an entry, and one with no habit done.
+const DIM: f32 = 0.07;
 const BOARD: isize = 100;
 const CARD: isize = 101;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    #[default]
-    Mood,
-    Streak,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Group {
-    Rating(usize),
-    NoEntry,
-    Habits(usize),
-}
-#[derive(Default)]
-struct State {
-    year: i32,
-    today: NaiveDate,
-    days: BTreeMap<NaiveDate, DaySummary>,
-    habits: Vec<Habit>,
-    streaks: Vec<(String, u32)>,
-    hover: Option<NaiveDate>,
-    legend: Option<Group>,
-    tab: Tab,
-    stamp: Option<SystemTime>,
-}
 struct Ui {
     board: Surface,
     card: Surface,
-    state: State,
+    state: Year,
+    /// The journal file's change time when it was read.
+    stamp: Option<SystemTime>,
     scale: f32,
     x: i32,
     y: i32,
@@ -96,88 +75,34 @@ fn day_color(i: usize) -> Rgba {
     let (r, g, b) = DAY_COLORS[i];
     Rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
 }
-fn jan1(year: i32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or_default()
+fn streak_white(done: usize, total: usize) -> Rgba {
+    glass::white(alpha(done, total).map_or(DIM, |a| a as f32))
 }
-fn lead(year: i32) -> i64 {
-    jan1(year).weekday().num_days_from_monday() as i64
+/// The top left of a day's square.
+fn origin(d: NaiveDate) -> (f32, f32) {
+    let (week, weekday) = cell(d);
+    (PAD_X + GRID_X + week as f32 * PITCH, BOARD_Y + GRID_Y + weekday as f32 * PITCH)
 }
-fn cell(d: NaiveDate) -> (f32, f32) {
-    let n = d.ordinal0() as i64 + lead(d.year());
-    (PAD_X + GRID_X + (n / 7) as f32 * PITCH, BOARD_Y + GRID_Y + (n % 7) as f32 * PITCH)
-}
-fn date_at(s: &State, x: f32, y: f32) -> Option<NaiveDate> {
+fn date_at(s: &Year, x: f32, y: f32) -> Option<NaiveDate> {
     let (x, y) = (x - PAD_X - GRID_X, y - BOARD_Y - GRID_Y);
-    if x < 0.0 || y < 0.0 || x >= 54.0 * PITCH || y >= 7.0 * PITCH {
+    if x < 0.0 || y < 0.0 || x >= WEEKS as f32 * PITCH || y >= 7.0 * PITCH {
         return None;
     }
-    let n = (x / PITCH) as i64 * 7 + (y / PITCH) as i64 - lead(s.year);
-    u32::try_from(n).ok().and_then(|n| NaiveDate::from_yo_opt(s.year, n + 1))
+    s.date((x / PITCH) as usize, (y / PITCH) as usize)
 }
-fn done(day: &DaySummary, key: &str) -> bool {
-    day.habits.iter().any(|(k, v)| k == key && *v)
-}
-fn habits_done(s: &State, day: &DaySummary) -> (usize, usize) {
-    let answered: Vec<bool> = s.habits.iter().filter_map(|h| day.habits.iter().find(|(k, _)| *k == h.key).map(|(_, v)| *v)).collect();
-    (answered.iter().filter(|v| **v).count(), answered.len())
-}
-fn streak_alpha(done: usize, total: usize) -> f32 {
-    match (done, total) {
-        (0, _) | (_, 0) => 0.07,
-        (_, 1) => 1.0,
-        (d, t) => 0.35 + 0.65 * (d.min(t) - 1) as f32 / (t - 1) as f32,
-    }
-}
-fn group(s: &State, d: NaiveDate) -> Option<Group> {
-    if d > s.today {
-        return None;
-    }
-    let Some(day) = s.days.get(&d) else {
-        return Some(Group::NoEntry);
-    };
-    Some(match s.tab {
-        Tab::Mood => day.rating.filter(|r| *r < DAY_COLORS.len()).map(Group::Rating).unwrap_or(Group::NoEntry),
-        Tab::Streak => Group::Habits(habits_done(s, day).0),
-    })
-}
-fn focus(s: &State) -> Option<Group> {
-    s.legend.or_else(|| s.hover.and_then(|d| group(s, d)))
-}
-fn count(s: &State, g: Group) -> u32 {
-    jan1(s.year).iter_days().take_while(|d| d.year() == s.year && *d <= s.today).filter(|d| group(s, *d) == Some(g)).count() as u32
-}
-fn streak_at(s: &State, key: &str, mut d: NaiveDate) -> u32 {
-    let mut n = 0;
-    while s.days.get(&d).is_some_and(|day| done(day, key)) {
-        n += 1;
-        let Some(prev) = d.pred_opt() else { break };
-        d = prev;
-    }
-    n
-}
-fn groups(s: &State) -> Vec<(Group, Rgba, String)> {
-    match s.tab {
-        Tab::Mood => DAY_LABELS
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (Group::Rating(i), day_color(i), l.to_string()))
-            .chain(Some((Group::NoEntry, glass::white(0.07), "No entry".into())))
-            .collect(),
-        Tab::Streak => (0..=s.habits.len())
-            .map(|d| {
-                let n = s.habits.len();
-                let label = match (d, n) {
-                    (0, _) => "None".into(),
-                    (1, 1) => "Done".into(),
-                    (2, 2) => "Both habits".into(),
-                    (d, n) if d == n => "All habits".into(),
-                    (1, _) => "1 habit".into(),
-                    (d, _) => format!("{d} habits"),
-                };
-                (Group::Habits(d), glass::white(streak_alpha(d, n)), label)
-            })
-            .collect(),
-    }
+/// The legend's items with their colours. Streak leaves "No entry" out here: it looks the same as "None".
+fn groups(s: &Year) -> Vec<(Group, Rgba, String)> {
+    let shown = s.groups().into_iter().filter(|(g, _)| s.tab == Tab::Mood || *g != Group::NoEntry);
+    shown
+        .map(|(g, label)| {
+            let color = match g {
+                Group::Rating(i) => day_color(i),
+                Group::NoEntry => glass::white(DIM),
+                Group::Habits(d) => streak_white(d, s.habits.len()),
+            };
+            (g, color, label)
+        })
+        .collect()
 }
 struct Legend {
     x: f32,
@@ -187,14 +112,14 @@ struct Legend {
     color: Rgba,
     label: String,
 }
-fn legend(s: &State) -> Vec<Legend> {
+fn legend(s: &Year) -> Vec<Legend> {
     let (mut x, mut y) = (PAD_X, FOOT_Y);
     groups(s)
         .into_iter()
         .map(|(g, color, label)| {
-            let on = focus(s) == Some(g);
+            let on = s.focus() == Some(g);
             let label = if on {
-                let n = count(s, g);
+                let n = s.count(g);
                 format!("{label}  {n} {}", if n == 1 { "day" } else { "days" })
             } else {
                 label
@@ -211,7 +136,7 @@ fn legend(s: &State) -> Vec<Legend> {
         .collect()
 }
 /// Share the Mac footer's row while it fits; extra habits wrap instead of covering the legend.
-fn habit_layout(s: &State) -> Vec<(f32, f32, f32, &Habit, String)> {
+fn habit_layout(s: &Year) -> Vec<(f32, f32, f32, &Habit, String)> {
     let legends = legend(s);
     let last = legends.last();
     let (mut x, mut y) = last.map_or((PAD_X, FOOT_Y), |l| (l.x + l.w + 24.0, l.y));
@@ -236,7 +161,7 @@ fn habit_layout(s: &State) -> Vec<(f32, f32, f32, &Habit, String)> {
     }
     out
 }
-fn height(s: &State) -> f32 {
+fn height(s: &Year) -> f32 {
     let last_legend = legend(s).last().map_or(FOOT_Y, |l| l.y);
     let last_habit = habit_layout(s).last().map_or(FOOT_Y, |(_, y, ..)| *y);
     last_legend.max(last_habit) + 20.0 + PAD_Y
@@ -254,7 +179,7 @@ fn note_layout(note: &str) -> Option<(IDWriteTextLayout, f32)> {
         Some((layout, h))
     }
 }
-fn card_height(s: &State, d: NaiveDate) -> f32 {
+fn card_height(s: &Year, d: NaiveDate) -> f32 {
     let Some(day) = s.days.get(&d) else {
         return CARD_Y * 2.0 + 20.0;
     };
@@ -270,8 +195,8 @@ fn tabs() -> [(Tab, &'static str, f32, f32); 2] {
     let right = W - PAD_X;
     [(Tab::Mood, "Mood", right - streak_w - 4.0 - mood_w, mood_w), (Tab::Streak, "Streak", right - streak_w, streak_w)]
 }
-fn draw_board(c: &mut Canvas, s: &State) {
-    c.glass(config::get().glass.max(0.85) as f32);
+fn draw_board(c: &mut Canvas, s: &Year) {
+    c.glass(config::with(|s| s.glass).max(0.85) as f32);
     let year_w = width(&s.year.to_string(), 20.0, true) + 4.0;
     text(c, &s.year.to_string(), 20.0, true, PAD_X, PAD_Y, year_w, 28.0, TEXT);
     for (label, offset, color) in [("‹", 8.0, SECONDARY), ("›", 30.0, if s.year < s.today.year() { SECONDARY } else { TERTIARY })] {
@@ -287,31 +212,31 @@ fn draw_board(c: &mut Canvas, s: &State) {
     }
     for (i, name) in MONTHS.iter().enumerate() {
         if let Some(d) = NaiveDate::from_ymd_opt(s.year, i as u32 + 1, 1) {
-            text(c, name, 12.0, false, cell(d).0, BOARD_Y, 40.0, 20.0, TERTIARY);
+            text(c, name, 12.0, false, origin(d).0, BOARD_Y, 40.0, 20.0, TERTIARY);
         }
     }
-    for (i, letter) in LETTERS.iter().enumerate() {
+    for (i, letter) in WEEKDAYS.iter().enumerate() {
         text(c, letter, 12.0, true, PAD_X, BOARD_Y + GRID_Y + i as f32 * PITCH - 4.0, 20.0, 20.0, SECONDARY);
     }
-    let focused = focus(s);
-    for d in jan1(s.year).iter_days().take_while(|d| d.year() == s.year) {
-        let (x, y) = cell(d);
+    let focused = s.focus();
+    for d in s.dates() {
+        let (x, y) = origin(d);
         let mut color = if d > s.today {
             glass::white(0.03)
         } else if let Some(day) = s.days.get(&d) {
             match s.tab {
-                Tab::Mood => day.rating.filter(|r| *r < DAY_COLORS.len()).map(day_color).unwrap_or(glass::white(0.07)),
+                Tab::Mood => Year::rating(day).map_or(glass::white(DIM), day_color),
                 Tab::Streak => {
-                    let (done, total) = habits_done(s, day);
-                    glass::white(streak_alpha(done, total))
+                    let (done, total) = s.habits_done(day);
+                    streak_white(done, total)
                 }
             }
         } else {
-            glass::white(0.07)
+            glass::white(DIM)
         };
         if let Some(g) = focused
             && d <= s.today {
-                if group(s, d) != Some(g) {
+                if s.group(d) != Some(g) {
                     if s.tab == Tab::Mood {
                         color.3 *= 0.22;
                     } else {
@@ -340,9 +265,9 @@ fn draw_board(c: &mut Canvas, s: &State) {
         text(c, &value, 14.0, true, x + w - vw, y, vw, 20.0, if value.starts_with("0-") { TERTIARY } else { TEXT });
     }
 }
-fn draw_card(c: &mut Canvas, s: &State, day: Option<NaiveDate>) {
+fn draw_card(c: &mut Canvas, s: &Year, day: Option<NaiveDate>) {
     let Some(d) = day else { return };
-    c.glass(config::get().glass.max(0.85) as f32);
+    c.glass(config::with(|s| s.glass).max(0.85) as f32);
     let inner = CARD_W - 2.0 * CARD_X;
     text(c, &d.format("%a %d.%m.%Y").to_string(), 14.0, true, CARD_X, CARD_Y, inner, 20.0, TEXT);
     let Some(day) = s.days.get(&d) else {
@@ -350,7 +275,7 @@ fn draw_card(c: &mut Canvas, s: &State, day: Option<NaiveDate>) {
         text(c, "No entry", 14.0, false, CARD_W - CARD_X - w, CARD_Y, w, 20.0, TERTIARY);
         return;
     };
-    if let Some(r) = day.rating.filter(|r| *r < DAY_LABELS.len()) {
+    if let Some(r) = Year::rating(day) {
         let label = DAY_LABELS[r];
         let w = width(label, 12.0, true) + 20.0;
         let x = CARD_W - CARD_X - w;
@@ -371,7 +296,7 @@ fn draw_card(c: &mut Canvas, s: &State, day: Option<NaiveDate>) {
         } else {
             c.outline(CARD_X + 0.75, y + 2.75, 10.5, 10.5, 2.5, 1.5, TERTIARY, None);
         }
-        let run = if on { format!("{}-day streak", streak_at(s, &habit.key, d)) } else { String::new() };
+        let run = if on { format!("{}-day streak", s.streak_at(&habit.key, d)) } else { String::new() };
         let rw = width(&run, 13.0, false);
         text(c, &habit.label, 13.0, false, CARD_X + 19.0, y - 2.0, (inner - 19.0 - rw - 8.0).max(1.0), 20.0, if on { TEXT } else { TERTIARY });
         if on {
@@ -381,18 +306,19 @@ fn draw_card(c: &mut Canvas, s: &State, day: Option<NaiveDate>) {
     }
 }
 
-fn load(s: &mut State, year: i32) {
-    let path = journal::file();
-    s.year = year;
-    s.today = core::day(core::now());
-    s.habits = config::get().journal.habits;
-    s.days = core::year(&path, year).into_iter().map(|d| (d.date, d)).collect();
-    s.streaks = core::streaks(&path, &s.habits.iter().map(|h| &h.key).collect::<Vec<_>>(), s.today);
-    s.stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    s.hover = None;
-    s.legend = None;
+fn stamp() -> Option<SystemTime> {
+    std::fs::metadata(journal::file()).and_then(|m| m.modified()).ok()
 }
 impl Ui {
+    fn load(&mut self, year: i32) {
+        self.stamp = stamp();
+        self.state.load(&journal::file(), config::with(|s| s.journal.habits.clone()), year);
+    }
+    /// Another year, or a new opening: nothing of it is under the pointer yet.
+    fn turn_to(&mut self, year: i32) {
+        self.load(year);
+        (self.state.hover, self.state.legend) = (None, None);
+    }
     fn px(&self, dip: f32) -> i32 {
         (dip * self.scale).round() as i32
     }
@@ -412,9 +338,14 @@ impl Ui {
         };
         self.card_day = Some(d);
         let h = self.px(card_height(&self.state, d));
-        let x = glass::fit(self.x + self.px(cell(d).0 + CELL / 2.0 - CARD_W / 2.0), self.x, self.x + self.px(W - CARD_W));
-        let above = self.y - 10 - h;
-        let y = if above < self.work.top && !config::offscreen() { self.y + self.px(height(&self.state)) + 10 } else { above };
+        let x = glass::fit(self.x + self.px(origin(d).0 + CELL / 2.0 - CARD_W / 2.0), self.x, self.x + self.px(W - CARD_W));
+        let gap = self.px(10.0);
+        let above = self.y - gap - h;
+        let y = if above < self.work.top && !config::offscreen() { self.y + self.px(height(&self.state)) + gap } else { above };
+        // A window drops its picture of the screen as it hides, and the card hides whenever no day is under the pointer.
+        if !self.card.visible() {
+            self.card.backdrop = self.board.backdrop.clone();
+        }
         self.card.enter(crate::motion::Family::Bloom);
         unsafe {
             let _ = SetWindowPos(self.card.hwnd, Some(HWND_TOPMOST), x, y, self.px(CARD_W), h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -435,9 +366,8 @@ impl Ui {
         self.board.exit();
     }
     fn step(&mut self, by: i32) {
-        let year = (self.state.year + by).min(self.state.today.year());
-        if year != self.state.year && NaiveDate::from_ymd_opt(year, 1, 1).is_some() {
-            load(&mut self.state, year);
+        if let Some(year) = self.state.stepped(by) {
+            self.turn_to(year);
             self.place();
             self.paint();
         }
@@ -462,7 +392,11 @@ fn build() -> Ui {
         let style = GetWindowLongPtrW(card.hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(card.hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT.0 as isize);
     }
-    Ui { board, card, state: State::default(), scale: 1.0, x: 0, y: 0, work: RECT::default(), prev: HWND::default(), showing: false, card_day: None }
+    Ui { board, card, state: Year::default(), stamp: None, scale: 1.0, x: 0, y: 0, work: RECT::default(), prev: HWND::default(), showing: false, card_day: None }
+}
+/// The board is on screen.
+pub fn showing() -> bool {
+    with(|u| u.showing).unwrap_or(false)
 }
 pub fn show() {
     let needs_build = UI.with(|u| u.borrow().is_none());
@@ -482,7 +416,7 @@ pub fn show() {
             }
             return;
         }
-        load(&mut u.state, core::day(core::now()).year());
+        u.turn_to(core::day(core::now()).year());
         let monitor = glass::monitor_at(glass::cursor());
         u.scale = monitor.scale;
         u.work = monitor.work;
@@ -496,15 +430,15 @@ pub fn show() {
             )
         };
         let front = unsafe { GetForegroundWindow() };
-        if !app::is_ours(front) {
-            u.prev = front;
-        }
+        // Opened from the tray or over another of our windows, no app gets the keyboard back: the one from last time
+        // is not where the owner was.
+        u.prev = if app::is_ours(front) { HWND::default() } else { front };
         if !config::offscreen() {
             // Capture the board and card area together before either window is visible.
             let (x, y, h) = (u.x, (u.y - u.px(400.0)).max(monitor.full.top), u.px(height(&u.state) + 800.0));
+            // The card takes it from the board each time it comes in (`place`).
             let backdrop = glass::capture_backdrop(x, y, w, h, u.scale);
-            u.board.backdrop = backdrop.clone();
-            u.card.backdrop = backdrop;
+            u.board.backdrop = backdrop;
         }
         u.board.rest = Some(POINT { x: u.x, y: u.y });
         u.board.enter(crate::motion::Family::Bloom);
@@ -542,17 +476,17 @@ pub fn dump() -> String {
             "year {}\ntab {}\ndays {}\nentries {}\n",
             s.year,
             if s.tab == Tab::Mood { "Mood" } else { "Streak" },
-            jan1(s.year).iter_days().take_while(|d| d.year() == s.year).count(),
+            s.dates().count(),
             s.days.len()
         );
         for (g, _, label) in groups(s) {
-            let _ = writeln!(out, "count {label}: {}", count(s, g));
+            let _ = writeln!(out, "count {label}: {}", s.count(g));
         }
         if s.tab == Tab::Streak {
-            let _ = writeln!(out, "count No entry: {}", count(s, Group::NoEntry));
+            let _ = writeln!(out, "count No entry: {}", s.count(Group::NoEntry));
         }
-        if let Some(g) = focus(s) {
-            let _ = writeln!(out, "focus {g:?}: {}", count(s, g));
+        if let Some(g) = s.focus() {
+            let _ = writeln!(out, "focus {g:?}: {}", s.count(g));
         }
         for (key, run) in &s.streaks {
             let _ = writeln!(out, "streak {key}: {run}");
@@ -568,7 +502,7 @@ pub fn dump() -> String {
                         "habit {}: {} ({}-day streak)",
                         habit.label,
                         if on { "Yes" } else { "No" },
-                        if on { streak_at(s, &habit.key, d) } else { 0 }
+                        if on { s.streak_at(&habit.key, d) } else { 0 }
                     );
                 }
             } else {
@@ -661,17 +595,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         }
         WM_TIMER if !card && wp.0 == 1 => {
             with(|u| {
-                let path = journal::file();
-                let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-                if u.state.stamp != stamp || u.state.today != core::day(core::now()) || u.state.habits != config::get().journal.habits {
-                    let (hover, legend, year) = (u.state.hover, u.state.legend, u.state.year);
-                    load(&mut u.state, year);
-                    u.state.hover = hover;
-                    u.state.legend = legend;
+                if u.stamp != stamp() || u.state.today != core::day(core::now()) || config::with(|s| u.state.habits != s.journal.habits) {
+                    u.load(u.state.year);
                     u.place();
                     u.paint();
-                } else {
-                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
             });
             return LRESULT(0);
@@ -691,29 +618,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn year_counts_future_missing_and_new_habits_like_the_mac() {
-        let d = |m, d| NaiveDate::from_ymd_opt(2024, m, d).unwrap();
-        let mut s = State {
-            year: 2024,
-            today: d(3, 1),
-            habits: vec![Habit { key: "Read".into(), label: "Read".into() }, Habit { key: "Added later".into(), label: "Added later".into() }],
-            ..Default::default()
-        };
-        for date in [d(2, 28), d(2, 29)] {
-            s.days.insert(date, DaySummary { date, rating: Some(4), habits: vec![("Read".into(), true)], note: "Leap year".into() });
-        }
-        assert_eq!(count(&s, Group::Rating(4)), 2);
-        assert_eq!(count(&s, Group::NoEntry), 59);
-        assert_eq!(group(&s, d(3, 2)), None);
-        assert_eq!(streak_at(&s, "Read", d(2, 29)), 2);
-        s.tab = Tab::Streak;
-        assert_eq!(count(&s, Group::Habits(1)), 2);
-        assert_eq!(habits_done(&s, &s.days[&d(2, 29)]), (1, 1));
-        assert_eq!(streak_alpha(1, 1), 1.0);
-        for date in jan1(2024).iter_days().take_while(|d| d.year() == 2024) {
-            let (x, y) = cell(date);
+    fn the_pointer_finds_the_day_under_it() {
+        let s = Year { year: 2024, ..Default::default() };
+        for date in s.dates() {
+            let (x, y) = origin(date);
             assert_eq!(date_at(&s, x + 6.0, y + 6.0), Some(date));
         }
-        assert_eq!(date_at(&s, PAD_X + GRID_X, BOARD_Y + GRID_Y), Some(d(1, 1)));
+        // 2024 starts on a Monday: its first square is the grid's first, and nothing is left of it or above it.
+        assert_eq!(date_at(&s, PAD_X + GRID_X, BOARD_Y + GRID_Y), NaiveDate::from_ymd_opt(2024, 1, 1));
+        assert_eq!((date_at(&s, PAD_X + GRID_X - 1.0, BOARD_Y + GRID_Y), date_at(&s, PAD_X + GRID_X, BOARD_Y + GRID_Y - 1.0)), (None, None));
     }
 }

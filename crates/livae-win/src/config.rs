@@ -1,12 +1,14 @@
 //! Command-line flags, the data folder (`%APPDATA%\Livae`, or `LIVAE_DATA` for a `--test` copy) and the settings
-//! file, read again whenever it changes on disk so an edit applies within seconds, without a restart.
+//! file, read again when it changes on disk: an edit applies within half a minute, without a restart.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
+use livae_core::gate::Gate;
 use livae_core::settings::{self, Settings};
+use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Shell::{FOLDERID_Profile, FOLDERID_RoamingAppData};
 
 fn args() -> &'static [String] {
@@ -63,7 +65,7 @@ pub fn settings_path() -> PathBuf {
     data_dir().join("settings.toml")
 }
 
-pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it within a few seconds.\n\
+pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it within half a minute.\n\
 # Shortcuts: Alt+Space, Win+Shift+V, Ctrl+Alt+K ... Hyper+Space works too (Hyper = Ctrl+Alt+Shift, e.g. Caps Lock remapped with AutoHotkey).\n\
 # glass: 0 clear to 1 dark. paste: paste the chosen clipboard item into the app in front.\n\
 # file_search: extra folders to search besides Desktop, Documents and Downloads (\"~\" is your user folder).\n\
@@ -95,19 +97,19 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 
 struct Current {
     settings: Settings,
+    /// The file's change time when it was read; None when it could not be, so the next check reads it again.
     stamp: Option<SystemTime>,
-    gate: Gate,
-    gate_text: String,
     windows: Windows,
-    windows_text: String,
+    /// The `[gate]` and `[windows]` tables as written: Livae never changes them, so a save puts them back as they are.
+    tables: String,
 }
 
-/// Settings only the PC has, in their own `[windows]` table: the shared settings never read it, and saving keeps it
-/// as written (like the gate).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Windows {
+/// Settings only the PC has, in their own `[windows]` table, which the shared settings leave unread.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct Windows {
     /// Liquid Glass on the panels (src/liquid.rs); false: the frosted glass.
-    pub liquid_glass: bool,
+    liquid_glass: bool,
 }
 
 impl Default for Windows {
@@ -116,45 +118,21 @@ impl Default for Windows {
     }
 }
 
-impl Windows {
-    fn toml(&self) -> String {
-        format!("[windows]\nliquid_glass = {}\n", self.liquid_glass)
-    }
+/// The two tables this program keeps beside the shared settings.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Tables {
+    gate: Gate,
+    windows: Windows,
 }
 
-/// The `[windows]` table of a settings file and its text as written.
-fn windows_table(text: &str) -> (Windows, String) {
-    let (mut windows, mut raw, mut table) = (Windows::default(), String::new(), String::new());
-    for statement in statements(text.trim_start_matches('\u{feff}')) {
-        let t = statement.trim();
-        if t.starts_with('[') {
-            let header = t.split('#').next().unwrap_or_default();
-            table = header.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect();
-        }
-        if table != "[windows]" {
-            continue;
-        }
-        raw.push_str(statement);
-        if let Some((key, value)) = t.split_once('=')
-            && key.trim().trim_matches(['"', '\'']) == "liquid_glass"
-        {
-            match value.split('#').next().unwrap_or_default().trim() {
-                "true" => windows.liquid_glass = true,
-                "false" => windows.liquid_glass = false,
-                _ => {}
-            }
-        }
-    }
-    (windows, raw)
+thread_local! {
+    static CURRENT: RefCell<Current> = RefCell::new(read());
 }
 
 /// Liquid Glass is on (`[windows] liquid_glass`, on unless set to false).
 pub fn liquid_glass() -> bool {
-    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(read).windows.liquid_glass)
-}
-
-thread_local! {
-    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+    CURRENT.with_borrow(|c| c.windows.liquid_glass)
 }
 
 fn stamp() -> Option<SystemTime> {
@@ -162,10 +140,14 @@ fn stamp() -> Option<SystemTime> {
 }
 
 fn read() -> Current {
-    let text = std::fs::read_to_string(settings_path()).unwrap_or_default();
-    let (settings, gate, gate_text) = parse(&text).unwrap_or_default();
-    let (windows, windows_text) = windows_table(&text);
-    Current { settings, gate, gate_text, windows, windows_text, stamp: stamp() }
+    let now = stamp();
+    let text = std::fs::read_to_string(settings_path());
+    // A file that cannot be read this moment (another program holds it) has no stamp: `reload` tries it again before
+    // anything is saved, or the next change would save the defaults over it.
+    let stamp = now.filter(|_| text.is_ok());
+    let text = text.unwrap_or_default();
+    let (settings, windows, tables) = parse(&text).unwrap_or_else(|| salvage(&text, ""));
+    Current { settings, stamp, windows, tables }
 }
 
 /// The settings file is there and does not parse, so Livae runs on the settings from before, or the defaults: the
@@ -184,12 +166,17 @@ pub fn broken() -> bool {
 /// First start: write the defaults so there is a file to edit.
 pub fn ensure_file() {
     if !test_mode() && !settings_path().exists() {
-        let _ = save(&Settings::default(), &Gate::default().toml(), &Windows::default().toml());
+        let _ = save(&Settings::default(), &toml::to_string(&Tables::default()).unwrap_or_default());
     }
 }
 
+/// Look at the settings without copying them. `f` may read settings too, but not change them.
+pub fn with<R>(f: impl FnOnce(&Settings) -> R) -> R {
+    CURRENT.with_borrow(|c| f(&c.settings))
+}
+
 pub fn get() -> Settings {
-    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(read).settings.clone())
+    with(Settings::clone)
 }
 
 /// Change the settings and save them (a `--test` copy keeps the change in memory only).
@@ -202,25 +189,22 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> (Settings, Settings) {
     }
     let mut s = get();
     f(&mut s);
-    if !test_mode() {
-        let (gate_text, windows_text) = CURRENT.with(|c| c.borrow().as_ref().map(|c| (c.gate_text.clone(), c.windows_text.clone()))).unwrap_or_default();
-        let _ = save(&s, &gate_text, &windows_text);
+    // A file that is there and still could not be read is not written over: nobody knows what it holds. The next check
+    // reads it, and what it says counts.
+    let now = stamp();
+    let unread = now.is_some() && CURRENT.with_borrow(|c| c.stamp) != now;
+    if !test_mode() && !unread {
+        let _ = save(&s, &CURRENT.with_borrow(|c| c.tables.clone()));
+        CURRENT.with_borrow_mut(|c| c.stamp = stamp());
     }
-    CURRENT.with(|c| {
-        let mut c = c.borrow_mut();
-        let cur = c.get_or_insert_with(read);
-        cur.settings = s.clone();
-        cur.stamp = stamp();
-    });
+    CURRENT.with_borrow_mut(|c| c.settings = s.clone());
     (before, s)
 }
 
 /// Read the file again if it changed on disk. Returns (before, after) when the settings differ.
 pub fn reload() -> Option<(Settings, Settings)> {
     let now = stamp();
-    CURRENT.with(|c| {
-        let mut c = c.borrow_mut();
-        let cur = c.get_or_insert_with(read);
+    CURRENT.with_borrow_mut(|cur| {
         if cur.stamp == now {
             return None;
         }
@@ -228,14 +212,12 @@ pub fn reload() -> Option<(Settings, Settings)> {
         // settings in use and is read again at the next check: the defaults here would be saved by the next change.
         let Ok(text) = std::fs::read_to_string(settings_path()) else { return None };
         cur.stamp = now;
+        let read = parse(&text);
+        let whole = read.is_some();
+        let (fresh, windows, tables) = read.unwrap_or_else(|| salvage(&text, &cur.tables));
+        (cur.windows, cur.tables) = (windows, tables);
         // A half-edited file that does not parse keeps the settings in use; the next good save applies.
-        let (fresh, gate, gate_text) = parse(&text)?;
-        let (windows, windows_text) = windows_table(&text);
-        cur.gate = gate;
-        cur.gate_text = gate_text;
-        cur.windows = windows;
-        cur.windows_text = windows_text;
-        if fresh == cur.settings {
+        if !whole || fresh == cur.settings {
             return None;
         }
         Some((std::mem::replace(&mut cur.settings, fresh.clone()), fresh))
@@ -261,89 +243,60 @@ pub fn search_roots(s: &Settings) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Gate stays local until the shared settings own it; Cargo and core are outside this port's scope.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GateSite {
-    pub id: String,
-    pub label: String,
-    pub domains: Vec<String>,
-    pub seconds: u32,
-    pub step: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Gate {
-    pub pass_minutes: u32,
-    pub sites: Vec<GateSite>,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        let site = |id: &str, label: &str, domains: &[&str], seconds, step| GateSite {
-            id: id.into(),
-            label: label.into(),
-            domains: domains.iter().map(|d| d.to_string()).collect(),
-            seconds,
-            step,
-        };
-        Self {
-            pass_minutes: 15,
-            sites: vec![
-                site("x", "X", &["twitter.com", "x.com"], 20, 5),
-                site("reddit", "Reddit", &["reddit.com"], 20, 5),
-                site("youtube", "YouTube", &["youtube.com"], 5, 0),
-                site("instagram", "Instagram", &["instagram.com"], 5, 0),
-            ],
-        }
-    }
-}
-
-impl Gate {
-    fn toml(&self) -> String {
-        let mut text = format!("[gate]\npass_minutes = {}\n", self.pass_minutes);
-        for s in &self.sites {
-            // JSON basic strings are also TOML basic strings for these built-in values.
-            let domains = s.domains.iter().map(|d| crate::gate::quote(d)).collect::<Vec<_>>().join(", ");
-            text.push_str(&format!(
-                "\n[[gate.sites]]\nid = {}\nlabel = {}\ndomains = [{domains}]\nseconds = {}\nstep = {}\n",
-                crate::gate::quote(&s.id),
-                crate::gate::quote(&s.label),
-                s.seconds,
-                s.step
-            ));
-        }
-        text
-    }
-}
-
-pub fn gate() -> Gate {
-    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(read).gate.clone())
-}
-
-/// Keep Gate intact when an existing journal control saves shared settings. Stage the shared serializer's
-/// output before replacing the real file, so a failed write cannot discard Gate.
-fn save(s: &Settings, gate: &str, windows: &str) -> std::io::Result<()> {
+/// Save the shared settings, then the two tables as they were written.
+fn save(s: &Settings, tables: &str) -> std::io::Result<()> {
     let path = settings_path();
-    let stage = path.with_extension("toml.livae-stage");
-    let result = (|| {
-        settings::save(&stage, s, HEADER)?;
-        let mut text = std::fs::read_to_string(&stage)?;
-        text.push('\n');
-        text.push_str(gate);
-        if !windows.is_empty() {
-            text.push('\n');
-            text.push_str(windows);
-        }
-        // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
-        settings::keep_aside(&path, |t| parse(t).is_some());
-        livae_core::write_atomic(&path, text.as_bytes())
-    })();
-    let _ = std::fs::remove_file(stage);
-    result
+    let body = toml::to_string_pretty(s).map_err(std::io::Error::other)?;
+    // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
+    settings::keep_aside(&path, |t| parse(t).is_some());
+    livae_core::write_atomic(&path, format!("{HEADER}{body}\n{tables}").as_bytes())
 }
 
-/// Complete TOML statements, retaining multiline strings, arrays and comments. The core parser validates
-/// syntax; this scanner only identifies the Gate tables and assignments for projection onto shared types.
+/// A settings file: the shared settings, the PC's own, and the text of the two tables a save must keep. None when any
+/// of it does not parse; a `[windows]` value of another kind only counts as unset.
+fn parse(text: &str) -> Option<(Settings, Windows, String)> {
+    livae_core::gate::parse(text)?;
+    let windows = toml::from_str::<Tables>(text.trim_start_matches('\u{feff}')).map(|t| t.windows).unwrap_or_default();
+    Some((settings::parse(text)?, windows, own_tables(text, &[GATE, WINDOWS].concat())))
+}
+
+/// What a file with an error in it still gives: each of the two tables that reads on its own, else the one from
+/// `before`. A save must not lose either.
+fn salvage(text: &str, before: &str) -> (Settings, Windows, String) {
+    let mut kept = String::new();
+    for table in [GATE, WINDOWS] {
+        let fresh = Some(own_tables(text, table)).filter(|t| !t.is_empty() && parse(t).is_some());
+        kept.push_str(&fresh.unwrap_or_else(|| own_tables(before, table)));
+        if !kept.is_empty() && !kept.ends_with('\n') {
+            kept.push('\n');
+        }
+    }
+    parse(&kept).unwrap_or_default()
+}
+
+/// The headers of the two tables, without spaces and quotes.
+const GATE: &[&str] = &["[gate]", "[[gate.sites]]"];
+const WINDOWS: &[&str] = &["[windows]"];
+
+/// The tables under `headers` as they were written in a settings file, comments and blank lines included.
+fn own_tables(text: &str, headers: &[&str]) -> String {
+    let (mut kept, mut ours) = (String::new(), false);
+    for statement in statements(text.trim_start_matches('\u{feff}')) {
+        let t = statement.trim_start();
+        if t.starts_with('[') {
+            let header = t.split('#').next().unwrap_or_default();
+            let header: String = header.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
+            ours = headers.contains(&header.as_str());
+        }
+        if ours {
+            kept.push_str(statement);
+        }
+    }
+    kept
+}
+
+/// Complete TOML statements, each with its comments and line breaks: a value may run over several lines. This only finds
+/// where each one ends. In a text that does not parse, a quote left open ends with its line, as TOML has it.
 fn statements(text: &str) -> Vec<&str> {
     let b = text.as_bytes();
     let (mut start, mut i, mut depth) = (0, 0, 0i32);
@@ -360,7 +313,9 @@ fn statements(text: &str) -> Vec<&str> {
                 i += 2;
                 continue;
             }
-            if c == quote {
+            if c == b'\n' && !triple {
+                quote = 0;
+            } else if c == quote {
                 if triple {
                     if b.get(i..i + 3) == Some(&[quote; 3]) {
                         quote = 0;
@@ -383,7 +338,7 @@ fn statements(text: &str) -> Vec<&str> {
                     }
                 }
                 b'[' | b'{' => depth += 1,
-                b']' | b'}' => depth -= 1,
+                b']' | b'}' => depth = (depth - 1).max(0),
                 _ => {}
             }
         }
@@ -399,95 +354,12 @@ fn statements(text: &str) -> Vec<&str> {
     out
 }
 
-fn parse(text: &str) -> Option<(Settings, Gate, String)> {
-    let settings = settings::parse(text)?;
-    let mut gate = Gate::default();
-    let mut raw = String::new();
-    let (mut table, mut site) = (String::new(), Vec::new());
-    let mut sites: Vec<Vec<&str>> = Vec::new();
-    let mut pass = None;
-    let mut saw_site = false;
-    for statement in statements(text.trim_start_matches('\u{feff}')) {
-        let t = statement.trim();
-        if t.starts_with('[') {
-            let header = t.split('#').next()?.trim();
-            table = header.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect();
-            if table == "[[gate.sites]]" {
-                if saw_site {
-                    sites.push(std::mem::take(&mut site));
-                }
-                saw_site = true;
-            }
-        }
-        if table == "[gate]" || table == "[[gate.sites]]" {
-            raw.push_str(statement);
-            if table == "[gate]" {
-                if let Some((key, value)) = t.split_once('=')
-                    && key.trim().trim_matches(['"', '\'']) == "pass_minutes" {
-                        pass = Some(u32::try_from(settings::parse(&format!("history = {value}"))?.history).ok()?);
-                    }
-            } else if !t.starts_with('[') {
-                site.push(statement);
-            }
-        }
+/// A test copy records actions instead of running them.
+pub fn log_action(text: &str) {
+    use std::io::Write;
+    if test_mode() && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("actions.log")) {
+        let _ = writeln!(file, "{text}");
     }
-    if saw_site {
-        sites.push(site);
-    }
-    if let Some(n) = pass {
-        gate.pass_minutes = n;
-    }
-    if !sites.is_empty() {
-        let mut parsed = Vec::new();
-        for fields in sites {
-            let mut projected = String::new();
-            let mut step = None;
-            let (mut id, mut label, mut domains, mut seconds) = (false, false, false, false);
-            for field in fields {
-                let Some((key, value)) = field.trim().split_once('=') else {
-                    continue;
-                };
-                let key = key.trim().trim_matches(['"', '\'']);
-                let to = match key {
-                    "id" => {
-                        id = true;
-                        "launcher"
-                    }
-                    "label" => {
-                        label = true;
-                        "clipboard"
-                    }
-                    "domains" => {
-                        domains = true;
-                        "file_search"
-                    }
-                    "seconds" => {
-                        seconds = true;
-                        "history"
-                    }
-                    "step" => {
-                        step = Some(u32::try_from(settings::parse(&format!("history = {value}"))?.history).ok()?);
-                        continue;
-                    }
-                    _ => continue,
-                };
-                projected.push_str(&format!("{to} = {value}\n"));
-            }
-            if !(id && label && domains && seconds) {
-                return None;
-            }
-            let s = settings::parse(&projected)?;
-            parsed.push(GateSite { id: s.launcher, label: s.clipboard, domains: s.file_search, seconds: u32::try_from(s.history).ok()?, step: step? });
-        }
-        gate.sites = parsed;
-    } else if raw.lines().any(|l| l.trim().starts_with("sites")) {
-        // The Mac serializes an explicitly empty list as sites = [].
-        let projected = raw.replace("[gate]", "").replace("sites", "file_search");
-        if settings::parse(&projected)?.file_search.is_empty() {
-            gate.sites.clear();
-        }
-    }
-    Some((settings, gate, raw))
 }
 
 #[cfg(test)]
@@ -495,49 +367,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_gate_tables_preserve_custom_sites_and_multiline_values() {
-        let text = "\u{feff}glass = 0.7\n[gate]\npass_minutes = 27\n\n[[gate.sites]]\nid = 'reading'\nlabel = '''Read\n[not.a.table]\nmore'''\ndomains = [\n 'example.com', # comment\n 'example.org',\n]\nseconds = 31\nstep = 7\n\n[journal]\nenabled = false\n";
-        let (settings, gate, raw) = parse(text).unwrap();
-        assert_eq!(settings.glass, 0.7);
-        assert_eq!(gate.pass_minutes, 27);
-        assert_eq!(gate.sites.len(), 1);
-        assert_eq!(
-            gate.sites[0],
-            GateSite {
-                id: "reading".into(),
-                label: "Read\n[not.a.table]\nmore".into(),
-                domains: vec!["example.com".into(), "example.org".into()],
-                seconds: 31,
-                step: 7,
-            }
-        );
-        assert_eq!(parse(&raw).unwrap().1, gate);
-        assert!(!raw.contains("[journal]"));
-        assert!(parse("[gate]\npass_minutes = -1\n").is_none());
-        assert!(parse("[gate]\npass_minutes = 4294967296\n").is_none());
-        assert!(parse("[[gate.sites]]\nid = 'missing-fields'\n").is_none());
-        assert!(parse("[[gate.sites]]\n").is_none());
-        assert!(parse("[gate]\nsites = []\n").unwrap().1.sites.is_empty());
-        let defaults = Gate::default();
-        assert_eq!(parse(&defaults.toml()).unwrap().1, defaults);
+    fn the_gate_and_windows_tables_are_kept_as_written() {
+        let gate = "[ gate ] # for Zen\npass_minutes = 27\n\n[[gate.sites]]\nid = 'reading'\nlabel = '''Read\n[not.a.table]\nmore'''\ndomains = [\n 'example.com', # comment\n 'example.org',\n]\nseconds = 31\nstep = 7\n\n";
+        let windows = "[windows]\nliquid_glass = false # frosted\n";
+        let text = format!("\u{feff}glass = 0.7\n{gate}[journal]\nenabled = true\n\n{windows}");
+        let (settings, own, tables) = parse(&text).unwrap();
+        assert!(settings.glass == 0.7 && settings.journal.enabled && !own.liquid_glass);
+        assert_eq!(tables, format!("{gate}{windows}"));
+        assert_eq!(livae_core::gate::parse(&tables), livae_core::gate::parse(&text));
+        // What a save writes reads back the same, however often it is saved.
+        let saved = format!("{HEADER}{}\n{tables}", toml::to_string_pretty(&settings).unwrap());
+        assert_eq!(parse(&saved).unwrap(), (settings, own, tables));
     }
 
     #[test]
-    fn windows_table_is_read_and_kept_as_written() {
-        let text = "glass = 0.7\n[windows]\nliquid_glass = false # frosted\n\n[journal]\nenabled = true\n";
-        let (w, raw) = windows_table(text);
-        assert!(!w.liquid_glass);
-        assert!(raw.contains("liquid_glass = false # frosted") && !raw.contains("[journal]"));
-        assert_eq!(windows_table(&raw).0, w, "saving appends the table as written");
-        assert!(windows_table("glass = 0.7\n").0.liquid_glass, "on when the table is missing");
-        assert_eq!(windows_table(&Windows::default().toml()).0, Windows::default());
+    fn defaults_and_errors() {
+        let first = toml::to_string(&Tables::default()).unwrap();
+        assert!(first.contains("domains = [\"twitter.com\", \"x.com\"]") && first.contains("[windows]\nliquid_glass = true"), "{first}");
+        assert_eq!(parse(&first).unwrap(), (Settings::default(), Windows::default(), first.clone()));
+        assert!(parse("glass = 0.7\n").is_some_and(|(_, w, t)| w.liquid_glass && t.is_empty()));
+        // A gate that does not parse is an error in the file; an odd `[windows]` value is only not set.
+        for bad in ["[gate]\npass_minutes = -1\n", "[gate]\npass_minutes = 4294967296\n", "[[gate.sites]]\nid = 'missing-fields'\n", "[[gate.sites]]\n"] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        assert!(parse("[windows]\nliquid_glass = 'no'\n").is_some_and(|(_, w, _)| w.liquid_glass));
     }
-}
 
-/// A test copy records actions instead of running them.
-pub fn log_action(text: &str) {
-    use std::io::Write;
-    if test_mode() && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("actions.log")) {
-        let _ = writeln!(file, "{text}");
+    #[test]
+    fn an_error_in_the_file_costs_neither_table() {
+        let gate = "[gate]\npass_minutes = 27\n";
+        let windows = "[windows]\nliquid_glass = false # frosted\n";
+        // A typo elsewhere, an open quote and a stray bracket among them, leaves both as written.
+        for typo in ["glass = dark\n", "glass = dark's\n", "glass = 0.7]\n"] {
+            let text = format!("{typo}{gate}\n{windows}");
+            assert!(parse(&text).is_none(), "{typo}");
+            let (settings, own, tables) = salvage(&text, "");
+            assert_eq!((settings, own.liquid_glass, tables), (Settings::default(), false, format!("{gate}\n{windows}")), "{typo}");
+        }
+        // An error in one table takes the other's text from the file, and its own from before.
+        let text = format!("[gate]\npass_minutes = -1\n{windows}");
+        assert_eq!(salvage(&text, "").2, windows);
+        assert_eq!(salvage(&text, gate).2, format!("{gate}{windows}"));
+        // The last line of a file may have no line break.
+        assert_eq!(salvage(&format!("glass = dark\n{windows}[gate]\npass_minutes = 27"), "").2, format!("{gate}{windows}"));
     }
 }

@@ -327,7 +327,7 @@ impl Ui {
             focus: self.focus.get().filter(|_| self.stage.canvas.focused()),
             lines: self.lines(),
             motion: self.motion.get(),
-            ..Face::of(&self.draft.borrow(), &habits(), self.note.string().to_string(), core::day(core::now()))
+            ..Face::of(&self.draft.borrow(), &habits(), self.note.string().to_string(), self.draft.borrow().date)
         }
     }
 
@@ -881,6 +881,17 @@ pub fn showing() -> bool {
     with_ui(|u| u.showing.get()).unwrap_or(false)
 }
 
+/// A note that was put away unfinished (snoozed, or closed before the hour) has something in it. Until Save it is kept
+/// only here, so a restart would lose it. Today's saved entry, opened again, is safe in the file.
+pub fn drafting() -> bool {
+    with_ui(|u| {
+        let d = u.draft.borrow();
+        let written = d.day.is_some() || d.answers.iter().any(|(_, v)| v.is_some()) || u.note.string().length() > 0;
+        written && u.mode.get() != Mode::Edit && d.date == core::day(core::now())
+    })
+    .unwrap_or(false)
+}
+
 /// Dynamic one-shot check timer: 0 wakeups/hr when disabled; sleeps directly to `at`, snooze end, or 04:00.
 pub fn reschedule() {
     TIMER.with(|t| {
@@ -1035,8 +1046,8 @@ fn game_over() {
 /// entry is complete; a press then only beeps.
 fn save() {
     let keys = keys(&habits());
-    let entry = with_ui(|u| (u.showing.get() && !u.saving.get() && !u.in_game()).then(|| u.entry())).flatten();
-    let Some(entry) = entry else { return };
+    let entry = with_ui(|u| (u.showing.get() && !u.saving.get() && !u.in_game()).then(|| (u.entry(), u.draft.borrow().date))).flatten();
+    let Some((entry, date)) = entry else { return };
     if !entry.is_complete(&keys) {
         NSBeep();
         return;
@@ -1051,7 +1062,7 @@ fn save() {
         u.changed();
     });
     std::thread::spawn(move || {
-        let result = core::save(&path, &entry, snoozes, now).map_err(|e| format!("{}: {e}", path.display()));
+        let result = core::save(&path, &entry, snoozes, date, now).map_err(|e| format!("{}: {e}", path.display()));
         dispatch2::DispatchQueue::main().exec_async(move || saved(result));
     });
 }

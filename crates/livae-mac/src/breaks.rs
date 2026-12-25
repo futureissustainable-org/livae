@@ -73,6 +73,8 @@ struct State {
     screens: Vec<Screen>,
     /// Redraws the time line (4–60 fps depending on mode) while a break is on screen.
     progress: Option<Retained<NSTimer>>,
+    /// The break's fade-in, stopped when the break ends before it does (the two fades would fight over the windows).
+    fade_in: Option<Retained<NSTimer>>,
     /// Active camera tracking session, present ONLY while a look-away break is on screen.
     camera: Option<crate::camera::Session>,
     /// When a look-away break has been continuously paused (for the 45 s "Switch to timed" escape).
@@ -218,11 +220,6 @@ define_class!(
             hide_notice();
         }
 
-        #[unsafe(method(skip:))]
-        fn skip(&self, _s: Option<&AnyObject>) {
-            act(|s, _, _, local| s.skip(local));
-        }
-
         #[unsafe(method(postpone:))]
         fn postpone(&self, _s: Option<&AnyObject>) {
             act(|s, r, _, _| s.postpone(r));
@@ -238,20 +235,8 @@ define_class!(
                 if let Some(mut cam) = st.camera.take() {
                     cam.stop();
                 }
-                for sc in &st.screens {
-                    if let Some(vis) = &sc.visual {
-                        vis.clear_visual();
-                        vis.render_frame();
-                        vis.setHidden(true);
-                    }
-                    if let Some(tl) = &sc.tele_left {
-                        tl.setHidden(true);
-                    }
-                    if let Some(tr) = &sc.tele_right {
-                        tr.setHidden(true);
-                    }
-                }
                 let action = st.scheduler.force_timed(now);
+                // A timed break shows no face and no telemetry.
                 if let Some(b) = st.scheduler.running() {
                     refresh_look_away_ui(st, b, now);
                 }
@@ -347,6 +332,7 @@ pub fn install(mtm: MainThreadMarker) {
             expected_s: 1.0,
             screens: Vec::new(),
             progress: None,
+            fade_in: None,
             camera: None,
             paused_since: None,
             _target: target,
@@ -464,9 +450,8 @@ fn tick() {
         let Ok(mut slot) = cell.try_borrow_mut() else { return None };
         let st = slot.as_mut()?;
         let test = crate::app::test_mode();
-        let away = AWAY.with(|a| a.get());
-        let is_away = !test && (away.locked || away.asleep || away.displays_off);
-        if r.enabled && !is_away {
+        let away = !test && is_away();
+        if r.enabled && !away {
             st.stretchly = stretchly_running();
         }
         let (now, local) = breaks::clock();
@@ -474,7 +459,7 @@ fn tick() {
             now,
             local,
             idle: if test { 0.0 } else { idle_seconds() },
-            away: is_away,
+            away,
             focus: !test && (FOCUS.load(Ordering::SeqCst) || crate::sleep::showing()),
             other_app: st.stretchly && !test,
         };
@@ -666,36 +651,32 @@ fn apply(action: Action) {
     crate::app::refresh_mark();
 }
 
-pub fn pause_for(minutes: u32) {
-    act(|s, _, _, local| s.pause_for(local, minutes));
+/// `act` from the menu: a warning on screen goes, and the timer and the mark follow at once.
+fn act_from_menu(f: impl FnOnce(&mut Scheduler, NaiveDateTime) -> Action) {
+    act(|s, _, _, local| f(s, local));
     hide_notice();
     reschedule();
     crate::app::refresh_mark();
+}
+
+pub fn pause_for(minutes: u32) {
+    act_from_menu(|s, local| s.pause_for(local, minutes));
 }
 
 pub fn pause_until_morning() {
-    act(|s, _, _, local| s.pause_until_morning(local));
-    hide_notice();
-    reschedule();
-    crate::app::refresh_mark();
+    act_from_menu(|s, local| s.pause_until_morning(local));
 }
 
 pub fn resume() {
-    act(|s, _, _, _| {
+    act_from_menu(|s, _| {
         s.resume();
         Action::None
     });
-    hide_notice();
-    reschedule();
-    crate::app::refresh_mark();
 }
 
 /// Ends a break that may be skipped; otherwise the next break comes a full interval from now.
 pub fn skip_to_next_break() {
-    act(|s, _, _, local| s.skip_to_next(local));
-    hide_notice();
-    reschedule();
-    crate::app::refresh_mark();
+    act_from_menu(|s, local| s.skip_to_next(local));
 }
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
@@ -704,7 +685,6 @@ pub fn start_now() {
     reschedule();
 }
 
-/// `--break mini|long`: a break at once, of that kind.
 /// `--notice [long]` in a test copy: the warning counting down from 10 s, without the break after it.
 pub fn show_test_notice(long: bool) {
     for i in 0..10u32 {
@@ -712,6 +692,7 @@ pub fn show_test_notice(long: bool) {
     }
 }
 
+/// `--break mini|long`: a break at once, of that kind.
 pub fn show_test_break(long: bool) {
     act(|s, r, now, _| s.start_now(r, now, Some(long)));
 }
@@ -751,19 +732,8 @@ const PILL_INSET: f64 = 8.0;
 
 fn build_notice(mtm: MainThreadMarker) -> Option<Notice> {
     let target = STATE.with(|c| c.borrow().as_ref().map(|st| st._target.clone()))?;
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, NOTICE_H)),
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let panel = ui::capsule_panel(mtm, NSSize::new(320.0, NOTICE_H), NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
     panel.setHasShadow(true);
-    panel.setLevel(objc2_app_kit::NSStatusWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
-    unsafe { panel.setReleasedWhenClosed(false) };
     // Opaque true black (no desktop showing through) inside a barely-there hairline; the Aura does the lighting.
     let surface = ui::band(mtm, NOTICE_H / 2.0);
     surface.setFillColor(&ui::rgb(INK));
@@ -918,34 +888,29 @@ thread_local! {
     static CHIMED: Cell<f64> = const { Cell::new(0.0) };
 }
 
-/// The break chime (macOS "Glass"): with the warning, or with a break that comes without one. Never from a test copy.
-fn chime() {
-    if !config::get().breaks.sound {
-        return;
+/// macOS's "Glass", never from a test copy. False when the sound is off in the settings.
+fn play(what: &str) -> bool {
+    if !config::with(|s| s.breaks.sound) {
+        return false;
     }
     if crate::app::offscreen() {
-        eprintln!("livae: break chime (silent in a test copy)");
-        CHIMED.with(|c| c.set(unix_now()));
-        return;
-    }
-    CHIMED.with(|c| c.set(unix_now()));
-    if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
+        eprintln!("livae: {what} (silent in a test copy)");
+    } else if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
         sound.play();
+    }
+    true
+}
+
+/// The break chime: with the warning, or with a break that comes without one.
+fn chime() {
+    if play("break chime") {
+        CHIMED.with(|c| c.set(breaks::clock().0));
     }
 }
 
 /// Gentle chime when a look-away break completes so the user knows they can look back.
 fn done_chime() {
-    if !config::get().breaks.sound {
-        return;
-    }
-    if crate::app::offscreen() {
-        eprintln!("livae: look-away break done chime (silent in a test copy)");
-        return;
-    }
-    if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
-        sound.play();
-    }
+    play("look-away break done chime");
 }
 
 /// The countdown second `seconds` before a break: the capsule appears (popping in the first time) and counts down;
@@ -1018,8 +983,8 @@ fn hide_notice() {
     });
 }
 
-/// The quotes in `quotes.md` (the built-in 13 when the file is missing or empty). Livae for Zen gets the same list.
-pub fn quotes() -> Vec<Quote> {
+/// The quotes in `quotes.md` (the built-in ones when the file is missing or empty). Livae for Zen gets the same list.
+fn quotes() -> Vec<Quote> {
     breaks::load_quotes(&quotes_file())
 }
 
@@ -1041,10 +1006,6 @@ fn styled(text: &str, font: &NSFont, color: [u8; 3], leading: f64) -> Retained<N
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
     let attrs = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &[font as &AnyObject, &*color as &AnyObject, &*para]);
     unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(text), Some(&attrs)) }
-}
-
-fn unix_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 /// A text-only control (Skip, Postpone), quiet so it never competes with the quote.
@@ -1135,8 +1096,8 @@ fn build(
         .chain([delay.clone()])
         .collect();
     let row_h = text::LABEL.leading;
-    let below = if b.long { TIME_GAP + row_h } else { 0.0 } + if visible_buttons.is_empty() { 0.0 } else { CONTROL_GAP + row_h };
-    let line_y = if visible_buttons.is_empty() { LINE_Y } else { LINE_Y.max(below + tokens::space::S8) };
+    let below = if b.long { TIME_GAP + row_h } else { 0.0 } + CONTROL_GAP + row_h;
+    let line_y = LINE_Y.max(below + tokens::space::S8);
 
     if b.is_look_away() {
         // Look-away mode: NO quotes. Calm large tabular seconds and a single quiet gaze prompt.
@@ -1273,7 +1234,7 @@ fn start_progress(b: Break) -> Retained<NSTimer> {
             let slot = c.borrow();
             let Some(st) = slot.as_ref() else { return };
             let Some(b) = st.scheduler.running() else { return };
-            let left = b.left(unix_now());
+            let left = b.left(breaks::clock().0);
             let width = LINE_W * (left / b.seconds.max(1.0)).clamp(0.0, 1.0);
             let label = b.is_look_away().then(|| NSString::from_str(&breaks::countdown(left)));
             for s in &st.screens {
@@ -1309,6 +1270,14 @@ unsafe extern "C" {
     fn CGDisplayIsBuiltin(display: u32) -> u32;
 }
 
+/// The built-in display's place among `screens`, when there is one: the camera sits on it.
+fn builtin(screens: &NSArray<NSScreen>) -> Option<usize> {
+    screens.iter().position(|s| {
+        let number = s.deviceDescription().objectForKey(ns_string!("NSScreenNumber")).and_then(|n| n.downcast::<NSNumber>().ok());
+        number.is_some_and(|n| unsafe { CGDisplayIsBuiltin(n.unsignedIntValue()) } != 0)
+    })
+}
+
 /// Infer whether additional displays sit to the left or right of the camera's display.
 /// Anchors on the built-in laptop display when present; on multi-monitor desktops with no built-in
 /// display (external webcam position unknown), widens both sides so neither monitor counts as away.
@@ -1320,21 +1289,8 @@ fn monitor_layout(mtm: MainThreadMarker) -> MonitorLayout {
     if screens.len() <= 1 {
         return MonitorLayout::default();
     }
-    let key = ns_string!("NSScreenNumber");
-    let mut builtin: Option<NSRect> = None;
-    let mut frames = Vec::with_capacity(screens.len());
-    for s in screens.iter() {
-        let f = s.frame();
-        frames.push(f);
-        if builtin.is_none()
-            && let Some(num) = s.deviceDescription().objectForKey(key)
-            && let Ok(n) = num.downcast::<NSNumber>()
-            && unsafe { CGDisplayIsBuiltin(n.unsignedIntValue()) } != 0
-        {
-            builtin = Some(f);
-        }
-    }
-    let Some(anchor) = builtin else {
+    let frames: Vec<NSRect> = screens.iter().map(|s| s.frame()).collect();
+    let Some(anchor) = builtin(&screens).map(|i| frames[i]) else {
         return MonitorLayout { extra_left: true, extra_right: true };
     };
     let mut layout = MonitorLayout::default();
@@ -1359,23 +1315,14 @@ fn visual_screen_index(mtm: MainThreadMarker) -> usize {
     if crate::app::offscreen() {
         return 0;
     }
-    let key = ns_string!("NSScreenNumber");
-    for (i, s) in NSScreen::screens(mtm).iter().enumerate() {
-        if let Some(num) = s.deviceDescription().objectForKey(key)
-            && let Ok(n) = num.downcast::<NSNumber>()
-            && unsafe { CGDisplayIsBuiltin(n.unsignedIntValue()) } != 0
-        {
-            return i;
-        }
-    }
-    0
+    builtin(&NSScreen::screens(mtm)).unwrap_or(0)
 }
 
 fn show(b: Break) {
     let mtm = MainThreadMarker::new().unwrap();
     close_now();
     // A break its warning already announced stays quiet; one without a warning (none set, or a test) chimes now.
-    if unix_now() - CHIMED.with(Cell::get) > 30.0 {
+    if breaks::clock().0 - CHIMED.with(Cell::get) > 30.0 {
         chime();
     }
     let quote = b.show_quotes().then(next_quote);
@@ -1412,7 +1359,7 @@ fn show(b: Break) {
             s.panel.orderFrontRegardless();
         }
     }
-    fade(screens.iter().map(|s| s.panel.clone()).collect(), 0.0, 1.0, FADE_IN_MS, || {});
+    let fade_in = fade(screens.iter().map(|s| s.panel.clone()).collect(), 0.0, 1.0, FADE_IN_MS, || {});
     let progress = start_progress(b);
     let camera = b.is_look_away().then(|| {
         let layout = monitor_layout(mtm);
@@ -1431,6 +1378,7 @@ fn show(b: Break) {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.screens = screens;
             st.progress = Some(progress);
+            st.fade_in = fade_in;
             st.camera = camera;
             st.paused_since = b.is_look_away().then(|| breaks::clock().0);
         }
@@ -1447,7 +1395,7 @@ fn take_screens() -> Vec<Screen> {
                     cam.stop();
                 }
                 st.paused_since = None;
-                if let Some(t) = st.progress.take() {
+                for t in [st.progress.take(), st.fade_in.take()].into_iter().flatten() {
                     t.invalidate();
                 }
                 let screens = std::mem::take(&mut st.screens);
@@ -1476,11 +1424,11 @@ fn close_now() {
 
 fn hide() {
     let screens = take_screens();
-    if screens.is_empty() {
-        return;
-    }
+    let Some(first) = screens.first() else { return };
+    // From where the fade-in had come to.
+    let from = first.panel.alphaValue();
     let panels = screens.iter().map(|s| s.panel.clone()).collect();
-    fade(panels, 1.0, 0.0, FADE_OUT_MS, move || {
+    fade(panels, from, 0.0, FADE_OUT_MS, move || {
         for s in &screens {
             s.panel.orderOut(None);
         }
@@ -1490,15 +1438,14 @@ fn hide() {
     });
 }
 
-/// Fade the windows' opacity with the system's ease-out; instant under Reduce Motion.
-fn fade(panels: Vec<Retained<BreakPanel>>, from: f64, to: f64, ms: u64, done: impl FnOnce() + 'static) {
-    let reduce: bool = unsafe { msg_send![&*NSWorkspace::sharedWorkspace(), accessibilityDisplayShouldReduceMotion] };
-    if reduce || ms == 0 {
+/// Fade the windows' opacity with the system's ease-out; instant under Reduce Motion. Returns the timer that does it.
+fn fade(panels: Vec<Retained<BreakPanel>>, from: f64, to: f64, ms: u64, done: impl FnOnce() + 'static) -> Option<Retained<NSTimer>> {
+    if crate::motion::reduce() || ms == 0 {
         for p in &panels {
             p.setAlphaValue(to);
         }
         done();
-        return;
+        return None;
     }
     let start = std::time::Instant::now();
     let done: Cell<Option<Box<dyn FnOnce()>>> = Cell::new(Some(Box::new(done)));
@@ -1517,4 +1464,5 @@ fn fade(panels: Vec<Retained<BreakPanel>>, from: f64, to: f64, ms: u64, done: im
     });
     let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1.0 / 60.0, true, &step) };
     unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+    Some(timer)
 }

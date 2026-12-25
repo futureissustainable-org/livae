@@ -90,40 +90,21 @@ fn box_rows(src: &[[f32; 3]], out: &mut [[f32; 3]], w: usize, r: usize) {
             acc[1] += p[1];
             acc[2] += p[2];
         }
-        if r < mid_end {
-            for i in 0..r {
-                o[i] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                let add = s[i + r + 1];
-                let sub = s[0];
-                acc[0] += add[0] - sub[0];
-                acc[1] += add[1] - sub[1];
-                acc[2] += add[2] - sub[2];
-            }
-            for i in r..mid_end {
-                o[i] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                let add = s[i + r + 1];
-                let sub = s[i - r];
-                acc[0] += add[0] - sub[0];
-                acc[1] += add[1] - sub[1];
-                acc[2] += add[2] - sub[2];
-            }
-            for i in mid_end..w {
-                o[i] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                let add = s[(i + r + 1).min(w - 1)];
-                let sub = s[i.saturating_sub(r)];
-                acc[0] += add[0] - sub[0];
-                acc[1] += add[1] - sub[1];
-                acc[2] += add[2] - sub[2];
-            }
-        } else {
-            for i in 0..w {
-                o[i] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
-                let add = s[(i + r + 1).min(w - 1)];
-                let sub = s[i.saturating_sub(r)];
-                acc[0] += add[0] - sub[0];
-                acc[1] += add[1] - sub[1];
-                acc[2] += add[2] - sub[2];
-            }
+        let mut step = |o: &mut [f32; 3], add: [f32; 3], sub: [f32; 3]| {
+            *o = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            acc[0] += add[0] - sub[0];
+            acc[1] += add[1] - sub[1];
+            acc[2] += add[2] - sub[2];
+        };
+        // The long middle needs no clamping; a row shorter than the blur has none.
+        for i in 0..r.min(mid_end) {
+            step(&mut o[i], s[i + r + 1], s[0]);
+        }
+        for i in r..mid_end {
+            step(&mut o[i], s[i + r + 1], s[i - r]);
+        }
+        for i in mid_end..w {
+            step(&mut o[i], s[(i + r + 1).min(w - 1)], s[i.saturating_sub(r)]);
         }
     }
 }
@@ -198,18 +179,13 @@ impl Small {
             if have != (y0, y1) {
                 if have.1 == y0 {
                     std::mem::swap(&mut top, &mut bottom);
-                    if y1 == y0 {
-                        bottom.clone_from(&top);
-                    } else {
-                        stretch(y1, &mut bottom);
-                    }
                 } else {
                     stretch(y0, &mut top);
-                    if y1 == y0 {
-                        bottom.clone_from(&top);
-                    } else {
-                        stretch(y1, &mut bottom);
-                    }
+                }
+                if y1 == y0 {
+                    bottom.clone_from(&top);
+                } else {
+                    stretch(y1, &mut bottom);
                 }
                 have = (y0, y1);
             }

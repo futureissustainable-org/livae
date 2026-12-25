@@ -13,6 +13,9 @@ path = "src/main.rs"
 livae-core.workspace = true
 livae-light.workspace = true
 global-hotkey.workspace = true
+# The settings file's two tables of the PC's own (src/config.rs), read as livae-core reads the rest.
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 windows-numerics = "0.3"
 windows-core = "0.62"
 # Liquid Glass for the panels (src/liquid.rs): one author and young, so pinned to a reviewed commit. If it ever

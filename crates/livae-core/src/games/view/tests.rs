@@ -1,7 +1,7 @@
 use super::note::{Face, Laid, Press};
 use super::*;
 use crate::games::cards::{packs, Card};
-use crate::games::run::{Told, CARDS, HOURS};
+use crate::games::run::{CARDS, HOURS};
 use crate::journal::Draft;
 use crate::settings::Habit;
 use chrono::TimeDelta;
@@ -206,21 +206,44 @@ fn mistakes_on_the_board_take_the_light() {
 }
 
 #[test]
-fn where_a_half_is_pressed_says_how_sure_you_are() {
+fn white_runs_into_a_half_up_to_the_pointer() {
     let Some(card) = packs().halves.first().map(Card::Halves) else { panic!() };
     let mut s = showing(card);
     let h = s.scene().hit_of(Action::Half(1)).unwrap();
     s.pointer_move(W * 0.8, h.y + 20.0);
-    assert!(s.scene().texts().contains(&"89% sure"));
     let white = |s: &Session| s.scene().items.iter().filter_map(|i| if let Item::Clip { w, .. } = i { Some(*w) } else { None }).collect::<Vec<_>>();
     assert_eq!(white(&s), [W * 0.8]);
     // It lets go when the pointer leaves.
     s.pointer_leave();
     settle(&mut s);
-    assert!(white(&s).is_empty() && !s.scene().texts().iter().any(|t| t.contains("sure")));
-    s.pointer_down(W * 0.8, h.y + 20.0);
-    s.pointer_up(W * 0.8, h.y + 20.0);
-    assert_eq!(s.run_mut().told()[0].sure, Some(89));
+    assert!(white(&s).is_empty());
+    // The keyboard has no place in it: its half is white whole.
+    s.key(Key::Down);
+    settle(&mut s);
+    assert_eq!(white(&s), [W]);
+}
+
+/// The evening's game can be left before it is begun, and says so (Mateus, 25.12.2026).
+#[test]
+fn a_game_nobody_began_can_be_skipped_whole() {
+    let left = |s: &Session| {
+        let scene = s.scene();
+        proof::fits(&scene);
+        let out = scene.hit_of(Action::Leave).unwrap();
+        assert!(CELL.width("Skip game") <= out.w - PAD - 8.0, "{} in {}", CELL.width("Skip game"), out.w);
+        ["Skip game", "Stop"].into_iter().find(|t| scene.texts().contains(t)).unwrap()
+    };
+    let mut s = Session::new(Place::Run, day(0), None);
+    settle(&mut s);
+    assert_eq!(left(&s), "Skip game");
+    assert_eq!(s.clone().act(Action::Leave), Outcome::Leave);
+    let a = s.focus();
+    s.act(a);
+    settle(&mut s);
+    assert_eq!(left(&s), "Stop");
+    let mut b = Session::new(Place::Board, day(0), None);
+    settle(&mut b);
+    assert_eq!(left(&b), "Skip game");
 }
 
 #[test]
@@ -290,7 +313,7 @@ fn what_was_played_is_kept_and_goes_on() {
     reply(&mut s, false);
     // Closed in the middle: the third card is next.
     let mut s = open(Place::Run);
-    assert_eq!(s.run_mut().told().iter().map(|t| t.ok).collect::<Vec<_>>(), [true, false]);
+    assert_eq!(s.run_mut().told(), [true, false]);
     assert!(s.scene().texts()[0].starts_with("3 of 7"));
     for _ in 2..CARDS {
         reply(&mut s, true);
@@ -467,7 +490,6 @@ fn evening_proof() {
 /// How a card went, for `Run::of`.
 #[test]
 fn a_finished_run_shows_its_end() {
-    let told = vec![Told { ok: true, sure: Some(90) }; CARDS];
-    let run = Run::of(day(0), std::array::from_fn(|_| Card::Dilemma(&packs().dilemmas[0])), told);
-    assert_eq!((run.finished(), run.hour(), run.sure()), (true, 20.5, (7, 7)));
+    let run = Run::of(day(0), std::array::from_fn(|_| Card::Dilemma(&packs().dilemmas[0])), vec![true; CARDS]);
+    assert_eq!((run.finished(), run.hour(), run.right()), (true, 20.5, 7));
 }

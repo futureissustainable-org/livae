@@ -4,16 +4,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::answers::Answer;
+use crate::answers::{trimmed, Answer};
 
 pub const ECB_URL: &str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
 const FILE: &str = "rates.json";
 const STALE_SECONDS: i64 = 12 * 3600;
+const RETRY_SECONDS: i64 = 60;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
@@ -86,15 +88,22 @@ pub fn load_from(dir: &Path, fetch: bool) {
     }
 }
 
-/// Fetch fresh rates in the background when there are none or they are half a day old. Uses the system's curl, so
-/// Livae needs no network library.
+/// Rates are due when there are none or they are half a day old. After a try, a minute's rest: without network, every
+/// key of a money question would start curl again.
+fn due(now: i64, fetched: Option<i64>, tried: i64) -> bool {
+    fetched.is_none_or(|f| now - f >= STALE_SECONDS) && !(0..RETRY_SECONDS).contains(&(now - tried))
+}
+
+/// Fetch fresh rates in the background when they are due. Uses the system's curl, so Livae needs no network library.
 fn refresh(dir: &Path) {
     static BUSY: AtomicBool = AtomicBool::new(false);
+    static TRIED: AtomicI64 = AtomicI64::new(0);
     let now = chrono::Utc::now().timestamp();
-    let fresh = store().lock().ok().and_then(|s| s.as_ref().map(|r| now - r.fetched < STALE_SECONDS)).unwrap_or(false);
-    if fresh || BUSY.swap(true, Ordering::SeqCst) {
+    let fetched = store().lock().ok().and_then(|s| s.as_ref().map(|r| r.fetched));
+    if !due(now, fetched, TRIED.load(Ordering::SeqCst)) || BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    TRIED.store(now, Ordering::SeqCst);
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
         if let Some(mut r) = fetch().and_then(|xml| parse_ecb(&xml)) {
@@ -111,14 +120,7 @@ fn refresh(dir: &Path) {
 }
 
 fn fetch() -> Option<String> {
-    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
-    cmd.args(["-fsSL", "--max-time", "15", ECB_URL]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes up
-    }
-    let out = cmd.output().ok()?;
+    let out = crate::update::curl().args(["--max-time", "15", ECB_URL]).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -178,17 +180,26 @@ fn number(word: &str) -> Option<f64> {
     if !word.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    // "1,5" is one and a half (as in the calculator); "1,000.50" drops the grouping.
-    let w = if word.contains('.') { word.replace(',', "") } else { word.replace(',', ".") };
-    w.parse().ok().filter(|v: &f64| v.is_finite())
+    // The last sign parts the decimals ("1,5", "1,000.50", "1.000,50"), unless it groups: it comes more than once, or
+    // three digits follow it ("1,000", "1.000.000"), since money has no third decimal. "0,125" is not a group.
+    let plain = match word.rfind(['.', ',']) {
+        Some(i) => {
+            let (whole, sign, part) = (&word[..i], &word[i..=i], &word[i + 1..]);
+            let other = whole.contains(if sign == "." { ',' } else { '.' });
+            let groups = !other && (whole.contains(sign) || (part.len() == 3 && whole != "0"));
+            let digits = whole.replace(['.', ','], "");
+            if groups { digits + part } else { format!("{digits}.{part}") }
+        }
+        None => word.to_string(),
+    };
+    plain.parse().ok().filter(|v: &f64| v.is_finite())
 }
 
 fn format_money(v: f64) -> String {
     if v.abs() >= 1.0 || v == 0.0 {
         format!("{v:.2}")
     } else {
-        let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        trimmed(v, 6)
     }
 }
 
@@ -201,14 +212,10 @@ pub fn answers_with(q: &str, home: &str, rates: &Rates) -> Vec<Answer> {
         from = Some(c);
         i = 1;
     }
-    let amount = match words.get(i).and_then(|w| number(w)) {
-        Some(v) => {
-            i += 1;
-            v
-        }
-        None if from.is_some() => 1.0,
-        None => return Vec::new(),
-    };
+    let typed = words.get(i).and_then(|w| number(w));
+    if typed.is_some() {
+        i += 1;
+    }
     if from.is_none() {
         from = words.get(i).and_then(|w| code(w, rates));
         if from.is_some() {
@@ -223,10 +230,11 @@ pub fn answers_with(q: &str, home: &str, rates: &Rates) -> Vec<Answer> {
     if to.is_some() {
         i += 1;
     }
-    // Anything left over means this was not a money question ("5 usd cables").
-    if i != words.len() || (to.is_none() && amount == 1.0 && number(&words[0]).is_none()) {
+    // Anything left over means this was not a money question ("5 usd cables"); nor is a currency alone ("eur").
+    if i != words.len() || (to.is_none() && typed.is_none()) {
         return Vec::new();
     }
+    let amount = typed.unwrap_or(1.0);
     let targets: Vec<String> = match to {
         Some(t) => vec![t],
         None => {
@@ -280,6 +288,37 @@ mod tests {
         assert_eq!(titles("1,5 eur ron"), ["7.46 RON"]);
         let a = &answers_with("10 usd to eur", "RON", &parse_ecb(XML).unwrap())[0];
         assert_eq!((a.copy.as_str(), a.detail.as_str()), ("9.26", "10.00 USD, ECB rate of 30.10.2026"));
+    }
+
+    /// "$1" gave no answer while "$2" did: one was taken for no amount at all.
+    #[test]
+    fn one_of_a_currency_is_an_amount() {
+        assert_eq!(titles("$1"), titles("1 usd"));
+        assert_eq!(titles("$1"), ["4.60 RON", "0.925926 EUR"]);
+        assert_eq!(titles("eur 1"), ["4.97 RON", "1.08 USD"]);
+    }
+
+    /// "$1,000" was answered as one dollar.
+    #[test]
+    fn grouped_amounts_keep_their_size() {
+        for (word, v) in [
+            ("1,5", 1.5), ("0,125", 0.125), ("0.925", 0.925), ("1234.5678", 1234.5678), ("5,", 5.0), ("20", 20.0),
+            ("1,000", 1000.0), ("1.000", 1000.0), ("1,000.50", 1000.5), ("1.000,50", 1000.5),
+            ("1,000,000", 1e6), ("1.000.000", 1e6), ("1,234,567.891", 1_234_567.891),
+        ] {
+            assert_eq!(number(word), Some(v), "{word}");
+        }
+        assert_eq!(titles("$1,000 to eur"), ["925.93 EUR"]);
+        assert_eq!(titles("1.000,50 eur to usd"), ["1080.54 USD"]);
+    }
+
+    #[test]
+    fn a_failed_fetch_rests_a_minute() {
+        let now = 1_800_000_000;
+        assert!(due(now, None, 0) && due(now, Some(now - STALE_SECONDS), 0));
+        assert!(!due(now, Some(now - 60), 0), "fresh");
+        assert!(!due(now, None, now) && !due(now, None, now - 59) && due(now, None, now - 60));
+        assert!(due(now, None, now + 3600), "a clock set back does not stop it");
     }
 
     #[test]

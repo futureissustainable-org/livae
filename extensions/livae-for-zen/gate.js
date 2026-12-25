@@ -1,4 +1,4 @@
-// Livae for Zen — the pause itself.
+// Livae for Zen: the pause itself.
 
 // Firefox exposes the promise-based `browser`; Chrome only `chrome`.
 const api = globalThis.browser ?? globalThis.chrome
@@ -8,10 +8,8 @@ const DISSOLVE = parseInt(getComputedStyle(document.documentElement).getProperty
 
 const quoteEl = document.querySelector('.zen-quote')
 const authorEl = document.querySelector('.zen-author')
-const ideaEl = document.querySelector('.idea')
 const timerEl = document.querySelector('.timer')
 const metaEl = document.querySelector('.meta')
-const actionsEl = document.querySelector('.actions')
 const leaveEl = document.querySelector('#leave')
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -63,7 +61,6 @@ async function showQuote () {
     })
     return l === 0 ? words : [document.createElement('br'), ...words]
   }))
-  ideaEl.classList.add('zen-typed')
 }
 
 // ---- the wait --------------------------------------------------------------
@@ -118,9 +115,6 @@ async function start () {
   const info = url ? await api.runtime.sendMessage({ type: 'gate:info', url }) : null
 
   leaveEl.onclick = leave
-  leaveEl.tabIndex = 0
-  actionsEl.classList.add('ready')
-  actionsEl.removeAttribute('aria-hidden')
   addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); leave() }
   })

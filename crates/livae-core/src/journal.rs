@@ -12,12 +12,10 @@
 //! Saving again on the same day keeps that day's header line (time and snooze tag) and swaps the body.
 
 pub use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use chrono::TimeDelta;
+use chrono::{TimeDelta, Timelike};
 use std::collections::BTreeMap;
 use std::{fs, io, path::Path};
-use unicode_segmentation::UnicodeSegmentation;
 
-pub const MIN_CHARS: usize = 90;
 pub const DAY_LABELS: [&str; 5] = ["Bad", "Ok", "Decent", "Great", "Perfect"];
 pub const DAY_EMOJIS: [&str; 5] = ["🔴", "🟠", "🟡", "🟢", "🔵"];
 /// Vesper's day colours, sRGB.
@@ -35,9 +33,21 @@ fn split_header(content: &str) -> (&str, &str) {
     }
 }
 
-/// The line names Vesper wrote before habits became editable; still the defaults.
-pub const EXERCISE: &str = "Exercise";
-pub const DISTANCING: &str = "Metacognitive distancing";
+/// Vesper's exercise line: its older entries hold free text there instead of Yes or No.
+const EXERCISE: &str = "Exercise";
+
+/// The answer to `key` in a list of check-ins.
+fn answer_to(answers: &[(String, Option<bool>)], key: &str) -> Option<bool> {
+    answers.iter().find(|(k, _)| k == key).and_then(|(_, v)| *v)
+}
+
+/// Answer `key` in place, or add it after the others.
+fn put(answers: &mut Vec<(String, Option<bool>)>, key: &str, answer: Option<bool>) {
+    match answers.iter_mut().find(|(k, _)| k == key) {
+        Some(slot) => slot.1 = answer,
+        None => answers.push((key.to_string(), answer)),
+    }
+}
 
 /// One day's answers. `None` means not answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,26 +63,19 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Note length the way Vesper counts it: trimmed, in user-perceived characters.
-    pub fn note_len(&self) -> usize {
-        self.note.trim().graphemes(true).count()
-    }
-
     pub fn habit(&self, key: &str) -> Option<bool> {
-        self.habits.iter().find(|(k, _)| k == key).and_then(|(_, v)| *v)
+        answer_to(&self.habits, key)
     }
 
     /// Answer `key` in place, or add it after the others.
     pub fn set_habit(&mut self, key: &str, answer: Option<bool>) {
-        match self.habits.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = answer,
-            None => self.habits.push((key.to_string(), answer)),
-        }
+        put(&mut self.habits, key, answer);
     }
 
-    /// Saving needs the day, an answer for every habit in `keys`, and the note floor (as Vesper did).
+    /// Saving needs the day and an answer for every habit in `keys`. The note may be as short as it likes, or empty
+    /// (Mateus, 25.12.2026; Vesper asked for 90 characters).
     pub fn is_complete<K: AsRef<str>>(&self, keys: &[K]) -> bool {
-        self.day.is_some_and(|d| d < DAY_LABELS.len()) && keys.iter().all(|k| self.habit(k.as_ref()).is_some()) && self.note_len() >= MIN_CHARS
+        self.day.is_some_and(|d| d < DAY_LABELS.len()) && keys.iter().all(|k| self.habit(k.as_ref()).is_some())
     }
 
     fn body(&self) -> String {
@@ -80,9 +83,11 @@ impl Entry {
             Some(d) if d < DAY_LABELS.len() => format!("{} {}", DAY_EMOJIS[d], DAY_LABELS[d]),
             _ => "—".to_string(),
         };
-        // A note line that reads as a day's header ("## 2026-11-12") gets a backslash, so it stays in its note.
-        let note: Vec<String> = self.note.trim().split('\n').map(|l| if entry_date(l).is_some() { format!("\\{l}") } else { l.to_string() }).collect();
-        let mut lines = vec![format!("Day: {day}"), note.join("\n")];
+        // A note line the file would read as its own gets a backslash, so it stays in its note.
+        let lines: Vec<&str> = self.note.trim().split('\n').collect();
+        let note: Vec<String> = lines.iter().enumerate().map(|(i, l)| if is_ours(l, i + 1 == lines.len()) { format!("\\{l}") } else { l.to_string() }).collect();
+        let mut lines = vec![format!("Day: {day}")];
+        lines.extend(Some(note.join("\n")).filter(|n| !n.is_empty()));
         let legacy = (!self.legacy_exercise.is_empty()).then(|| format!("Exercise notes: {}", self.legacy_exercise));
         for (key, answer) in &self.habits {
             let answer = match answer {
@@ -105,11 +110,12 @@ impl Entry {
 /// Line names the file already uses for something else.
 const RESERVED: [&str; 2] = ["Day", "Exercise notes"];
 
-/// A habit name the file can hold as a line ("Name: Yes"), not taken by another habit.
+/// A habit name the file can hold as a line ("Name: Yes"), not taken by another habit. A backslash in front would make
+/// the line part of the note (`is_ours`).
 pub fn habit_name(text: &str, taken: &[&str]) -> Option<String> {
     let t = text.trim();
     let clash = |s: &str| s.eq_ignore_ascii_case(t);
-    let ok = !t.is_empty() && !t.contains(':') && !t.contains('\n') && !RESERVED.iter().any(|r| clash(r)) && !taken.iter().any(|s| clash(s));
+    let ok = !t.is_empty() && !t.contains(':') && !t.contains('\n') && !t.starts_with('\\') && !RESERVED.iter().any(|r| clash(r)) && !taken.iter().any(|s| clash(s));
     ok.then(|| t.to_string())
 }
 
@@ -133,13 +139,18 @@ pub struct Draft {
     pub day: Option<usize>,
     /// Answers by habit key.
     pub answers: Vec<(String, Option<bool>)>,
+    /// The day the form was opened for. Save writes this one, whatever the clock says by then: a note finished at
+    /// 04:05 is still the evening's.
+    pub date: NaiveDate,
     kept_for: Option<NaiveDate>,
 }
 
 impl Draft {
-    /// Fill the form: `saved` (today's entry, when editing it), else the kept draft for `today` with any new
-    /// habits added, else empty. Returns the text the note must show, or None when the note keeps what it has.
+    /// Fill the form: `saved` (today's entry, when editing it), else the kept draft for `today` with the answers to
+    /// the habits there are now, else empty. Returns the text the note must show, or None when the note keeps what it
+    /// has.
     pub fn prepare<K: AsRef<str>>(&mut self, saved: Option<Entry>, today: NaiveDate, keys: &[K]) -> Option<String> {
+        self.date = today;
         if let Some(e) = saved {
             self.answers = keys.iter().map(|k| (k.as_ref().to_string(), e.habit(k.as_ref()))).collect();
             self.day = e.day;
@@ -149,36 +160,26 @@ impl Draft {
             return Some(note);
         }
         if self.kept_for != Some(today) {
-            *self = Draft { answers: keys.iter().map(|k| (k.as_ref().to_string(), None)).collect(), kept_for: Some(today), ..Draft::default() };
+            *self = Draft { answers: keys.iter().map(|k| (k.as_ref().to_string(), None)).collect(), date: today, kept_for: Some(today), ..Draft::default() };
             return Some(String::new());
         }
-        for k in keys {
-            if !self.answers.iter().any(|(a, _)| a == k.as_ref()) {
-                self.answers.push((k.as_ref().to_string(), None));
-            }
-        }
+        self.answers = keys.iter().map(|k| (k.as_ref().to_string(), self.answer(k.as_ref()))).collect();
         None
     }
 
     pub fn answer(&self, key: &str) -> Option<bool> {
-        self.answers.iter().find(|(k, _)| k == key).and_then(|(_, v)| *v)
+        answer_to(&self.answers, key)
     }
 
     /// A press on a habit: unanswered → Yes → No → Yes.
     pub fn toggle(&mut self, key: &str) {
         let next = toggled(self.answer(key));
-        match self.answers.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = next,
-            None => self.answers.push((key.to_string(), next)),
-        }
+        put(&mut self.answers, key, next);
     }
 
     /// A press on the habit's Yes or No.
     pub fn set(&mut self, key: &str, value: bool) {
-        match self.answers.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = Some(value),
-            None => self.answers.push((key.to_string(), Some(value))),
-        }
+        put(&mut self.answers, key, Some(value));
     }
 
     /// A habit removed from the settings: its answer goes, unless the entry being edited already holds it.
@@ -220,7 +221,9 @@ impl DoneCache {
         if let Some((p, d, m, hit)) = &self.0 && p == path && *d == day && *m == modified {
             return *hit;
         }
-        let hit = has_entry(path, day).unwrap_or(false);
+        // A file that does not open just now (held by another program, no permission yet) is asked again, not
+        // remembered as a day without an entry: its change time stays the same.
+        let Ok(hit) = has_entry(path, day) else { return false };
         self.0 = Some((path.to_path_buf(), day, modified, hit));
         hit
     }
@@ -235,15 +238,11 @@ fn is_newline(c: char) -> bool {
     matches!(c, '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-fn date_key(date: NaiveDate) -> String {
-    date.format("%Y-%m-%d").to_string()
-}
-
-/// The file's text with Unix line ends: a file saved with Windows line ends (CRLF) reads the same, and is written
-/// back with Unix ones.
+/// The file's text with Unix line ends and no byte-order mark: a file saved with Windows line ends (CRLF), or by older
+/// Notepad, reads the same, and is written back without them.
 fn read(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(if s.contains('\r') { s.replace("\r\n", "\n") } else { s }),
+        Ok(s) => Ok(s.trim_start_matches('\u{feff}').replace("\r\n", "\n")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e),
     }
@@ -269,6 +268,15 @@ fn entry_date(line: &str) -> Option<NaiveDate> {
         (Some(y), Some(m), Some(d)) => NaiveDate::from_ymd_opt(y as i32, m, d),
         _ => None,
     }
+}
+
+/// A note line the file would take for its own: a day's header, or, on the note's `last` line, a check-in ("Worth it:
+/// Yes") that would join the habits under it. Such a line is written with a backslash in front, and so is one that was
+/// typed with backslashes of its own: reading takes one away.
+fn is_ours(line: &str, last: bool) -> bool {
+    let line = line.trim_start_matches('\\');
+    let check_in = || line.starts_with("Exercise notes: ") || line.split_once(": ").is_some_and(|(k, v)| k == EXERCISE || answer(v).is_some());
+    entry_date(line).is_some() || (last && check_in())
 }
 
 /// Every dated entry, newest first as in the file.
@@ -312,7 +320,9 @@ fn parse_body(body: &[&str]) -> Entry {
     let mut end = lines.len();
     while end > start {
         let line = lines[end - 1];
-        if let Some(v) = line.strip_prefix("Exercise notes: ") {
+        if line.starts_with('\\') {
+            break; // the note's last line, kept from the check-ins
+        } else if let Some(v) = line.strip_prefix("Exercise notes: ") {
             e.legacy_exercise = v.to_string();
         } else if let Some((key, value)) = line.split_once(": ") {
             match answer(value) {
@@ -329,7 +339,7 @@ fn parse_body(body: &[&str]) -> Entry {
         end -= 1;
     }
     e.habits.reverse();
-    let note: Vec<&str> = lines[start..end].iter().map(|l| l.strip_prefix('\\').filter(|rest| entry_date(rest).is_some()).unwrap_or(l)).collect();
+    let note: Vec<&str> = (start..end).map(|i| lines[i].strip_prefix('\\').filter(|rest| is_ours(rest, i + 1 == end)).unwrap_or(lines[i])).collect();
     e.note = note.join("\n").trim().to_string();
     e
 }
@@ -407,9 +417,9 @@ pub fn year(path: &Path, year: i32) -> Vec<DaySummary> {
         .collect()
 }
 
-/// Create the entry for `now`'s journal day (see `day`; prepended, newest on top) or replace its body if it exists.
-/// On replace the original header line (time and snooze tag) is kept. Writes atomically.
-pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io::Result<()> {
+/// Create the entry for `date` (prepended, newest on top), with `now`'s time in its header, or replace its body if it
+/// exists. On replace the original header line (time and snooze tag) is kept. Writes atomically.
+pub fn save(path: &Path, entry: &Entry, snoozes: u32, date: NaiveDate, now: NaiveDateTime) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -417,8 +427,7 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
     let content = read(path)?;
     let (header, rest) = split_header(&content);
     let lines: Vec<&str> = rest.split('\n').collect();
-    let target_day = day(now);
-    let out = if let Some(i) = lines.iter().position(|l| entry_date(l) == Some(target_day)) {
+    let out = if let Some(i) = lines.iter().position(|l| entry_date(l) == Some(date)) {
         let end = lines[i + 1..].iter().position(|l| entry_date(l).is_some()).map_or(lines.len(), |j| i + 1 + j);
         let mut out: Vec<&str> = lines[..=i].to_vec();
         out.extend(body.split('\n'));
@@ -429,14 +438,11 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
         format!("{header}\n\n{}\n", out.join("\n").trim_matches(is_newline))
     } else {
         let tag = if snoozes > 0 { format!("   (snoozed {snoozes}×)") } else { String::new() };
-        let block = format!("## {} - {}{tag}\n{body}\n", date_key(day(now)), now.format("%H:%M"));
+        let block = format!("## {} - {}{tag}\n{body}\n", date.format("%Y-%m-%d"), now.format("%H:%M"));
         let existing = rest.trim_matches(is_newline);
         if existing.is_empty() { format!("{header}\n\n{block}") } else { format!("{header}\n\n{block}\n{existing}\n") }
     };
-
-    let tmp = path.with_extension("md.livae-tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, path)
+    crate::write_atomic(path, out.as_bytes())
 }
 
 /// Local wall-clock time.
@@ -499,8 +505,11 @@ impl Schedule {
         }
     }
 
+    /// When `day`'s note is asked for. An hour before the day ends ("00:30") comes after its midnight: on the date
+    /// itself it would be past from 04:00 on, and the prompt due all day.
     pub fn target(&self, day: NaiveDate) -> NaiveDateTime {
-        day.and_time(self.at)
+        let date = if self.at.hour() < DAY_ENDS_HOUR { day + TimeDelta::days(1) } else { day };
+        date.and_time(self.at)
     }
 
     /// Since when today's note has been waiting: past the hour and not written (the menu's "Journal waits since 20:00").
@@ -621,11 +630,6 @@ impl Tracker {
         Some((ms + 999).div_euclid(1000))
     }
 
-    /// The countdown's last minute (under 60 seconds left): the capsule turns amber.
-    pub fn final_minute(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> bool {
-        self.countdown(s, now, done).is_some_and(|left| left < 60)
-    }
-
     /// Seconds until the journal could next become due or roll over at 04:00 (clamped to `[1.0, 3600.0]` for DST
     /// and clock-change safety), so platforms schedule one deadline wakeup instead of polling every 30 s all day.
     pub fn next_check_secs(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> f64 {
@@ -665,15 +669,23 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
+    /// The habit beside Exercise in Vesper's files.
+    const DISTANCING: &str = "Metacognitive distancing";
+
+    /// Saved on the day it is written for, as the apps do it.
+    fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io::Result<()> {
+        super::save(path, entry, snoozes, super::day(now), now)
+    }
+
     #[test]
     fn windows_line_ends_read_like_unix_ones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Journal.md");
         let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
-        let note = "x".repeat(MIN_CHARS);
+        let note = "A day like any other.";
         fs::write(&path, format!("# Daily Learnings\r\n\r\n## 2026-11-11 - 20:05\r\nDay: 🟢 Great\r\n{note}\r\nExercise: Yes\r\n")).unwrap();
         let e = parse(&path, date).unwrap().unwrap();
-        assert_eq!((e.day, e.note.as_str(), e.habit(EXERCISE)), (Some(3), note.as_str(), Some(true)));
+        assert_eq!((e.day, e.note.as_str(), e.habit(EXERCISE)), (Some(3), note, Some(true)));
         save(&path, &e, 0, date.and_hms_opt(21, 0, 0).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("# Daily Learnings\n\n## 2026-11-11 - 20:05\nDay: 🟢 Great\n{note}\nExercise: Yes\n"));
     }
@@ -684,7 +696,7 @@ mod tests {
         let path = dir.path().join("Journal.md");
         let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
         // A plain heading is written as typed; a line that reads as a day's header is escaped in the file only.
-        let note = "## Plan\n## 2026-11-12 - dentist\n".to_string() + &"x".repeat(MIN_CHARS);
+        let note = "## Plan\n## 2026-11-12 - dentist\nand home".to_string();
         let e = Entry { day: Some(1), note: note.clone(), ..Entry::default() };
         save(&path, &e, 0, date.and_hms_opt(20, 0, 0).unwrap()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -694,6 +706,55 @@ mod tests {
         // Saving the day again swaps the whole body.
         save(&path, &e, 0, date.and_hms_opt(21, 0, 0).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// "Worth it: Yes" as a note's last words came back as a habit, and the note without it.
+    #[test]
+    fn a_note_may_end_with_a_line_that_reads_as_a_check_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Journal.md");
+        let habits = vec![(EXERCISE.to_string(), Some(true)), ("Read".to_string(), Some(false))];
+        for tail in ["Worth it: Yes", "Exercise: felt great", "Exercise notes: none", "Sure: Yes\nReally: No", "## 2026-11-12 - out: Yes", "\\so: Yes", "\\Exercise notes: x", "\\\\Tea: No", "\\## 2026-11-12", "Rule: be kind"] {
+            for habits in [habits.clone(), Vec::new()] {
+                let e = Entry { day: Some(3), habits, note: format!("A long day.\n{tail}"), ..Entry::default() };
+                save(&path, &e, 0, at(11, 20, 0)).unwrap();
+                assert_eq!(parse(&path, at(11, 20, 0).date()).unwrap().unwrap(), e, "{}", fs::read_to_string(&path).unwrap());
+            }
+        }
+        // Only the last line needs the backslash; the rest is written as typed.
+        let e = Entry { note: "Tea: Yes\nand cake".into(), ..Entry::default() };
+        save(&path, &e, 0, at(11, 20, 0)).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("\nTea: Yes\nand cake\n"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_title_or_the_first_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Journal.md");
+        fs::write(&path, "\u{feff}# Daily Learnings\n\n## 2026-10-10 - 20:00\nold\n").unwrap();
+        save(&path, &entry("new"), 0, at(11, 20, 0)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Daily Learnings\n\n## 2026-10-11 - 20:00\n") && text.matches("# ").count() == 3, "{text}");
+        fs::write(&path, "\u{feff}## 2026-10-11 - 20:00\nold\n").unwrap();
+        assert!(has_entry(&path, at(11, 20, 0).date()).unwrap());
+    }
+
+    /// A form opened at 03:50 and saved at 04:05 was filed under the new day, which then counted as written.
+    #[test]
+    fn a_note_is_saved_under_the_day_it_was_opened_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Journal.md");
+        let (evening, next) = (at(11, 0, 0).date(), at(12, 0, 0).date());
+        let mut d = Draft::default();
+        d.prepare(None, super::day(at(12, 3, 50)), &["Read"]);
+        assert_eq!(d.date, evening);
+        super::save(&path, &d.entry("late".into()), 0, d.date, at(12, 4, 5)).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("## 2026-10-11 - 04:05\n"));
+        assert!(!has_entry(&path, next).unwrap(), "the new day is still to be written");
+        // Editing the evening's entry goes back to that evening too.
+        d.prepare(parse(&path, evening).unwrap(), evening, &["Read"]);
+        super::save(&path, &d.entry("edited".into()), 0, d.date, at(12, 4, 30)).unwrap();
+        assert_eq!((parse(&path, evening).unwrap().unwrap().note.as_str(), year(&path, 2026).len()), ("edited", 1));
     }
 
     #[test]
@@ -708,6 +769,9 @@ mod tests {
         assert_eq!((d.answer("Read"), d.answer("Walk"), d.day), (Some(true), None, Some(2)));
         d.toggle("Read");
         assert_eq!(d.answer("Read"), Some(false));
+        // A habit deleted from the settings meanwhile leaves no "Walk: Unanswered" in the file.
+        assert_eq!(d.prepare(None, d1, &["Read"]), None);
+        assert_eq!(d.entry(String::new()).habits, vec![("Read".to_string(), Some(false))]);
         // A new day starts empty; so does the next prompt after a save.
         assert_eq!(d.prepare(None, d2, &["Read"]), Some(String::new()));
         assert_eq!((d.answer("Read"), d.day), (None, None));
@@ -781,6 +845,23 @@ mod tests {
         assert!(!t.due(&s, at(12, 4, 0), false), "from 04:00 it is the new day, due at 20:00");
         assert_eq!(s.mode(at(12, 4, 0), false), Mode::Early);
         assert_eq!(s.waiting_since(at(12, 2, 0), false), Some(NaiveTime::from_hms_opt(20, 0, 0).unwrap()));
+    }
+
+    /// `at = "00:30"` made the prompt due from 04:00 on, all day.
+    #[test]
+    fn an_hour_after_midnight_is_that_nights() {
+        let s = Schedule::new("00:30", 15, 3);
+        let mut t = Tracker::default();
+        assert_eq!(s.mode(at(11, 12, 0), false), Mode::Early);
+        assert!(!t.due(&s, at(11, 12, 0), false) && !t.due(&s, at(12, 0, 29), false));
+        assert_eq!((s.waiting_since(at(11, 23, 0), false), t.status(&s, at(11, 23, 0), false).as_str()), (None, "Opens at 00:30"));
+        assert_eq!(t.next_check_secs(&s, at(12, 0, 0), false), 1800.0);
+        assert!(t.due(&s, at(12, 0, 30), false) && t.due(&s, at(12, 3, 59), false));
+        assert!(!t.due(&s, at(12, 4, 0), false), "the next one is a night away");
+        t.snooze(&s, at(12, 0, 30));
+        assert_eq!(t.countdown(&s, at(12, 0, 40), false), Some(300));
+        // 04:00 itself is the new day's first hour.
+        assert_eq!(Schedule::new("04:00", 15, 3).target(day(11)), at(11, 4, 0));
     }
 
     fn entry(note: &str) -> Entry {
@@ -959,18 +1040,13 @@ mod tests {
         // Nothing counts down before a snooze: not before the hour, not while the prompt is simply due.
         assert_eq!(t.countdown(&s, at(31, 19, 0), false), None);
         assert_eq!(t.countdown(&s, at(31, 20, 5), false), None);
-        assert!(!t.final_minute(&s, at(31, 20, 5), false));
 
         t.snooze(&s, at_s(31, 20, 5, 8));
         assert_eq!(t.countdown(&s, at_s(31, 20, 5, 8), false), Some(900));
         assert_eq!(t.countdown(&s, at_s(31, 20, 5, 16), false), Some(892));
         assert_eq!(minutes_seconds(892), "14:52");
-        assert!(!t.final_minute(&s, at_s(31, 20, 5, 16), false));
-        // Sixty seconds left is not yet the last minute; fifty-nine is.
         assert_eq!(t.countdown(&s, at_s(31, 20, 19, 8), false), Some(60));
-        assert!(!t.final_minute(&s, at_s(31, 20, 19, 8), false));
         assert_eq!(t.countdown(&s, at_s(31, 20, 19, 9), false), Some(59));
-        assert!(t.final_minute(&s, at_s(31, 20, 19, 9), false));
         assert_eq!(t.countdown(&s, at_s(31, 20, 20, 7), false), Some(1));
         // Time is up: no countdown, and the prompt is due again.
         assert_eq!(t.countdown(&s, at_s(31, 20, 20, 8), false), None);
@@ -1047,7 +1123,6 @@ mod tests {
         // A click on the capsule opens the note before the snooze ends.
         t.wake();
         assert_eq!(t.countdown(&s, at(31, 20, 5), false), None);
-        assert!(!t.final_minute(&s, at(31, 20, 5), false));
         assert!(t.due(&s, at(31, 20, 5), false), "with the note closed again without a snooze, it is simply due");
         assert_eq!(t.snoozes(at(31, 20, 5)), 1, "the entry's header still says it was snoozed once");
         // A prompt opened before the hour and closed waits for the hour: that is no snooze, so no capsule.
@@ -1055,7 +1130,6 @@ mod tests {
         early.close(&s, at(31, 18, 0));
         assert_eq!(early.countdown(&s, at(31, 18, 30), false), None);
         assert_eq!(early.countdown(&s, at(31, 19, 59), false), None);
-        assert!(!early.final_minute(&s, at(31, 19, 59), false));
         assert_eq!(early.countdown(&s, at(31, 20, 0), false), None);
     }
 
@@ -1066,7 +1140,6 @@ mod tests {
         t.snooze(&s, at(31, 20, 1));
         // The note was written elsewhere (the file says done): nothing counts down, though the snooze is still set.
         assert_eq!(t.countdown(&s, at(31, 20, 5), true), None);
-        assert!(!t.final_minute(&s, at(31, 20, 15), true));
         assert_eq!(t.countdown(&s, at(31, 20, 5), false), Some(660));
         // Saved here: the tracker starts over, and stays quiet for the rest of the day.
         t.saved();
@@ -1103,7 +1176,7 @@ mod tests {
     fn habit_names_fit_the_file_and_a_press_cycles() {
         // Names become "Name: Yes" lines: no colon, no line the file uses for something else, no repeats.
         assert_eq!(habit_name("  Read 20 pages ", &["Worked out"]), Some("Read 20 pages".into()));
-        for bad in ["", "  ", "Sleep: 8 h", "day", "Exercise notes", "worked OUT"] {
+        for bad in ["", "  ", "Sleep: 8 h", "day", "Exercise notes", "worked OUT", "\\odd"] {
             assert_eq!(habit_name(bad, &["Worked out"]), None, "{bad:?}");
         }
 
@@ -1122,15 +1195,37 @@ mod tests {
         assert!(!done.get(&p, day(30)));
     }
 
+    /// One failed read was kept as "not written" until the file changed, and the prompt came for a note that was there.
     #[test]
-    fn completeness_needs_every_answer_and_90_characters() {
+    fn done_cache_asks_again_after_a_file_that_did_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j.md");
+        let written = |bytes: &[u8]| {
+            fs::write(&p, bytes).unwrap();
+            fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        };
+        let mut done = DoneCache::default();
+        written(b"\xff");
+        assert!(!done.get(&p, day(31)));
+        written(b"## 2026-10-31 - 20:00\nnote\n");
+        assert!(done.get(&p, day(31)));
+    }
+
+    #[test]
+    fn an_entry_needs_its_day_and_every_answer_but_no_words() {
         let keys = [EXERCISE, DISTANCING];
-        let mut e = entry(&"x".repeat(89));
-        assert!(!e.is_complete(&keys));
-        e.note.push('é');
+        let mut e = entry("");
         assert!(e.is_complete(&keys));
+        // It is written without an empty line, reads back the same, and the day counts as written.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j.md");
+        save(&p, &e, 0, at(31, 20, 0)).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.split_once("Day: ").unwrap().1.contains("\n\n"), "{text}");
+        assert_eq!((parse(&p, day(31)).unwrap().unwrap(), has_entry(&p, day(31)).unwrap()), (e.clone(), true));
         e.set_habit(EXERCISE, None);
         assert!(!e.is_complete(&keys));
+        assert!(!Entry { day: None, ..entry("A long day.") }.is_complete(&keys));
     }
 
     #[test]

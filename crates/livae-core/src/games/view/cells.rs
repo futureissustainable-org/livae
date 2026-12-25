@@ -11,12 +11,13 @@ const NAME: Style = Style::new(42.0, Weight::Bold, 46.0).tracked(-0.038);
 const LONG_NAME: Style = Style::new(32.0, Weight::Bold, 38.0).tracked(-0.032);
 /// Names longer than this take the smaller size.
 const LONG: usize = 15;
-const SURENESS: Style = Style::new(16.0, Weight::Medium, 24.0);
 const FIGURE: Style = Style::new(24.0, Weight::Bold, 30.0).tracked(-0.025);
 const SAY_H: f32 = 128.0;
 const MARK: f32 = 52.0;
 const NUMBER_H: f32 = 108.0;
 const STRIP_H: f32 = 5.0;
+/// The way out before anything is answered: all of tonight's game, not one card of it (Mateus, 25.12.2026).
+const SKIP: &str = "Skip game";
 /// A word of the board, and a group once it is found.
 pub(super) const WORD_H: f32 = 58.0;
 pub(super) const WORD_W: f32 = W / 4.0;
@@ -64,8 +65,8 @@ impl Session {
         let w = (W - 2.0 * (CARDS - 1) as f32) / CARDS as f32;
         for i in 0..CARDS {
             let color = match self.run.told().get(i) {
-                Some(t) if t.ok => GREEN,
-                Some(_) => AMBER,
+                Some(true) => GREEN,
+                Some(false) => AMBER,
                 None if i == self.run.at() => Color::white(0.62),
                 None => Color::white(0.17),
             };
@@ -121,7 +122,7 @@ impl Session {
                 };
             }
             Card::Number(c) => {
-                let ok = run.told().last().is_some_and(|t| t.ok);
+                let ok = run.told().last() == Some(&true);
                 let shown = if answer.is_some() { grouped(m.rolled.round() as u64) } else { self.number_text() };
                 let color = if answer.is_some() && ok { GREEN } else { TEXT };
                 // A long number takes the size that fits.
@@ -133,7 +134,7 @@ impl Session {
                     }
                     s.hit(0.0, y - 4.0, W, NUMBER_H, Action::Number);
                     // Lit while the keyboard is on the number: a ring would cut its comma.
-                    let ink = if self.keys && self.focus() == Some(Action::Number) { TEXT } else { SECONDARY };
+                    let ink = if self.keys && self.focus() == Action::Number { TEXT } else { SECONDARY };
                     s.text("Drag the number, or type it", PAD, y + NUMBER_H + 2.0, INNER, 24.0, SMALL, ink, Align::Left);
                     y += NUMBER_H + 48.0;
                 } else {
@@ -152,7 +153,7 @@ impl Session {
             (None, Card::Number(_)) => Some(("Check", Action::Check, true)),
             _ => None,
         };
-        foot(s, y + STRIP_H, ("Stop", Action::Leave), right);
+        foot(s, y + STRIP_H, (if run.told().is_empty() { SKIP } else { "Stop" }, Action::Leave), right);
         self.ring(s);
     }
 
@@ -161,7 +162,7 @@ impl Session {
         let from = s.items.len();
         let mut at = y + 18.0;
         if let (Card::Number(c), Some(Answer::Number(v))) = (card, self.run.answer()) {
-            let ok = self.run.told().last().is_some_and(|t| t.ok);
+            let ok = self.run.told().last() == Some(&true);
             let said = if v == c.answer { "Exactly.".to_string() } else { format!("You said {}.", grouped(v.round() as u64)) };
             s.text(said, PAD, at, INNER, TELL.line, Style { weight: Weight::Bold, ..TELL }, if ok { GREEN } else { AMBER }, Align::Left);
             at += TELL.line;
@@ -172,7 +173,7 @@ impl Session {
         at + 20.0 - y
     }
 
-    /// One answer: white runs in from the left as far as you are sure, green over the right one once it is told.
+    /// One answer: white runs in from the left up to the pointer, green over the right one once it is told.
     fn half(&self, s: &mut Scene, y: f32, i: usize, name: &str, figure: &str, right: usize) {
         let action = Action::Half(i);
         let told = self.run.answer();
@@ -180,12 +181,10 @@ impl Session {
         // A name never runs into its figure: a very long one is set a little smaller.
         let room = INNER - FIGURE.width(figure) - 20.0;
         let style = Style { size: (style.size * (room / style.width(name)).min(1.0)).floor(), ..style };
-        let words = |s: &mut Scene, ink: Color, note: Color| {
+        let words = |s: &mut Scene, ink: Color| {
             s.text(name, PAD - 2.0, y, INNER, HALF_H, style, ink, Align::Left);
-            match (told, self.lean) {
-                (Some(_), _) => s.text(figure, PAD, y, INNER, HALF_H, FIGURE, note.alpha(note.a * self.motion.told), Align::Right),
-                (None, Some((at, f))) if at == i => s.text(format!("{}% sure", sureness(f)), PAD, y, INNER, HALF_H, SURENESS, note, Align::Right),
-                _ => {}
+            if told.is_some() {
+                s.text(figure, PAD, y, INNER, HALF_H, FIGURE, ink.alpha(ink.a * self.motion.told), Align::Right);
             }
         };
         let ink = match told {
@@ -193,13 +192,13 @@ impl Session {
             Some(Answer::Half(p)) if p == i && i != right => AMBER,
             Some(_) => Color::white(0.5),
         };
-        words(s, ink, ink);
+        words(s, ink);
         let fill = self.motion.fill[i];
         if fill > 0.0 {
             let mut over = Scene::panel(W);
             over.items.clear();
             over.fill(0.0, y, W, HALF_H, 0.0, if told.is_some() && i == right { GREEN } else { ACTION });
-            words(&mut over, INK, INK);
+            words(&mut over, INK);
             s.items.push(Item::Clip { x: 0.0, y, w: W * fill, h: HALF_H, items: over.items });
         }
         if told.is_none() {
@@ -268,12 +267,6 @@ impl Session {
             y += s.paragraph(why, PAD, y, INNER, SMALL, SECONDARY) + 12.0;
             s.rise(from, 3 + i, m.since);
         }
-        let (sure, held) = run.sure();
-        if sure > 1 {
-            s.fill(PAD, y, INNER, 1.0, 0.0, Color::white(0.12));
-            s.text(format!("You were sure {sure} times, and right {held}."), PAD, y + 13.0, INNER, 24.0, SMALL, SECONDARY, Align::Left);
-            y += 55.0;
-        }
         self.strip(s, y);
         foot(s, y + STRIP_H, (Place::Board.title(), Action::Board), Some(("Done", Action::Leave, true)));
         self.ring(s);
@@ -333,7 +326,8 @@ impl Session {
         if b.over() {
             foot(s, y, ("Another", Action::Board), Some(("Done", Action::Leave, true)));
         } else {
-            foot(s, y, ("Stop", Action::Leave), Some(("Check", Action::Check, b.ready())));
+            let untouched = b.shown().is_empty() && b.mistakes() == 0;
+            foot(s, y, (if untouched { SKIP } else { "Stop" }, Action::Leave), Some(("Check", Action::Check, b.ready())));
             // Shuffle stands between them, in the left cell's second half.
             if let Some(stop) = s.hits.iter_mut().find(|h| h.action == Action::Leave) {
                 stop.w = WORD_W;
@@ -357,14 +351,10 @@ impl Session {
     /// Where the keyboard is, once it is used.
     fn ring(&self, s: &mut Scene) {
         if self.keys
-            && let Some(hit) = self.focus().filter(|a| *a != Action::Number).and_then(|a| s.hit_of(a))
+            && self.focus() != Action::Number
+            && let Some(hit) = s.hit_of(self.focus())
         {
             s.ring(hit);
         }
     }
-}
-
-/// How sure a press is, by where in its half it lands: 50% at the left edge, 99% at the right.
-pub(super) fn sureness(f: f32) -> u8 {
-    (50.0 + f.clamp(0.0, 1.0) * 49.0).round() as u8
 }

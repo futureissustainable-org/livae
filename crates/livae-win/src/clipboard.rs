@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, gfx, Font, Panel, Trim, SECONDARY, TERTIARY, TEXT};
 use livae_core::icons::Icon;
+use crate::keys::{self, Typed, Wheel};
 use crate::shell::{self, Pixels};
 use crate::{app, config};
 
@@ -54,7 +55,6 @@ const THUMB_W: f32 = 120.0;
 const THUMB_H: f32 = 68.0;
 /// The quiet time column at the right.
 const TIME_W: f32 = 56.0;
-const WM_CHECK_FOCUS: u32 = WM_APP + 31;
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
@@ -332,7 +332,8 @@ pub struct Clipboard {
     /// The clipboard sequence number after our own last write.
     own_seq: u32,
     caret: bool,
-    high: Option<u16>,
+    typed: Typed,
+    wheel: Wheel,
     mouse: POINT,
 }
 
@@ -364,7 +365,8 @@ pub fn install() {
         slots: Vec::new(),
         own_seq: 0,
         caret: true,
-        high: None,
+        typed: Typed::default(),
+        wheel: Wheel::default(),
         mouse: POINT::default(),
     };
     c.panel.family = crate::motion::Family::Clipboard;
@@ -389,7 +391,7 @@ pub fn show_for(prev: HWND) {
 }
 
 pub fn hide() {
-    with(|c| c.hide(false));
+    with(|c| c.panel.hide(false));
 }
 
 pub fn showing() -> bool {
@@ -397,7 +399,7 @@ pub fn showing() -> bool {
 }
 
 pub fn toggle() {
-    if showing() { with(|c| c.hide(true)); } else { show(); }
+    if showing() { with(|c| c.panel.hide(true)); } else { show(); }
 }
 
 pub fn set_query(q: &str) {
@@ -407,9 +409,9 @@ pub fn set_query(q: &str) {
     });
 }
 
-/// The app the clipboard was opened over.
+/// The app the clipboard was opened over, while it is open.
 pub fn front() -> HWND {
-    with(|c| c.panel.prev).unwrap_or_default()
+    with(|c| c.panel.front()).unwrap_or_default()
 }
 
 pub fn blink() -> bool {
@@ -437,20 +439,19 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     });
 }
 
+/// Said when no app has the focus to paste into, or pasting is off.
+pub const PASTE_YOURSELF: &str = "Copied. Press Ctrl+V to paste";
+
 /// Press Ctrl+V in the app we handed the focus back to.
 pub fn send_paste() {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() || app::is_ours(fg) {
-            glass::toast("Copied. Press Ctrl+V to paste", glass::cursor());
+            glass::toast(PASTE_YOURSELF, glass::cursor());
             return;
         }
-        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 } },
-        };
-        let v = VIRTUAL_KEY(b'V' as u16);
-        let inputs = [key(VK_CONTROL, false), key(v, false), key(v, true), key(VK_CONTROL, true)];
+        let (v, press) = (VIRTUAL_KEY(b'V' as u16), KEYBD_EVENT_FLAGS(0));
+        let inputs = [(VK_CONTROL, press), (v, press), (v, KEYEVENTF_KEYUP), (VK_CONTROL, KEYEVENTF_KEYUP)].map(|(vk, flags)| crate::expand::input(vk, 0, flags));
         SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
@@ -481,8 +482,7 @@ impl Clipboard {
             return;
         }
         let app = shell::process_name(unsafe { GetForegroundWindow() });
-        let ignored = config::get().ignore_apps.iter().any(|a| a.trim_end_matches(".exe").eq_ignore_ascii_case(&app));
-        if ignored {
+        if config::with(|s| s.ignore_apps.iter().any(|a| a.trim_end_matches(".exe").eq_ignore_ascii_case(&app))) {
             return;
         }
         let raw = {
@@ -581,7 +581,7 @@ impl Clipboard {
     }
 
     fn prune(&mut self) {
-        remove_images(self.history.prune(config::get().history));
+        remove_images(self.history.prune(config::with(|s| s.history)));
     }
 
     fn save(&self) {
@@ -684,12 +684,6 @@ impl Clipboard {
         self.panel.top = top;
     }
 
-    fn hide(&mut self, restore: bool) {
-        if self.panel.visible() {
-            self.panel.hide(restore);
-        }
-    }
-
     fn query_changed(&mut self) {
         self.band.reset();
         self.selected = 0;
@@ -721,7 +715,7 @@ impl Clipboard {
 
     /// The list's room for rows: as tall as the search's list at Results shown.
     fn room() -> f32 {
-        livae_core::settings::rows_shown(config::get().results) as f32 * SEARCH_ROW_H
+        livae_core::settings::rows_shown(config::with(|s| s.results)) as f32 * SEARCH_ROW_H
     }
 
     /// How many items fit from `first` (at least one).
@@ -813,11 +807,11 @@ impl Clipboard {
         self.history.touch(i, now());
         self.save();
         let at = glass::cursor();
-        self.hide(true);
-        if config::get().paste {
+        self.panel.hide(true);
+        if config::with(|s| s.paste) {
             app::paste_soon();
         } else {
-            glass::toast("Copied. Press Ctrl+V to paste", at);
+            glass::toast(PASTE_YOURSELF, at);
         }
     }
 
@@ -841,7 +835,7 @@ impl Clipboard {
 
     fn darkness(&self) -> f32 {
         // It sits over the text being written: dark enough that nothing behind stays readable.
-        config::get().glass.max(0.6) as f32
+        config::with(|s| s.glass).max(0.6) as f32
     }
 
     fn paint_all(&mut self) {
@@ -1002,104 +996,50 @@ impl Clipboard {
     }
 
     fn key(&mut self, vk: u16) -> bool {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        let cmd = ctrl && !alt;
+        let cmd = keys::down(VK_CONTROL) && !keys::down(VK_MENU);
         let vk = VIRTUAL_KEY(vk);
+        self.caret = true;
         match vk {
-            VK_ESCAPE => self.hide(true),
+            VK_ESCAPE => self.panel.hide(true),
             VK_RETURN => self.paste(self.selected),
             VK_DOWN => self.move_selection(1),
             VK_UP => self.move_selection(-1),
             VK_NEXT => self.move_selection(self.fit_from(self.first) as isize),
             VK_PRIOR => self.move_selection(-(self.fit_from(self.first) as isize)),
             VK_DELETE if cmd => self.delete(),
-            VK_LEFT => self.field.left(shift, cmd),
-            VK_RIGHT => self.field.right(shift, cmd),
-            VK_HOME => self.field.home(shift),
-            VK_END => self.field.end(shift),
-            VK_BACK => {
-                self.field.backspace(cmd);
-                self.query_changed();
-            }
-            VK_DELETE => {
-                self.field.delete(false);
-                self.query_changed();
-            }
             VK_OEM_COMMA if cmd => {
-                self.hide(true);
+                self.panel.hide(true);
                 app::open_settings();
             }
             _ if cmd && vk.0 == b'P' as u16 => self.pin(),
-            _ if cmd && vk.0 == b'A' as u16 => self.field.select_all(),
-            _ if cmd && vk.0 == b'C' as u16 => {
-                if let Some(t) = self.field.selected_text().map(str::to_string) {
-                    put_text(&t);
-                }
-            }
-            _ if cmd && vk.0 == b'X' as u16 => {
-                if let Some(t) = self.field.cut() {
-                    put_text(&t);
-                    self.query_changed();
-                }
-            }
-            _ if cmd && vk.0 == b'V' as u16 => {
-                if let Some(t) = get_text() {
-                    self.field.insert(&t);
-                    self.query_changed();
-                }
-            }
             _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => {
                 // Rows differ in height: only the ones on screen have a number.
                 if let Some(i) = livae_core::rows::shortcut_row((vk.0 - b'0' as u16) as usize, self.first, self.fit_from(self.first)) {
                     self.paste(i);
                 }
             }
-            _ => return false,
-        }
-        if self.panel.visible() {
-            self.caret = true;
-            self.paint_field();
+            _ => match keys::edit(&mut self.field, vk, keys::down(VK_SHIFT), cmd) {
+                Some(true) => self.query_changed(),
+                Some(false) => self.paint_field(),
+                None => return false,
+            },
         }
         true
     }
 
     fn handle(&mut self, part: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         let card = part == glass::CLIP_CARD;
+        if let Some(done) = self.panel.leave(card, msg, wparam) {
+            return Some(done);
+        }
         match msg {
             WM_PAINT | shell::WM_PICTURE => {
                 if card { self.paint_card() } else { self.paint_field() }
                 Some(LRESULT(0))
             }
-            WM_ACTIVATE if !card && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                unsafe {
-                    let _ = PostMessageW(Some(self.panel.capsule.hwnd), WM_CHECK_FOCUS, WPARAM(0), LPARAM(0));
-                }
-                None
-            }
-            WM_CHECK_FOCUS => {
-                if self.panel.visible() && !config::offscreen() && unsafe { GetForegroundWindow() } != self.panel.capsule.hwnd {
-                    self.hide(false);
-                }
-                Some(LRESULT(0))
-            }
-            WM_CLOSE => {
-                self.hide(true);
-                Some(LRESULT(0))
-            }
             WM_KEYDOWN => self.key(wparam.0 as u16).then_some(LRESULT(0)),
             WM_CHAR => {
-                let u = wparam.0 as u16;
-                let text = if (0xD800..0xDC00).contains(&u) {
-                    self.high = Some(u);
-                    None
-                } else if (0xDC00..0xE000).contains(&u) {
-                    self.high.take().and_then(|h| String::from_utf16(&[h, u]).ok())
-                } else {
-                    char::from_u32(u as u32).map(String::from)
-                };
-                if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
+                if let Some(t) = self.typed.text(wparam) {
                     self.field.insert(&t);
                     self.query_changed();
                 }
@@ -1123,8 +1063,10 @@ impl Clipboard {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as isize;
-                self.scroll(-delta.signum() * 3);
+                match self.wheel.rows(wparam) {
+                    0 => {}
+                    rows => self.scroll(rows),
+                }
                 Some(LRESULT(0))
             }
             _ => None,

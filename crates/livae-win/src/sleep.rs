@@ -60,7 +60,7 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 }
 
 fn schedule() -> SleepSchedule {
-    config::get().sleep.schedule()
+    config::with(|s| s.sleep.schedule())
 }
 
 fn build() -> Ui {
@@ -186,9 +186,7 @@ fn handle_snooze() {
     }
     with(|u| u.dismiss());
     app::reschedule_sleep();
-    if !config::test_mode() {
-        crate::tray::update(app::main_hwnd());
-    }
+    crate::tray::refresh();
 }
 
 pub fn install() {
@@ -196,7 +194,7 @@ pub fn install() {
 }
 
 pub fn next_check_ms() -> Option<u32> {
-    if config::test_mode() || !config::get().sleep.enabled || breaks::is_away() {
+    if config::test_mode() || !config::with(|s| s.sleep.enabled) || breaks::is_away() {
         return None;
     }
     let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
@@ -208,7 +206,7 @@ pub fn check() {
     if config::test_mode() {
         return;
     }
-    if !config::get().sleep.enabled {
+    if !config::with(|s| s.sleep.enabled) {
         with(|u| {
             if u.showing && !u.is_preview {
                 u.dismiss();
@@ -265,7 +263,7 @@ pub fn showing() -> bool {
 }
 
 pub fn waiting_since() -> Option<core::NaiveTime> {
-    if !config::get().sleep.enabled {
+    if !config::with(|s| s.sleep.enabled) {
         return None;
     }
     let (s, now) = (schedule(), core::now());
@@ -273,7 +271,7 @@ pub fn waiting_since() -> Option<core::NaiveTime> {
 }
 
 pub fn status_line() -> String {
-    if !config::get().sleep.enabled {
+    if !config::with(|s| s.sleep.enabled) {
         return "Sleep nudge off".into();
     }
     let (s, now, utc) = (schedule(), core::now(), core::now_utc_ms());
@@ -292,7 +290,7 @@ pub fn dismiss_tonight() {
 
 pub fn settings_changed() {
     SCHED.with(|s| s.borrow_mut().tracker.reset_for_settings());
-    let keep_open = config::get().sleep.enabled && schedule().active(core::now());
+    let keep_open = config::with(|s| s.sleep.enabled) && schedule().active(core::now());
     with(|u| {
         if u.showing {
             if !keep_open {
@@ -334,7 +332,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
                     return;
                 }
                 if !u.is_preview
-                    && (!config::get().sleep.enabled || u.shown_night != Some(core::night_day(core::now())))
+                    && (!config::with(|s| s.sleep.enabled) || u.shown_night != Some(core::night_day(core::now())))
                 {
                     u.dismiss();
                     auto_closed = true;
@@ -344,9 +342,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             });
             if auto_closed {
                 app::reschedule_sleep();
-                if !config::test_mode() {
-                    crate::tray::update(app::main_hwnd());
-                }
+                crate::tray::refresh();
             }
             Some(LRESULT(0))
         }

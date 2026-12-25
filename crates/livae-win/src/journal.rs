@@ -20,7 +20,7 @@ use livae_core::games;
 use livae_core::games::state::GamesState;
 use livae_core::games::view::note::{self as face, Face, Press};
 use livae_core::games::view::{Action, Clock, Key as GameKey, Outcome, Place, Session, Sky, CORNER, TALLEST, W};
-use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS, MIN_CHARS};
+use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS};
 use livae_core::settings::{EveningFlow, Habit};
 use livae_light::{Pane, Window};
 use windows::core::{w, HSTRING};
@@ -109,7 +109,7 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 }
 
 fn habits() -> Vec<Habit> {
-    config::get().journal.habits
+    config::with(|s| s.journal.habits.clone())
 }
 
 fn keys(habits: &[Habit]) -> Vec<String> {
@@ -117,16 +117,16 @@ fn keys(habits: &[Habit]) -> Vec<String> {
 }
 
 fn schedule() -> Schedule {
-    config::get().journal.schedule()
+    config::with(|s| s.journal.schedule())
 }
 
 fn flow() -> EveningFlow {
-    config::get().journal.evening
+    config::with(|s| s.journal.evening)
 }
 
 /// Tonight's game, from the settings.
 fn tonights_game(day: NaiveDate) -> Place {
-    config::get().journal.game.on(day)
+    config::with(|s| s.journal.game.on(day))
 }
 
 /// Tonight's game is over: played to its end, left, or played anyway.
@@ -142,7 +142,7 @@ pub fn file() -> PathBuf {
     if config::test_mode() {
         return config::data_dir().join(TEST_FILE);
     }
-    livae_core::settings::expand(&config::get().journal.file, &config::home())
+    config::with(|s| livae_core::settings::expand(&s.journal.file, &config::home()))
 }
 
 /// Where finished games are recorded: `games-state.json` in the data folder; a test copy (and anything opened with
@@ -171,6 +171,16 @@ fn vesper_running() -> bool {
 /// The journal (or a game in its place) is on screen.
 pub fn showing() -> bool {
     with(|u| u.showing).unwrap_or(false)
+}
+
+/// Tonight's journal is begun and not saved, on screen or put away by a snooze. It is kept only in this process, so
+/// nothing may restart Livae meanwhile.
+pub fn drafting() -> bool {
+    with(|u| {
+        let begun = u.draft.day.is_some() || u.draft.answers.iter().any(|(_, a)| a.is_some()) || !u.note.text().trim().is_empty();
+        begun && u.mode != Mode::Edit && u.date == core::day(core::now())
+    })
+    .unwrap_or(false)
 }
 
 fn build() -> Ui {
@@ -244,7 +254,7 @@ impl Ui {
     }
 
     fn dismiss_title(&self) -> String {
-        self.mode.dismiss_label(config::get().journal.snooze_min)
+        self.mode.dismiss_label(config::with(|s| s.journal.snooze_min))
     }
 
     fn panel_focused(&self) -> bool {
@@ -858,7 +868,7 @@ pub fn next_check_ms() -> Option<u32> {
     if config::test_mode() && SCHED.with(|s| s.borrow().test_file.is_none()) {
         return None;
     }
-    if !config::get().journal.enabled {
+    if !config::with(|s| s.journal.enabled) {
         return None;
     }
     let (s, now) = (schedule(), core::now());
@@ -873,7 +883,7 @@ pub fn check() {
     if config::test_mode() && SCHED.with(|s| s.borrow().test_file.is_none()) {
         return;
     }
-    if !config::get().journal.enabled || showing() {
+    if !config::with(|s| s.journal.enabled) || showing() {
         return;
     }
     let (s, now) = (schedule(), core::now());
@@ -983,7 +993,7 @@ fn game_over() {
 /// entry is complete; a press then only beeps.
 fn save() {
     let keys = keys(&habits());
-    let Some(entry) = with(|u| (u.showing && !u.saving && u.role.is_none()).then(|| u.entry())).flatten() else { return };
+    let Some((entry, date)) = with(|u| (u.showing && !u.saving && u.role.is_none()).then(|| (u.entry(), u.draft.date))).flatten() else { return };
     if !entry.is_complete(&keys) {
         unsafe {
             let _ = MessageBeep(MB_OK);
@@ -999,7 +1009,7 @@ fn save() {
         u.changed();
     });
     std::thread::spawn(move || {
-        let result = core::save(&path, &entry, snoozes, now).map_err(|e| format!("{}: {e}", path.display()));
+        let result = core::save(&path, &entry, snoozes, date, now).map_err(|e| format!("{}: {e}", path.display()));
         app::on_main(move || saved(result));
     });
 }
@@ -1036,9 +1046,7 @@ fn saved(result: Result<(), String>) {
             }
             app::reschedule_journal();
             app::reschedule_breaks();
-            if !config::test_mode() {
-                crate::tray::update(app::main_hwnd());
-            }
+            crate::tray::refresh();
         }
         Err(e) => {
             eprintln!("livae: journal not saved: {e}");
@@ -1105,8 +1113,7 @@ pub fn show_game_test(place: Place) {
 /// The snooze still running, for the capsule at the top of the screen: seconds left and whether that is the last
 /// minute. None while the prompt shows, with the capsule turned off, before a snooze, and once the evening is done.
 pub fn snooze_left() -> Option<(i64, bool)> {
-    let j = config::get().journal;
-    if !j.enabled || !j.snooze_pill || showing() {
+    if !config::with(|s| s.journal.enabled && s.journal.snooze_pill) || showing() {
         return None;
     }
     // The cheap question first: most seconds of the day nothing is snoozed, and nothing else is looked at.
@@ -1127,7 +1134,7 @@ pub fn open_early() {
 /// Since when today's evening has been due and not done (the tray menu's "Journal waits since 20:00"); None while
 /// it is off, early, done, or Vesper still runs.
 pub fn waiting_since() -> Option<core::NaiveTime> {
-    if !config::get().journal.enabled {
+    if !config::with(|s| s.journal.enabled) {
         return None;
     }
     let now = core::now();
@@ -1137,7 +1144,7 @@ pub fn waiting_since() -> Option<core::NaiveTime> {
 
 /// One line for the menu: "Opens at 20:00", "Snoozed until 20:15", "Due now", "Done today", "Vesper is running".
 pub fn status_line() -> String {
-    if !config::get().journal.enabled {
+    if !config::with(|s| s.journal.enabled) {
         return "Journal off".into();
     }
     if vesper_running() {
@@ -1196,7 +1203,6 @@ pub fn dump() -> String {
         } else {
             let _ = writeln!(s, "note {:?}", entry.note);
         }
-        let _ = writeln!(s, "meter {} / {MIN_CHARS}", entry.note_len().min(MIN_CHARS));
         for h in habits() {
             let answer = match u.draft.answer(&h.key) {
                 Some(true) => "yes",

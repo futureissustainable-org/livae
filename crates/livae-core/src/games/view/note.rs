@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 
 use super::cells::note_foot;
 use super::*;
-use crate::journal::{Draft, DAY_LABELS, MIN_CHARS};
+use crate::journal::{Draft, DAY_LABELS};
 use crate::settings::Habit;
 
 /// The thought: 22 pt on 32 pt lines, three of them to start, six at most, then it scrolls.
@@ -113,8 +113,7 @@ pub struct Face {
     pub day: Option<usize>,
     /// Each habit's name and answer, in the settings' order.
     pub habits: Vec<(String, Option<bool>)>,
-    /// The note's length as Save counts it, and how many lines it takes in its field.
-    pub chars: usize,
+    /// How many lines the note takes in its field.
     pub lines: usize,
     pub complete: bool,
     pub saving: bool,
@@ -149,7 +148,6 @@ impl Face {
             date: Some(date),
             day: draft.day,
             habits: habits.iter().map(|h| (h.label.clone(), draft.answer(&h.key))).collect(),
-            chars: entry.note_len(),
             complete: entry.is_complete(&keys),
             motion: Motion::settled(draft.day),
             ..Self::default()
@@ -182,12 +180,7 @@ impl Face {
         let share = arrived(since, 2);
         let mut y = NOTE_Y + note.3 + 20.0;
         let from = s.items.len();
-        // The answers' top line fills as the thought grows, and is full at 90 characters.
         s.rule(y);
-        let written = (self.chars as f32 / MIN_CHARS as f32).min(1.0);
-        if written > 0.0 {
-            s.fill(0.0, y, (W * written).round(), 1.0, 0.0, Color::white(1.0));
-        }
         self.days(&mut s, y + 1.0);
         y += DAY_H;
         s.rise(from, 3, since);

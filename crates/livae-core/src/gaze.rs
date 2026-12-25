@@ -10,15 +10,15 @@
 //! Camera frames are processed in reusable in-memory input buffers and never written to disk.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 
 use rten::{Model, Value};
 use rten_tensor::prelude::*;
 use rten_tensor::TensorView;
-use sha2::{Digest, Sha256};
 
 use crate::breaks::{GazeReason, GazeState};
+use crate::update::{curl, verify};
 
 // ---- Model manifest & on-demand SHA-256 download ---------------------------------------------------------------
 
@@ -62,31 +62,15 @@ pub fn models_ready(support_dir: &Path) -> bool {
     MODELS.iter().all(|m| std::fs::metadata(dir.join(m.file)).is_ok_and(|meta| meta.len() == m.size))
 }
 
-/// Full integrity check against the pinned sizes and SHA-256 digests.
-pub fn verify_models(support_dir: &Path) -> bool {
+/// Every model against its pinned size and SHA-256. A damaged one is deleted: at its full size it counts as ready, so
+/// it would never be downloaded again.
+fn verify_models(support_dir: &Path) -> bool {
     let dir = model_dir(support_dir);
-    MODELS.iter().all(|m| verify_file(&dir.join(m.file), m.size, m.sha256).is_ok())
-}
-
-fn verify_file(path: &Path, expected_size: u64, expected_sha: &str) -> Result<(), &'static str> {
-    let bytes = std::fs::read(path).map_err(|_| "could not read downloaded file")?;
-    if bytes.len() as u64 != expected_size {
-        return Err("unexpected file size");
+    let damaged: Vec<PathBuf> = MODELS.iter().filter(|m| verify(&dir.join(m.file), m.size, m.sha256).is_err()).map(|m| dir.join(m.file)).collect();
+    for file in &damaged {
+        let _ = std::fs::remove_file(file);
     }
-    if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha) {
-        return Err("SHA-256 mismatch");
-    }
-    Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    damaged.is_empty()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,38 +121,19 @@ pub fn ensure_models_async(support_dir: PathBuf, on_done: impl FnOnce() + Send +
     });
 }
 
-fn quiet_curl() -> Command {
-    #[cfg(windows)]
-    let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-        .join("System32")
-        .join("curl.exe");
-    #[cfg(not(windows))]
-    let program = PathBuf::from("/usr/bin/curl");
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd
-}
-
 /// Download any missing/corrupt model files synchronously via the system `curl`, verifying exact size and SHA-256.
 pub fn download_models_sync(support_dir: &Path) -> Result<(), String> {
     let dir = model_dir(support_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create model folder: {e}"))?;
     for spec in MODELS {
         let dest = dir.join(spec.file);
-        if verify_file(&dest, spec.size, spec.sha256).is_ok() {
+        if verify(&dest, spec.size, spec.sha256).is_ok() {
             continue;
         }
         let _ = std::fs::remove_file(&dest);
         let tmp = dir.join(format!("{}.part", spec.file));
-        let status = quiet_curl()
+        let status = curl()
             .args([
-                "-q",
-                "-fsSL",
                 "--proto",
                 "=https",
                 "--proto-redir",
@@ -185,15 +150,16 @@ pub fn download_models_sync(support_dir: &Path) -> Result<(), String> {
             ])
             .arg(&tmp)
             .arg(spec.url)
+            .stdout(Stdio::null())
             .status()
             .map_err(|e| format!("curl failed to start: {e}"))?;
         if !status.success() {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("could not download {}", spec.file));
         }
-        if let Err(why) = verify_file(&tmp, spec.size, spec.sha256) {
+        if let Err(why) = verify(&tmp, spec.size, spec.sha256) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{} failed verification ({why})", spec.file));
+            return Err(format!("{}: {why}", spec.file));
         }
         std::fs::rename(&tmp, &dest).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
@@ -341,13 +307,11 @@ pub struct FaceMeshFrame {
     pub head_yaw_deg: f32,
     pub head_pitch_deg: f32,
     pub head_roll_deg: f32,
-    /// Left/right iris `(cx, cy, radius_px)` in camera pixel space.
-    pub iris_left: [f32; 3],
-    pub iris_right: [f32; 3],
 }
 
 impl GazeEngine {
-    /// Load all three models from `support_dir/models/face-landmarker-v1/`. Verifies SHA-256 before loading.
+    /// Load all three models from `support_dir/models/face-landmarker-v1/`. Verifies SHA-256 before loading; a damaged
+    /// model is deleted, so the next look-away break downloads it again.
     pub fn load(support_dir: &Path) -> Result<Self, GazeReason> {
         if !verify_models(support_dir) {
             return Err(GazeReason::ModelMissing);
@@ -370,17 +334,8 @@ impl GazeEngine {
         })
     }
 
-    /// Reset face lock (e.g. if a new break starts).
-    pub fn reset(&mut self) {
-        self.tracked_roi = None;
-    }
-
-    /// Analyze one packed RGB24 frame (`rgb.len() >= w * h * 3`). Never stores or copies the frame past return.
-    pub fn analyze_rgb(&mut self, rgb: &[u8], w: usize, h: usize) -> FrameObservation {
-        self.analyze_rgb_visual(rgb, w, h).0
-    }
-
-    /// Analyze one RGB24 frame and also return live 478-point 3D facial geometry when a face is locked.
+    /// Analyze one packed RGB24 frame (`rgb.len() >= w * h * 3`), with the live 478-point 3D facial geometry when a
+    /// face is locked. Never stores or copies the frame past return.
     pub fn analyze_rgb_visual(&mut self, rgb: &[u8], w: usize, h: usize) -> (FrameObservation, Option<FaceMeshFrame>) {
         let mut obs = FrameObservation::default();
         if w < 16 || h < 16 || rgb.len() < w * h * 3 {
@@ -611,17 +566,6 @@ fn build_face_mesh_frame(lm: &LandmarksOut, obs: &FrameObservation, frame_w: usi
     for (f2, c3) in lm.frame_lm.iter().zip(lm.crop_lm.iter()) {
         landmarks.push([f2[0], f2[1], c3[2] * lm.scale]);
     }
-    let iris_info = |center: usize, ring: [usize; 4]| -> [f32; 3] {
-        let c = landmarks[center];
-        let mut sum_r = 0.0f32;
-        for idx in ring {
-            let p = landmarks[idx];
-            sum_r += (p[0] - c[0]).hypot(p[1] - c[1]);
-        }
-        [c[0], c[1], (sum_r * 0.25).max(2.0)]
-    };
-    let iris_left = iris_info(468, [469, 470, 471, 472]);
-    let iris_right = iris_info(473, [474, 475, 476, 477]);
     FaceMeshFrame {
         landmarks,
         frame_w,
@@ -629,8 +573,6 @@ fn build_face_mesh_frame(lm: &LandmarksOut, obs: &FrameObservation, frame_w: usi
         head_yaw_deg: obs.head_yaw_deg,
         head_pitch_deg: obs.head_pitch_deg,
         head_roll_deg: obs.head_roll_deg,
-        iris_left,
-        iris_right,
     }
 }
 
@@ -902,6 +844,18 @@ fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// What a `--test` copy shows in place of the webcam: the state `LIVAE_TEST_GAZE` names.
+pub fn test_state(name: Option<&str>) -> GazeState {
+    match name {
+        Some("away") => GazeState::LookingAway,
+        Some("down") => GazeState::GlancingDown,
+        Some("dark") => GazeState::Degraded(GazeReason::TooDark),
+        Some("denied") => GazeState::Degraded(GazeReason::Denied),
+        Some("starting") => GazeState::Starting,
+        _ => GazeState::LookingAtScreen,
+    }
+}
+
 // ---- Temporal Schmitt-trigger classifier (`LookAwayFilter`) ----------------------------------------------------
 
 /// Multi-monitor layout hint relative to the primary/camera display.
@@ -960,10 +914,6 @@ impl LookAwayFilter {
         }
     }
 
-    pub fn state(&self) -> GazeState {
-        self.state
-    }
-
     /// Feed a hard camera error (denied, unavailable, disconnected).
     pub fn on_error(&mut self, reason: GazeReason) -> GazeState {
         self.state = GazeState::Degraded(reason);
@@ -993,8 +943,16 @@ impl LookAwayFilter {
         self.state
     }
 
-    pub fn check_stall(&mut self, now: f64) -> GazeState {
-        self.check_stall_with_ready(now, true)
+    /// The app's look once a second, from outside the camera's thread: `seen` says a frame came since the last look,
+    /// `ready` that the camera is open. Returns the state when frames have stopped.
+    pub fn watch(&mut self, now: f64, seen: bool, ready: bool) -> Option<GazeState> {
+        if seen {
+            // Frames are coming: the wait starts again.
+            *self = Self::new(now - Self::WARMUP_SECS, MonitorLayout::default());
+            return None;
+        }
+        let state = self.check_stall_with_ready(now, ready);
+        (state == GazeState::Degraded(GazeReason::Stalled)).then_some(state)
     }
 
     /// Classify one camera observation at `now` (monotonic or wall-clock seconds).
@@ -1277,14 +1235,36 @@ mod tests {
     }
 
     #[test]
-    fn verify_file_distinguishes_size_and_sha_mismatch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("m.onnx");
-        std::fs::write(&p, b"hello").unwrap();
-        let good_sha = sha256_hex(b"hello");
-        assert!(verify_file(&p, 5, &good_sha).is_ok());
-        assert_eq!(verify_file(&p, 6, &good_sha), Err("unexpected file size"));
-        assert_eq!(verify_file(&p, 5, "0000"), Err("SHA-256 mismatch"));
+    fn the_apps_look_reports_a_stall_and_a_frame_ends_it() {
+        let stalled = Some(GazeState::Degraded(GazeReason::Stalled));
+        let mut f = LookAwayFilter::new(10.0, MonitorLayout::default());
+        assert_eq!(f.watch(11.0, true, true), None);
+        assert_eq!(f.watch(12.0, false, true), None);
+        assert_eq!(f.watch(13.0, false, true), None);
+        assert_eq!(f.watch(14.0, false, true), stalled, "two seconds without a frame");
+        assert_eq!(f.watch(15.0, true, true), None);
+        // Never open, with no frame at all: only the longer start is allowed.
+        let mut late = LookAwayFilter::new(10.0, MonitorLayout::default());
+        assert_eq!(late.watch(13.9, false, false), None);
+        assert_eq!(late.watch(14.0, false, false), stalled);
+        // An error of its own is not a stall.
+        late.on_error(GazeReason::Denied);
+        assert_eq!(late.watch(20.0, false, false), None);
+        assert_eq!((test_state(Some("away")), test_state(None)), (GazeState::LookingAway, GazeState::LookingAtScreen));
+    }
+
+    /// A model of the right size with wrong bytes counted as ready, so every look-away break ran without the camera.
+    #[test]
+    fn a_damaged_model_is_deleted_to_be_downloaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(model_dir(dir.path())).unwrap();
+        for m in MODELS {
+            std::fs::File::create(model_dir(dir.path()).join(m.file)).unwrap().set_len(m.size).unwrap();
+        }
+        assert!(models_ready(dir.path()), "by their sizes alone");
+        assert_eq!(GazeEngine::load(dir.path()).err(), Some(GazeReason::ModelMissing));
+        assert!(!models_ready(dir.path()));
+        assert_eq!(std::fs::read_dir(model_dir(dir.path())).unwrap().count(), 0);
     }
 
     #[test]
@@ -1314,7 +1294,7 @@ mod tests {
         assert_eq!(f3.update(1.7, away), GazeState::LookingAway);
 
         // Stalled camera degrades after 1.8 s without frames.
-        assert_eq!(f3.check_stall(4.0), GazeState::Degraded(GazeReason::Stalled));
+        assert_eq!(f3.check_stall_with_ready(4.0, true), GazeState::Degraded(GazeReason::Stalled));
     }
 
     #[test]
@@ -1356,8 +1336,8 @@ mod tests {
 
         let mut engine = GazeEngine::load(tmp.path()).expect("load verified models");
         // First call acquires via BlazeFace; second call tracks via previous landmarks ROI.
-        let o1 = engine.analyze_rgb(&rgb, w, h);
-        let o2 = engine.analyze_rgb(&rgb, w, h);
+        let (o1, _) = engine.analyze_rgb_visual(&rgb, w, h);
+        let (o2, _) = engine.analyze_rgb_visual(&rgb, w, h);
         eprintln!("frame1: {o1:?}\nframe2: {o2:?}");
         assert!(o1.face_present && o1.presence_score > 0.7, "expected real face on acquisition: {o1:?}");
         assert!(o2.face_present && o2.presence_score > 0.7, "expected real face on tracking: {o2:?}");

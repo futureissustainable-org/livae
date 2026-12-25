@@ -169,37 +169,24 @@ impl Breaks {
     /// second and a minute. In `LookAway` mode, the rhythm is fixed to 3 s warning and 20 s every 20 min with no
     /// long quote breaks, leaving the user's `Standard` schedule intact when switching back.
     pub fn rules(&self) -> crate::breaks::Rules {
+        let standard = crate::breaks::Rules {
+            enabled: self.enabled,
+            mode: self.mode,
+            every: self.mini_every_min.max(1) as f64 * 60.0,
+            mini_seconds: self.mini_seconds.max(1) as f64,
+            mini_strict: self.mini_strict,
+            long_enabled: self.long_enabled,
+            long_every: self.long_every,
+            long_seconds: self.long_minutes.max(1) as f64 * 60.0,
+            long_postpone: self.long_postpone_min as f64 * 60.0,
+            weekends_off: self.weekends_off,
+            natural_reset: self.natural_reset_min as f64 * 60.0,
+            notice: self.notice_seconds as f64,
+            delay: self.delay_min.max(1) as f64 * 60.0,
+        };
         match self.mode {
-            BreakMode::Standard => crate::breaks::Rules {
-                enabled: self.enabled,
-                mode: BreakMode::Standard,
-                every: self.mini_every_min.max(1) as f64 * 60.0,
-                mini_seconds: self.mini_seconds.max(1) as f64,
-                mini_strict: self.mini_strict,
-                long_enabled: self.long_enabled,
-                long_every: self.long_every,
-                long_seconds: self.long_minutes.max(1) as f64 * 60.0,
-                long_postpone: self.long_postpone_min as f64 * 60.0,
-                weekends_off: self.weekends_off,
-                natural_reset: self.natural_reset_min as f64 * 60.0,
-                notice: self.notice_seconds as f64,
-                delay: self.delay_min.max(1) as f64 * 60.0,
-            },
-            BreakMode::LookAway => crate::breaks::Rules {
-                enabled: self.enabled,
-                mode: BreakMode::LookAway,
-                every: 20.0 * 60.0,
-                mini_seconds: 20.0,
-                mini_strict: self.mini_strict,
-                long_enabled: false,
-                long_every: self.long_every,
-                long_seconds: self.long_minutes.max(1) as f64 * 60.0,
-                long_postpone: self.long_postpone_min as f64 * 60.0,
-                weekends_off: self.weekends_off,
-                natural_reset: self.natural_reset_min as f64 * 60.0,
-                notice: 3.0,
-                delay: self.delay_min.max(1) as f64 * 60.0,
-            },
+            BreakMode::Standard => standard,
+            BreakMode::LookAway => crate::breaks::Rules { every: 20.0 * 60.0, mini_seconds: 20.0, long_enabled: false, notice: 3.0, ..standard },
         }
     }
 }

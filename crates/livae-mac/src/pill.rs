@@ -16,8 +16,8 @@ use livae_core::needs;
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor,
-    NSEvent, NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBezierPath, NSColor,
+    NSEvent, NSPanel, NSResponder, NSScreen, NSView, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSTimer};
 
@@ -98,22 +98,10 @@ thread_local! {
 fn build(mtm: MainThreadMarker) -> Pill {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H));
     // Non-activating and never key: showing it, ticking it and clicking it leave the keyboard where it is.
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        frame,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let panel = ui::capsule_panel(mtm, frame.size, NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
     panel.setHasShadow(false);
     panel.setIgnoresMouseEvents(false);
-    panel.setHidesOnDeactivate(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
-    panel.setLevel(NSStatusWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
-    unsafe { panel.setReleasedWhenClosed(false) };
     panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     let glass = Glass::new(mtm, H / 2.0, 1.0);
     panel.setContentView(Some(&glass.root));
@@ -188,13 +176,8 @@ fn tick() {
     }
     let (seconds, last_minute) = match pill_step(left, test, quiet, shown()) {
         PillStep::Show { seconds, last_minute } => (seconds, last_minute),
-        PillStep::Hide => {
-            hide();
-            if left.is_none() {
-                stop_timer();
-            }
-            return;
-        }
+        // Quiet for now: the timer goes on, so it comes back.
+        PillStep::Hide => return hide(),
         PillStep::Ended(end) => {
             hide();
             stop_timer();
@@ -242,10 +225,7 @@ fn clicked() {
     dispatch2::DispatchQueue::main().exec_async(move || if test { crate::journal::show_test(None) } else { crate::journal::open_early() });
 }
 
-/// Demand-driven: starts no timer until a snooze actually begins (0 wakeups/hr while idle).
-pub fn install(_mtm: MainThreadMarker) {}
-
-/// Start ticking when a journal snooze or test countdown begins.
+/// Start ticking when a journal snooze or test countdown begins: until then there is no timer at all.
 pub fn wake() {
     ensure_timer();
     tick();

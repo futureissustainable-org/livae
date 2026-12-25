@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use chrono::NaiveDate;
+
 #[derive(Debug, Default)]
 pub struct Usage {
     counts: HashMap<String, u32>,
@@ -41,9 +43,38 @@ impl Usage {
     }
 }
 
+/// Ranking bonus for an app macOS says was last opened at `last` (Spotlight's kMDItemLastUsedDate, "2026-12-20
+/// 10:11:12 +0000"), so a fresh install already ranks the apps in use; 0 for one never opened ("(null)").
+pub fn recency(last: &str) -> u32 {
+    recency_on(last, chrono::Utc::now().date_naive())
+}
+
+fn recency_on(last: &str, today: NaiveDate) -> u32 {
+    let Some(day) = last.get(..10).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) else { return 0 };
+    match (today - day).num_days() {
+        ..=2 => 160,
+        3..=7 => 120,
+        8..=30 => 70,
+        31..=180 => 25,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Usage;
+    use super::{recency_on, Usage};
+
+    #[test]
+    fn the_last_opening_ranks_by_its_age_in_days() {
+        let today = "2027-01-02".parse().unwrap();
+        let on = |day: &str| recency_on(&format!("{day} 23:59:59 +0000"), today);
+        assert_eq!(on("2027-01-03"), 160, "a date ahead counts as now");
+        assert_eq!((on("2026-12-31"), on("2026-12-30")), (160, 120));
+        assert_eq!((on("2026-12-26"), on("2026-12-25")), (120, 70));
+        assert_eq!((on("2026-12-03"), on("2026-12-02")), (70, 25));
+        assert_eq!((on("2026-07-06"), on("2026-07-05")), (25, 0));
+        assert_eq!((recency_on("(null)", today), recency_on("", today), recency_on("not a date", today)), (0, 0, 0));
+    }
 
     #[test]
     fn counts_survive_a_save_and_cap_the_boost() {

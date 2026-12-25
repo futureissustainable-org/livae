@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 
 use liquid_rust::{Appearance, Frame, Glass, Material, Rect, Renderer, Scene, Shape};
 use windows::core::w;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
-use crate::shell::Pixels;
+use crate::shell::{self, Pixels};
 
 /// GDI's byte order, read as sRGB: the screen copy goes in and the window's picture comes out without a swizzle.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -31,7 +30,7 @@ pub enum Tint {
     Capsule,
     /// The results card: a steady dark tint, rows readable over a busy desktop.
     Card,
-    /// Windows full of text (the clipboard list, the toast, the year, the journal): dark at the bottom too.
+    /// Windows full of text (the clipboard list, the toast, the year, the snooze capsule): dark at the bottom too.
     Frosted,
 }
 
@@ -95,33 +94,18 @@ pub fn outline(look: Look, w: f32, h: f32, grow: f32, per_corner: usize) -> Vec<
     pts
 }
 
-/// Apple's Clear glass as liquid-rust ships it (Mateus, 08.11.2026: "The clear preset that liquid rust ships with
-/// is actually the better one ... It's actually what liquid glass is like."). Text stays readable through the
-/// Mac's black gradients drawn over it (`Tint::stops`), never through extra frost on the glass.
-fn material(_tint: Tint) -> Material {
-    Material::clear()
-}
-
-/// The system's settings, read at each render: Reduce Transparency (Transparency effects off), Increase Contrast
-/// (a contrast theme) and Reduce Motion (Animation effects off).
+/// The system's settings, read at each render: Reduce Transparency (Transparency effects off; on when never set),
+/// Increase Contrast (a contrast theme) and Reduce Motion (Animation effects off).
 fn appearance() -> Appearance {
     Appearance {
         dark: true,
         // Livae's text is light on every panel: the glass stays dark over light content too.
         adapt_to_content: false,
-        reduce_transparency: !transparency_effects(),
+        reduce_transparency: shell::personalization(w!("EnableTransparency")) == Some(0),
         increase_contrast: high_contrast(),
         reduce_motion: !crate::motion::animations(),
         ..Appearance::default()
     }
-}
-
-/// Settings, Personalization, Colors, Transparency effects (on when the value is missing).
-fn transparency_effects() -> bool {
-    let (mut v, mut size) = (1u32, 4u32);
-    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let got = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as _), Some(&mut size)) };
-    got.is_err() || v != 0
 }
 
 fn high_contrast() -> bool {
@@ -215,23 +199,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub fn upload(px: &Pixels) -> Option<Content> {
     let mut s = state();
     let State::Ready(gpu) = &mut *s else { return None };
-    let made = catch_unwind(AssertUnwindSafe(|| {
-        let size = wgpu::Extent3d { width: px.w, height: px.h, depth_or_array_layers: 1 };
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("livae screen copy"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * px.w), rows_per_image: Some(px.h) };
-        gpu.queue.write_texture(texture.as_image_copy(), &px.data, layout, size);
-        Content { id: SERIAL.fetch_add(1, Ordering::Relaxed), device: gpu.serial, view: texture.create_view(&Default::default()), size: (px.w, px.h) }
-    }));
-    match made {
+    match catch_unwind(AssertUnwindSafe(|| gpu.upload(px))) {
         Ok(c) if !gpu.broken.load(Ordering::SeqCst) => Some(c),
         _ => {
             *s = State::Failed;
@@ -321,9 +289,16 @@ impl Gpu {
         let mut gpu = Self { serial, adapter: format!("{} {:?}", info.name, info.backend), device, queue, renderer, broken, blurred: 0, target: None, readback: None };
         // One small glass now, so the first panel pays no first-use costs (pipelines, heaps, the readback path).
         let warm = Pixels { w: 96, h: 64, data: vec![255; 96 * 64 * 4] };
-        let size = wgpu::Extent3d { width: warm.w, height: warm.h, depth_or_array_layers: 1 };
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
+        let content = gpu.upload(&warm);
+        gpu.draw(&content, (16, 16, 64, 32), Look::new(16.0, Tint::Capsule), 1.0).ok()??;
+        crate::glass::perf("liquid_warm", t);
+        (!gpu.broken.load(Ordering::SeqCst)).then_some(gpu)
+    }
+
+    fn upload(&self, px: &Pixels) -> Content {
+        let size = wgpu::Extent3d { width: px.w, height: px.h, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("livae screen copy"),
             size,
             mip_level_count: 1,
             sample_count: 1,
@@ -332,12 +307,9 @@ impl Gpu {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        gpu.queue.write_texture(texture.as_image_copy(), &warm.data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * warm.w), rows_per_image: Some(warm.h) }, size);
-        let content = Content { id: 0, device: serial, view: texture.create_view(&Default::default()), size: (warm.w, warm.h) };
-        gpu.draw(&content, (16, 16, 64, 32), Look::new(16.0, Tint::Capsule), 1.0).ok()??;
-        gpu.blurred = u64::MAX;
-        crate::glass::perf("liquid_warm", t);
-        (!gpu.broken.load(Ordering::SeqCst)).then_some(gpu)
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * px.w), rows_per_image: Some(px.h) };
+        self.queue.write_texture(texture.as_image_copy(), &px.data, layout, size);
+        Content { id: SERIAL.fetch_add(1, Ordering::Relaxed), device: self.serial, view: texture.create_view(&Default::default()), size: (px.w, px.h) }
     }
 
     /// Ok(None): this window is not inside the copy (it keeps the frosted glass); Err: the GPU failed.
@@ -351,7 +323,10 @@ impl Gpu {
         scene.physics = false;
         scene.appearance = appearance();
         let frame = Rect::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale);
-        scene.add(Glass::new(frame).shape(look.shape(frame.width, frame.height)).material(material(look.tint)));
+        // Apple's Clear glass as liquid-rust ships it (Mateus, 08.11.2026: "The clear preset that liquid rust ships with
+        // is actually the better one ... It's actually what liquid glass is like."). Text stays readable through the
+        // Mac's black gradients drawn over it (`Tint::stops`), never through extra frost on the glass.
+        scene.add(Glass::new(frame).shape(look.shape(frame.width, frame.height)).material(Material::clear()));
         for _ in 0..8 {
             if !scene.update(1.0 / 120.0) {
                 break;

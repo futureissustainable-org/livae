@@ -5,8 +5,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSGlassEffectView, NSGlassEffectViewStyle, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSAutoresizingMaskOptions, NSColor, NSGlassEffectContainerView, NSGlassEffectView, NSGlassEffectViewStyle, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CAGradientLayer;
@@ -30,7 +30,6 @@ pub struct Glass {
     pub content: Retained<NSView>,
     shade: Retained<CAGradientLayer>,
     tint: Tint,
-    _glass: Option<Retained<NSGlassEffectView>>,
 }
 
 impl Glass {
@@ -58,7 +57,7 @@ impl Glass {
         content.setAutoresizingMask(fill);
         inner.addSubview(&content);
 
-        let (root, glass) = if AnyClass::get(c"NSGlassEffectView").is_some() {
+        let root: Retained<NSView> = if AnyClass::get(c"NSGlassEffectView").is_some() {
             // Start at the same frame as the views inside: from a zero frame, autoresizing leaves them offset
             // after a resize (a one-row card had its row 12 pt low and clipped).
             let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
@@ -68,16 +67,16 @@ impl Glass {
             g.setStyle(NSGlassEffectViewStyle::Clear);
             g.setCornerRadius(radius);
             g.setContentView(Some(&inner));
-            (Retained::into_super(g.clone()), Some(g))
+            Retained::into_super(g)
         } else {
             let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
             v.setMaterial(NSVisualEffectMaterial::HUDWindow);
             v.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
             v.setState(NSVisualEffectState::Active);
             v.addSubview(&inner);
-            (Retained::into_super(v), None)
+            Retained::into_super(v)
         };
-        let g = Self { root, content, shade, tint, _glass: glass };
+        let g = Self { root, content, shade, tint };
         g.set_darkness(darkness);
         g
     }
@@ -99,4 +98,20 @@ impl Glass {
         let at: Vec<Retained<objc2_foundation::NSNumber>> = stops.iter().map(|&(p, _)| objc2_foundation::NSNumber::new_f64(p)).collect();
         self.shade.setLocations(Some(&NSArray::from_retained_slice(&at)));
     }
+}
+
+/// The search's and the clipboard's content: both shapes in one glass container, so they render and move as one
+/// Liquid Glass surface. `size` is the capsule's, `gap` the space between the two.
+pub fn together(mtm: MainThreadMarker, capsule: &Glass, card: &Glass, size: NSSize, gap: f64) -> Retained<NSView> {
+    let inner = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), size));
+    inner.addSubview(&capsule.root);
+    inner.addSubview(&card.root);
+    if AnyClass::get(c"NSGlassEffectContainerView").is_none() {
+        return inner;
+    }
+    let c = NSGlassEffectContainerView::new(mtm);
+    c.setSpacing(gap / 2.0);
+    inner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    c.setContentView(Some(&inner));
+    Retained::into_super(c)
 }

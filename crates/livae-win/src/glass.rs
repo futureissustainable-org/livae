@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, BOOL, PCWSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_DASH_STYLE_CUSTOM, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     ID2D1StrokeStyle, D2D1_LAYER_PARAMETERS, ID2D1DeviceContext, ID2D1Effect, ID2D1CommandList, ID2D1Image,
     CLSID_D2D1GaussianBlur, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_INTERPOLATION_MODE_LINEAR,
-    ID2D1PathGeometry, D2D1_BITMAP_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_MAP_OPTIONS_READ,
+    ID2D1Geometry, ID2D1PathGeometry, D2D1_BITMAP_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_MAP_OPTIONS_READ,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteFontCollection1, IDWriteTextFormat, IDWriteTextLayout,
@@ -44,8 +44,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, CreateRoundRectRgn, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromPoint,
-    ReleaseDC, SelectObject, SetWindowRgn, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreatePolygonRgn, CreateRoundRectRgn, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW,
+    HDC, HMONITOR, MonitorFromPoint, ReleaseDC, SelectObject, SetWindowRgn, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     SRCCOPY, WINDING,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -77,6 +77,10 @@ pub const SELECTED: Rgba = token(paint::SELECTED);
 
 pub fn white(a: f32) -> Rgba {
     Rgba(1.0, 1.0, 1.0, a)
+}
+
+pub fn black(a: f32) -> Rgba {
+    Rgba(0.0, 0.0, 0.0, a)
 }
 
 fn color(c: Rgba) -> D2D1_COLOR_F {
@@ -181,7 +185,7 @@ impl Gfx {
             let pick = |names: &[&str]| -> Vec<u16> {
                 for name in names {
                     let w = wide(name);
-                    let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+                    let (mut index, mut exists) = (0u32, BOOL(0));
                     if let Some(f) = &fonts && f.FindFamilyName(PCWSTR(w.as_ptr()), &mut index, &mut exists).is_ok() && exists.as_bool() {
                         return w;
                     }
@@ -364,7 +368,7 @@ pub struct Surface {
     /// The window's render target; an offscreen test copy started over SSH draws into a bitmap instead.
     target: Option<ID2D1RenderTarget>,
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
-    /// This window's own blurred screen copy, in place of the panels' shared one (a break).
+    /// The screen behind this window as it opened.
     pub backdrop: Option<Rc<Backdrop>>,
     /// Liquid Glass: this window's glass shape and tint (None: frosted glass only).
     pub look: Option<liquid::Look>,
@@ -376,6 +380,9 @@ pub struct Surface {
     /// More is on its way: this picture is not one to keep (`test_shot`).
     pub busy: bool,
 }
+
+/// What the keys of bitmaps made from a screen copy start with (`draw_sharp`, `backdrop`, `liquid_glass`).
+const SCREEN_PICTURES: [&str; 3] = ["sharp", "backdrop", "liquid"];
 
 /// The outline a window takes in place of DWM's own frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -676,11 +683,12 @@ impl Surface {
                 test_shot(&t, self.hwnd, size);
             }
             if let Err(e) = t.EndDraw(None, None) && e.code() == D2DERR_RECREATE_TARGET {
-                // Device lost (driver update, GPU reset): rebuilt on the next paint.
+                // Device lost (driver update, GPU reset): rebuilt on the next paint. The frame timer asks for it, as a
+                // window that is painting now is marked as painted right after.
                 self.target = None;
                 self.blur = None;
                 self.bitmaps.clear();
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+                self.animate();
                 return;
             }
             self.shape_window(size, scale, shape);
@@ -692,6 +700,8 @@ impl Surface {
                     let _ = KillTimer(Some(self.hwnd), motion::BAND_TIMER);
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     self.backdrop = None;
+                    // Pictures of the screen as it was: the next opening takes its own, so these would only hold memory.
+                    self.bitmaps.retain(|k, _| !SCREEN_PICTURES.iter().any(|p| k.starts_with(p)));
                 }
             }
         }
@@ -766,19 +776,8 @@ impl Canvas<'_> {
         }
         self.backdrop();
         let d = darkness.clamp(0.0, 1.0);
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: color(Rgba(0.0, 0.0, 0.0, 0.92 * d)) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: color(Rgba(0.0, 0.0, 0.0, 0.45 * d)) },
-            ];
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2::new(0.0, 0.0), endPoint: Vector2::new(0.0, self.h) };
-            if let Ok(coll) = self.t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                && let Ok(b) = self.t.CreateLinearGradientBrush(&props, None, &coll)
-            {
-                self.t.FillRectangle(&rect(0.0, 0.0, self.w, self.h), &b);
-            }
-            self.t.SetTransform(&contents);
-        }
+        self.gradient(0.0, 0.0, self.w, self.h, &[(0.0, black(0.92 * d)), (1.0, black(0.45 * d))]);
+        unsafe { self.t.SetTransform(&contents) };
     }
 
     /// Liquid Glass (`crate::liquid`): the window's picture from the GPU (the screen copy with the glass drawn into
@@ -820,28 +819,28 @@ impl Canvas<'_> {
             // edges; outside it the window stays transparent and the live desktop shows. The window's region cuts
             // whole pixels, and the screen copy it used to show between the outline and that cut was stale once the
             // desktop moved: the jagged ring around the corners Mateus saw (08.11.2026).
-            let params = D2D1_LAYER_PARAMETERS {
-                contentBounds: rect(0.0, 0.0, w, h),
-                geometricMask: std::mem::ManuallyDrop::new(shape.cast().ok()),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                ..Default::default()
-            };
-            self.t.PushLayer(&params, None);
-            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+            self.clip_to(shape.cast().ok(), rect(0.0, 0.0, w, h));
             self.t.DrawBitmap(&bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
-            let d = darkness.clamp(0.0, 1.0);
-            let stops: Vec<D2D1_GRADIENT_STOP> = look.tint.stops().iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: color(Rgba(0.0, 0.0, 0.0, a * d)) }).collect();
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2::new(0.0, 0.0), endPoint: Vector2::new(0.0, h) };
-            if let Ok(coll) = self.t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                && let Ok(brush) = self.t.CreateLinearGradientBrush(&props, None, &coll)
-            {
-                self.t.FillRectangle(&rect(0.0, 0.0, w, h), &brush);
-            }
         }
-        self.clipped = true;
+        let d = darkness.clamp(0.0, 1.0);
+        let stops: Vec<(f32, Rgba)> = look.tint.stops().iter().map(|&(position, a)| (position, black(a * d))).collect();
+        self.gradient(0.0, 0.0, w, h, &stops);
         true
+    }
+
+    /// Everything drawn from here on shows only inside `shape`, its edge antialiased (a layer the surface pops).
+    fn clip_to(&mut self, shape: Option<ID2D1Geometry>, bounds: D2D_RECT_F) {
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: bounds,
+            geometricMask: std::mem::ManuallyDrop::new(shape),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            ..Default::default()
+        };
+        unsafe { self.t.PushLayer(&params, None) };
+        drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        self.clipped = true;
     }
 
     /// A panel of pure black `h` DIPs high at the window's top, as wide as the window; what is drawn after it is cut
@@ -854,20 +853,10 @@ impl Canvas<'_> {
             // The panel shrinks around its own middle, not the window's.
             self.t.SetTransform(&Matrix3x2 { M11: b.M11 * s, M22: b.M22 * s, M31: b.M11 * self.w / 2.0 * (1.0 - s), M32: b.M22 * h / 2.0 * (1.0 - s), ..b });
             let Ok(shape) = gfx().d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: bounds, radiusX: corner, radiusY: corner }) else { return };
-            let params = D2D1_LAYER_PARAMETERS {
-                contentBounds: bounds,
-                geometricMask: std::mem::ManuallyDrop::new(shape.cast().ok()),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                ..Default::default()
-            };
-            self.t.PushLayer(&params, None);
-            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+            self.clip_to(shape.cast().ok(), bounds);
         }
-        self.clipped = true;
         self.shape = Some(Shape::Panel { h: (h * self.scale).ceil() as u32, corner });
-        self.fill(0.0, 0.0, self.w, h, Rgba(0.0, 0.0, 0.0, 1.0));
+        self.fill(0.0, 0.0, self.w, h, INK);
     }
 
     /// The solid panel's edge: a hairline inside it, brightest at the top left where the light comes in.
@@ -983,13 +972,7 @@ impl Canvas<'_> {
         let key = format!("{prefix}{generation}");
         if !self.bitmaps.contains_key(&key) {
             self.bitmaps.retain(|k, _| !k.starts_with(prefix));
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            let bmp = unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bgra.as_ptr() as _), w * 4, &props).ok() };
-            self.bitmaps.insert(key.clone(), bmp);
+            self.bitmaps.insert(key.clone(), upload(self.t, bgra, w, h, 96.0));
         }
         if let Some(Some(bmp)) = self.bitmaps.get(&key) {
             unsafe {
@@ -1127,8 +1110,7 @@ impl Canvas<'_> {
         unsafe { self.t.DrawBitmap(bmp, Some(&rect(0.0, 0.0, self.w, self.h)), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
-    /// This window's part of the blurred backdrop (its own, else the panels' shared one), stretched back up from
-    /// its quarter size (smooth by itself).
+    /// This window's part of its blurred backdrop, stretched back up from its quarter size (smooth by itself).
     pub fn backdrop(&mut self) {
         let Some(b) = self.own.clone() else { return };
         let mut at = POINT::default();
@@ -1138,15 +1120,8 @@ impl Canvas<'_> {
         let key = format!("backdrop{}", b.id);
         if !self.bitmaps.contains_key(&key) {
             self.bitmaps.retain(|k, _| !k.starts_with("backdrop"));
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
             let small = b.small();
-            let size = D2D_SIZE_U { width: small.w as u32, height: small.h as u32 };
-            let bmp = unsafe { self.t.CreateBitmap(size, Some(small.px.as_ptr() as _), small.w as u32 * 4, &props).ok() };
-            self.bitmaps.insert(key.clone(), bmp);
+            self.bitmaps.insert(key.clone(), upload(self.t, &small.px, small.w as u32, small.h as u32, 96.0));
         }
         let Some(Some(bmp)) = self.bitmaps.get(&key) else { return };
         let k = blur::SCALE as f32;
@@ -1160,26 +1135,16 @@ impl Canvas<'_> {
     }
 
     fn bitmap_from(&self, p: &Pixels, dpi: f32) -> Option<ID2D1Bitmap> {
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: dpi,
-            dpiY: dpi,
-        };
-        unsafe { self.t.CreateBitmap(D2D_SIZE_U { width: p.w, height: p.h }, Some(p.data.as_ptr() as _), p.w * 4, &props).ok() }
+        upload(self.t, &p.data, p.w, p.h, dpi)
     }
 
     /// A one-line text field the window's height: placeholder when empty, selection, caret; scrolls to keep the
     /// caret in view. Returns where the caret is (x, top, height in DIPs) for the system caret that IMEs place
     /// their window at.
     pub fn field(&self, f: &livae_core::field::Field, fmt: &IDWriteTextFormat, x: f32, w: f32, placeholder: &str, caret: bool) -> (f32, f32, f32) {
-        self.field_at(f, fmt, x, 0.0, w, self.h, placeholder, caret)
-    }
-
-    /// `field` in the box (x, y, w, h).
-    pub fn field_at(&self, f: &livae_core::field::Field, fmt: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, placeholder: &str, caret: bool) -> (f32, f32, f32) {
-        let g = gfx();
+        let h = self.h;
         let text = if f.is_empty() { placeholder } else { f.text() };
-        let Some(l) = g.layout(text, fmt, 100_000.0, h) else { return (x, y, h) };
+        let Some(l) = gfx().layout(text, fmt, 100_000.0, h) else { return (x, 0.0, h) };
         let hit = |i: usize| -> (f32, DWRITE_HIT_TEST_METRICS) {
             let (mut px, mut py, mut m) = (0f32, 0f32, DWRITE_HIT_TEST_METRICS::default());
             let _ = unsafe { l.HitTestTextPosition(i as u32, false, &mut px, &mut py, &mut m) };
@@ -1189,21 +1154,21 @@ impl Canvas<'_> {
         let shift = (cx - (w - 2.0)).max(0.0);
         // An empty field's caret stands just before its hint text, so the clip makes room on the left.
         let room = if f.is_empty() { 8.0 } else { 0.0 };
-        unsafe { self.t.PushAxisAlignedClip(&rect(x - room, y, w + room, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        unsafe { self.t.PushAxisAlignedClip(&rect(x - room, 0.0, w + room, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         if let Some((a, b)) = f.selection() {
             let (xa, _) = hit(f.utf16(a));
             let (xb, _) = hit(f.utf16(b));
-            self.fill(x + xa - shift, y + m.top, xb - xa, m.height, white(0.24));
+            self.fill(x + xa - shift, m.top, xb - xa, m.height, white(0.24));
         }
-        self.layout(&l, x - shift, y, if f.is_empty() { TERTIARY } else { TEXT });
+        self.layout(&l, x - shift, 0.0, if f.is_empty() { TERTIARY } else { TEXT });
         if caret && f.selection().is_none() {
             // A plain caret like the system's: 2 DIP of text colour, the line's height, no halo (the glowing bar was
             // removed on 03.11.2026). Just after the last letter, or just before an empty field's hint text.
             let bx = if f.is_empty() { x - 4.0 } else { x + cx - shift };
-            self.fill(bx, y + m.top, 2.0, m.height, TEXT);
+            self.fill(bx, m.top, 2.0, m.height, TEXT);
         }
         unsafe { self.t.PopAxisAlignedClip() };
-        (x + cx - shift, y + m.top, m.height)
+        (x + cx - shift, m.top, m.height)
     }
 }
 
@@ -1217,15 +1182,14 @@ pub struct Backdrop {
     /// Top-left of the captured area in screen pixels.
     x: i32,
     y: i32,
+    /// Pixels per DIP of the copy.
+    scale: f32,
     /// The blur: made with the copy in the frosted path; in the liquid one only if the GPU fails.
     small: OnceCell<blur::Small>,
-    /// What the blur is made from, while it is not made yet: the copy's scale and dim.
-    pending: Option<(f32, f32)>,
-    /// The screen as it was (unblurred) where the windows open, with its top-left in screen pixels. A window draws
-    /// it under itself while it fades in or out, so the fade starts from exactly what was there: Windows shows a
-    /// window's acrylic at full size from the first frame, and it would read as a grey box behind the motion.
-    /// With Liquid Glass it is the whole copy.
-    sharp: Option<(i32, i32, Pixels)>,
+    /// The copy as it was (unblurred). A window draws it under itself while it fades in or out, so the fade starts from
+    /// exactly what was there: Windows shows a window's acrylic at full size from the first frame, and it would read as a
+    /// grey box behind the motion.
+    sharp: Option<Pixels>,
     /// Liquid Glass: the copy on the GPU, put there by the first window that draws its glass (None inside when the
     /// GPU is not there or failed).
     liquid: Option<OnceCell<Option<liquid::Content>>>,
@@ -1246,19 +1210,21 @@ pub fn liquid_wanted() -> bool {
 /// with a margin for Liquid Glass when that is on and ready.
 pub fn capture_backdrop(x: i32, y: i32, w: i32, h: i32, scale: f32) -> Option<Rc<Backdrop>> {
     let t = std::time::Instant::now();
-    let b = if liquid_wanted() {
-        let m = (LIQUID_MARGIN * scale).round() as i32;
-        screen_copy(x - m, y - m, w + 2 * m, h + 2 * m).map(|full| liquid_backdrop(full, x - m, y - m, scale))
-    } else {
-        screen_copy(x, y, w, h).map(|full| blurred_keeping(&full, x, y, scale, DIM, RECT { left: x, top: y, right: x + w, bottom: y + h }))
-    };
+    let liquid = liquid_wanted();
+    let m = if liquid { (LIQUID_MARGIN * scale).round() as i32 } else { 0 };
+    let b = screen_copy(x - m, y - m, w + 2 * m, h + 2 * m).map(|full| kept_backdrop(full, x - m, y - m, scale, liquid));
     perf("panel_backdrop", t);
     b
 }
 
-/// `full`, a screen copy taken at (x, y), kept sharp for Liquid Glass; the blur waits until something needs it.
-pub fn liquid_backdrop(full: Pixels, x: i32, y: i32, scale: f32) -> Rc<Backdrop> {
-    Rc::new(Backdrop { id: next_backdrop_id(), x, y, small: OnceCell::new(), pending: Some((scale, DIM)), sharp: Some((x, y, full)), liquid: Some(OnceCell::new()) })
+/// `full`, a screen copy taken at (x, y), kept as it is. The frosted path blurs it now, before its window shows; for
+/// Liquid Glass the blur waits until something needs it.
+fn kept_backdrop(full: Pixels, x: i32, y: i32, scale: f32, liquid: bool) -> Rc<Backdrop> {
+    let b = Backdrop { id: next_backdrop_id(), x, y, scale, small: OnceCell::new(), sharp: Some(full), liquid: liquid.then(OnceCell::new) };
+    if !liquid {
+        b.small();
+    }
+    Rc::new(b)
 }
 
 fn next_backdrop_id() -> u64 {
@@ -1359,7 +1325,7 @@ fn test_backdrop(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     thread_local! {
         static PICTURE: Option<Pixels> = std::env::var_os("LIVAE_TEST_BACKDROP")
             .filter(|_| crate::config::offscreen())
-            .and_then(|p| shell::decode_file(std::path::Path::new(&p), None, true));
+            .and_then(|p| shell::decode_file(std::path::Path::new(&p), None));
     }
     PICTURE.with(|pic| {
         let pic = pic.as_ref()?;
@@ -1401,15 +1367,13 @@ pub fn liquid_bench(n: u32) {
         let full = screen_copy(x, y - fall, w, fall + px(72.0 + GAP + 600.0));
         perf("bench_copy", t);
         let t = Instant::now();
-        if let Some(full) = &full {
-            let _ = blurred_keeping(full, x, y - fall, m.scale, DIM, RECT { left: x, top: y - fall, right: x + w, bottom: y + px(682.0) });
-        }
+        let _ = full.map(|full| kept_backdrop(full, x, y - fall, m.scale, false));
         perf("bench_frost", t);
         let t = Instant::now();
         let Some(full) = screen_copy(x - margin, y - fall.max(margin), w + 2 * margin, fall.max(margin) + px(72.0 + GAP + 760.0) + margin) else { continue };
         perf("bench_liquid_copy", t);
         let t = Instant::now();
-        let b = liquid_backdrop(full, x - margin, y - fall.max(margin), m.scale);
+        let b = kept_backdrop(full, x - margin, y - fall.max(margin), m.scale, true);
         let Some(content) = b.liquid_content() else { continue };
         perf("bench_liquid_upload", t);
         let (ox, oy) = (x - b.x, y - b.y);
@@ -1433,59 +1397,40 @@ pub fn perf(label: &str, since: std::time::Instant) {
 
 /// `full`, a screen copy taken at (x, y), blurred and dimmed to `dim` (1 keeps it as bright).
 pub fn blurred(full: &Pixels, x: i32, y: i32, scale: f32, dim: f32) -> Rc<Backdrop> {
-    make_backdrop(full, x, y, scale, dim, None)
-}
-
-/// `blurred`, keeping the unblurred part of `full` inside `keep` (screen pixels) for windows fading in there.
-pub fn blurred_keeping(full: &Pixels, x: i32, y: i32, scale: f32, dim: f32, keep: RECT) -> Rc<Backdrop> {
-    make_backdrop(full, x, y, scale, dim, crop(full, x, y, keep))
-}
-
-fn make_backdrop(full: &Pixels, x: i32, y: i32, scale: f32, dim: f32, sharp: Option<(i32, i32, Pixels)>) -> Rc<Backdrop> {
     let small = OnceCell::from(blur::blur(&full.data, full.w as usize, full.h as usize, scale, dim));
-    Rc::new(Backdrop { id: next_backdrop_id(), x, y, small, pending: None, sharp, liquid: None })
+    Rc::new(Backdrop { id: next_backdrop_id(), x, y, scale, small, sharp: None, liquid: None })
 }
 
-/// The part of `full` (taken at `fx`, `fy`) inside `r`, with its top-left, or None when they do not overlap.
-fn crop(full: &Pixels, fx: i32, fy: i32, r: RECT) -> Option<(i32, i32, Pixels)> {
-    let (x0, y0) = (r.left.max(fx), r.top.max(fy));
-    let (x1, y1) = (r.right.min(fx + full.w as i32), r.bottom.min(fy + full.h as i32));
-    if x1 <= x0 || y1 <= y0 {
+/// `px` (premultiplied BGRA, top row first) as a bitmap of `t`.
+fn upload(t: &ID2D1RenderTarget, px: &[u8], w: u32, h: u32, dpi: f32) -> Option<ID2D1Bitmap> {
+    if px.len() < (w * h * 4) as usize {
         return None;
     }
-    let (w, h, stride) = ((x1 - x0) as usize, (y1 - y0) as usize, full.w as usize * 4);
-    let mut data = Vec::with_capacity(w * h * 4);
-    for row in 0..h {
-        let start = ((y0 - fy) as usize + row) * stride + (x0 - fx) as usize * 4;
-        data.extend_from_slice(&full.data[start..start + w * 4]);
-    }
-    Some((x0, y0, Pixels { w: w as u32, h: h as u32, data }))
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: dpi,
+        dpiY: dpi,
+    };
+    unsafe { t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as _), w * 4, &props).ok() }
 }
 
 /// Under a window that is fading: the screen as it was where the window now is (it may be falling), pixel for
 /// pixel, so at opacity 0 the window shows exactly what is behind it.
 fn draw_sharp(t: &ID2D1RenderTarget, hwnd: HWND, bitmaps: &mut HashMap<String, Option<ID2D1Bitmap>>, b: &Backdrop, w: f32, h: f32, scale: f32) {
-    let Some((sx, sy, px)) = &b.sharp else { return };
+    let Some(px) = &b.sharp else { return };
     let key = format!("sharp{}", b.id);
     if !bitmaps.contains_key(&key) {
         bitmaps.retain(|k, _| !k.starts_with("sharp"));
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let bmp = unsafe { t.CreateBitmap(D2D_SIZE_U { width: px.w, height: px.h }, Some(px.data.as_ptr() as _), px.w * 4, &props).ok() };
-        bitmaps.insert(key.clone(), bmp);
+        bitmaps.insert(key.clone(), upload(t, &px.data, px.w, px.h, 96.0));
     }
     let Some(Some(bmp)) = bitmaps.get(&key) else { return };
     let mut at = POINT::default();
     unsafe {
         let _ = ClientToScreen(hwnd, &mut at);
-        let src = rect((at.x - sx) as f32, (at.y - sy) as f32, w * scale, h * scale);
+        let src = rect((at.x - b.x) as f32, (at.y - b.y) as f32, w * scale, h * scale);
         t.DrawBitmap(bmp, Some(&rect(0.0, 0.0, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src));
     }
 }
-
 
 impl Backdrop {
     /// The blur back at `w` x `h` pixels (bilinear), under `wash` black, as BGRA with alpha 255.
@@ -1494,19 +1439,16 @@ impl Backdrop {
     }
 
     fn small(&self) -> &blur::Small {
-        self.small.get_or_init(|| {
-            let (scale, dim) = self.pending.unwrap_or((1.0, DIM));
-            match &self.sharp {
-                Some((_, _, full)) => blur::blur(&full.data, full.w as usize, full.h as usize, scale, dim),
-                None => blur::blur(&[0, 0, 0, 255], 1, 1, 1.0, dim),
-            }
+        self.small.get_or_init(|| match &self.sharp {
+            Some(full) => blur::blur(&full.data, full.w as usize, full.h as usize, self.scale, DIM),
+            None => blur::blur(&[0, 0, 0, 255], 1, 1, 1.0, DIM),
         })
     }
 
     /// The copy on the GPU (uploaded by the first window that asks), for a liquid backdrop.
     fn liquid_content(&self) -> Option<&liquid::Content> {
         let cell = self.liquid.as_ref()?;
-        cell.get_or_init(|| self.sharp.as_ref().and_then(|(_, _, full)| liquid::upload(full))).as_ref()
+        cell.get_or_init(|| self.sharp.as_ref().and_then(liquid::upload)).as_ref()
     }
 }
 
@@ -1560,6 +1502,9 @@ fn screen_pixels(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// Hide the panel if it is no longer the active window (posted on deactivation, handled after it settles).
+const WM_CHECK_FOCUS: u32 = WM_APP + 30;
+
 /// A capsule and a card, positioned together. The owner (launcher, clipboard) draws into both.
 pub struct Panel {
     pub capsule: Surface,
@@ -1602,15 +1547,37 @@ impl Panel {
         self.px(self.field_h + if card_h > 0.0 { GAP + card_h } else { 0.0 })
     }
 
-    /// Remember the app in front. When one of our windows is in front (the other panel is open), take the app
-    /// that panel was opened over.
-    pub fn remember_front(&mut self, other_prev: HWND) {
+    /// Remember the app in front. When one of our windows is in front, take the app the other panel was opened over
+    /// (`front` of it). None from the tray menu, with nothing of ours open: an app from an earlier opening is not where
+    /// the owner was, and must not get the focus, the pasted clip or the Quit App.
+    pub fn remember_front(&mut self, other: HWND) {
         let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_invalid() && !crate::app::is_ours(fg) {
-            self.prev = fg;
-        } else if !other_prev.is_invalid() {
-            self.prev = other_prev;
+        self.prev = if fg.is_invalid() || crate::app::is_ours(fg) { other } else { fg };
+    }
+
+    /// The app this panel was opened over, while it is open.
+    pub fn front(&self) -> HWND {
+        if self.visible() { self.prev } else { HWND::default() }
+    }
+
+    /// What every panel does when its capsule loses the front, or is closed. None: the message is the owner's.
+    pub fn leave(&mut self, card: bool, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_ACTIVATE if !card && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                unsafe {
+                    let _ = PostMessageW(Some(self.capsule.hwnd), WM_CHECK_FOCUS, WPARAM(0), LPARAM(0));
+                }
+                return None;
+            }
+            WM_CHECK_FOCUS => {
+                if !crate::config::offscreen() && unsafe { GetForegroundWindow() } != self.capsule.hwnd {
+                    self.hide(false);
+                }
+            }
+            WM_CLOSE => self.hide(true),
+            _ => return None,
         }
+        Some(LRESULT(0))
     }
 
     /// Place the system caret (never shown) where the drawn caret is, so an IME opens its window there.
@@ -1697,6 +1664,9 @@ impl Panel {
 
     /// Hide both; with `restore`, first hand the focus back to the app that had it (while Windows still lets us).
     pub fn hide(&mut self, restore: bool) {
+        if !self.visible() {
+            return;
+        }
         unsafe {
             if GetFocus() == self.capsule.hwnd {
                 let _ = DestroyCaret();
@@ -1747,23 +1717,47 @@ pub struct Monitor {
     /// The whole monitor, taskbar included.
     pub full: RECT,
     pub scale: f32,
+    pub primary: bool,
+}
+
+impl Monitor {
+    fn of(mon: HMONITOR) -> Option<Self> {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (mut dx, mut dy) = (96u32, 96u32);
+        unsafe {
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return None;
+            }
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        }
+        let scale = test_scale().unwrap_or((dx.max(48) as f32 / 96.0).clamp(0.5, 5.0));
+        Some(Self { work: mi.rcWork, full: mi.rcMonitor, scale, primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0 })
+    }
+
+    /// A screen that is not there, for a check copy on a desktop without one.
+    pub fn stand_in(w: i32, h: i32) -> Self {
+        let all = RECT { left: 0, top: 0, right: w, bottom: h };
+        Self { work: all, full: all, scale: test_scale().unwrap_or(1.0), primary: true }
+    }
 }
 
 /// The work area (screen minus taskbar) and DPI scale of the monitor nearest to `pt`.
 pub fn monitor_at(pt: POINT) -> Monitor {
-    unsafe {
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let mut work = mi.rcWork;
-        if work.right <= work.left || work.bottom <= work.top {
-            work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
-        }
-        let full = if mi.rcMonitor.right > mi.rcMonitor.left { mi.rcMonitor } else { work };
-        Monitor { work, full, scale: test_scale().unwrap_or((dx.max(48) as f32 / 96.0).clamp(0.5, 5.0)) }
+    let found = Monitor::of(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) });
+    found.filter(|m| m.work.right > m.work.left && m.work.bottom > m.work.top).unwrap_or_else(|| Monitor::stand_in(1280, 800))
+}
+
+/// Every monitor, in Windows' order.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<Monitor>)).extend(Monitor::of(mon)) };
+        true.into()
     }
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut Vec<Monitor> as isize));
+    }
+    out
 }
 
 /// Far outside every monitor, for `--offscreen` check copies.
@@ -1902,7 +1896,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             CLIP_FIELD | CLIP_CARD => crate::clipboard::message(part, msg, wparam, lparam),
             BREAK => crate::breaks::message(hwnd, msg, wparam, lparam),
             JOURNAL | JOURNAL_VEIL => crate::journal::message(hwnd, msg, wparam, lparam),
-            SNOOZE_PILL => crate::pill::message(hwnd, msg, wparam, lparam),
+            SNOOZE_PILL => crate::pill::message(msg),
             SLEEP | SLEEP_VEIL => crate::sleep::message(hwnd, msg, wparam, lparam),
             _ => None,
         };
@@ -1920,7 +1914,6 @@ struct Hud {
     surface: Surface,
     text: String,
     scale: f32,
-    width: f32,
 }
 
 thread_local! {
@@ -1935,14 +1928,13 @@ pub fn toast(text: &str, at: POINT) {
             let mut surface = Surface::new(HUD, None, false);
             // A capsule of the Mac's frosted glass.
             surface.look = Some(liquid::Look::new(22.0, liquid::Tint::Frosted));
-            Hud { surface, text: String::new(), scale: 1.0, width: 0.0 }
+            Hud { surface, text: String::new(), scale: 1.0 }
         });
         let m = monitor_at(at);
         hud.scale = m.scale;
         hud.text = text.to_string();
         let fmt = gfx().format(Font::Sans, 16.0, windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_NORMAL, false, false);
         let w_dip = gfx().width(text, &fmt) + 48.0;
-        hud.width = w_dip;
         let (w, h) = ((w_dip * m.scale).round() as i32, (44.0 * m.scale).round() as i32);
         let (x, y) = if crate::config::offscreen() {
             offscreen_origin()
@@ -2024,13 +2016,13 @@ fn notice_title_format() -> IDWriteTextFormat {
 /// True black: the warning's surface, and the button's text on its light pill.
 const INK: Rgba = Rgba(0.0, 0.0, 0.0, 1.0);
 
-/// Show or update the capsule, its top edge centred on `top`; it pops in the first time and goes by itself after
+/// Show or update the capsule at the top centre of the main monitor; it pops in the first time and goes by itself after
 /// `hold` ms without another call (for a break: when the countdown stops calling). A new version uses it too.
-pub fn notice(text: &str, button: Option<(&'static str, fn())>, top: POINT, hold: u32) {
+pub fn notice(text: &str, button: Option<(&'static str, fn())>, hold: u32) {
     NOTICE_STATE.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return };
         let n = slot.get_or_insert_with(|| Notice { surface: Surface::new(NOTICE, None, false), text: String::new(), button: None, scale: 1.0, width: 0.0, pill: (0.0, 0.0, 0.0, 0.0) });
-        let m = monitor_at(top);
+        let m = monitor_at(POINT { x: 0, y: 0 });
         n.scale = m.scale;
         n.text = text.to_string();
         n.button = button;
@@ -2041,7 +2033,8 @@ pub fn notice(text: &str, button: Option<(&'static str, fn())>, top: POINT, hold
         n.width = 24.0 + label_w + if button.is_some() { 16.0 + pill_w + PILL_INSET } else { 24.0 };
         n.pill = (n.width - PILL_INSET - pill_w, (NOTICE_H - PILL_H) / 2.0, pill_w, PILL_H);
         let (w, h) = ((n.width * m.scale).round() as i32, (NOTICE_H * m.scale).round() as i32);
-        let (x, y) = if crate::config::offscreen() { offscreen_origin() } else { (top.x - w / 2, top.y) };
+        let top = m.work.top + (16.0 * m.scale).round() as i32;
+        let (x, y) = if crate::config::offscreen() { offscreen_origin() } else { ((m.work.left + m.work.right) / 2 - w / 2, top) };
         if !n.surface.showing() {
             if !n.surface.visible() {
                 n.surface.backdrop = capture_backdrop(x, y, w, h, m.scale);

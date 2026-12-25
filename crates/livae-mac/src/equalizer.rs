@@ -12,9 +12,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath, NSButton, NSColor, NSFont,
-    NSFontWeightRegular, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScrollView, NSSlider, NSTextAlignment, NSTextDidChangeNotification,
-    NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowTitleVisibility,
+    NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSFontWeightRegular, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScrollView,
+    NSSlider, NSTextAlignment, NSTextDidChangeNotification, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
@@ -152,9 +151,12 @@ define_class!(
     unsafe impl NSObjectProtocol for Target {}
 
     unsafe impl NSWindowDelegate for Target {
-        #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _n: &NSNotification) {
+        /// Closing saves the last edit, then hands the focus back, as from Settings.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
             save_now();
+            ui::leave(sender);
+            false
         }
     }
 
@@ -308,8 +310,8 @@ fn save_now() {
 fn paint() {
     let Some((sound, scope)) = draft() else { return };
     UI.with(|u| {
-        let Some(ui) = u.borrow().as_ref().map(|ui| (ui.values.clone(), ui.boost_value.clone(), ui.note.clone(), ui.graph.clone(), ui.scale.clone(), ui.state.clone(), ui.empty.clone(), ui.turn_on.clone())) else { return };
-        let (values, boost_value, note, graph, scale, state, empty, turn_on) = ui;
+        let ui = u.borrow();
+        let Some(Ui { values, boost_value, note, graph, scale, state, empty, turn_on, .. }) = ui.as_ref() else { return };
         state.setStringValue(&NSString::from_str(if sound.eq { "On: what you change here plays at once" } else { "Off: your changes are kept and play once it is on" }));
         turn_on.setHidden(sound.eq);
         let own = sound.profiles.iter().find(|p| p.device == scope).cloned().unwrap_or_default();
@@ -403,7 +405,8 @@ pub fn reload() {
     let fresh = config::get().sound;
     let mut differs = false;
     edit(|e| {
-        if e.draft != fresh {
+        // The save's own echo comes back a moment later, over what was typed or dragged since.
+        if e.dirty_scopes.is_empty() && e.draft != fresh {
             e.draft = fresh;
             differs = true;
         }
@@ -463,14 +466,7 @@ fn build(mtm: MainThreadMarker) {
     let bands_h = 16.0 + 6.0 + SLIDER_H + 6.0 + 16.0;
     let h = TITLEBAR + 28.0 + STATE_H + 20.0 + GRAPH_H + 28.0 + bands_h + 20.0 + 32.0 + 20.0 + 28.0 + 8.0 + FILTERS_H + 8.0 + 36.0 + PAD;
     let window = ui::titled_window(mtm, NSSize::new(W, h));
-    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Livae Equaliser"));
-    window.setTitlebarAppearsTransparent(true);
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    window.setMovableByWindowBackground(true);
     let glass = Glass::new(mtm, 0.0, s.glass.max(0.85));
     window.setContentView(Some(&glass.root));
     let v: &NSView = &glass.content;

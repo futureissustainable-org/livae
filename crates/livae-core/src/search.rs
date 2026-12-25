@@ -45,7 +45,7 @@ thread_local! {
 }
 
 /// Reuse the thread-local matcher on the hot path, falling back to a local matcher if a caller invokes
-/// `search::rank` reentrantly from inside a `boost` callback.
+/// `rank_words_scored` reentrantly from inside a `boost` callback.
 fn with_scratch<R>(f: impl FnOnce(&mut Matcher, &mut Vec<char>) -> R) -> R {
     SCRATCH.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -59,36 +59,8 @@ fn with_scratch<R>(f: impl FnOnce(&mut Matcher, &mut Vec<char>) -> R) -> R {
     })
 }
 
-/// Indices of `items` matching `query`, best first. An empty query keeps the given order.
-/// `boost` adds to an item's score (for example recent use), so a frequent app wins a tie.
-pub fn rank<S: AsRef<str>>(query: &str, items: &[S], boost: impl Fn(usize) -> u32) -> Vec<usize> {
-    let query = query.trim();
-    if query.is_empty() {
-        return (0..items.len()).collect();
-    }
-    let (ql, pattern) = (query.to_lowercase(), fuzzy(query));
-    let ql_ascii = ql.is_ascii();
-    let hits = with_scratch(|matcher, buf| {
-        items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let text = s.as_ref();
-                let score = pattern.score(Utf32Str::new(text, buf), matcher)?;
-                let bonus = if ql_ascii && text.is_ascii() {
-                    prefix_ascii(text.as_bytes(), ql.as_bytes())
-                } else {
-                    prefix(&text.to_lowercase(), &ql)
-                };
-                Some((score + bonus + boost(i), i))
-            })
-            .collect()
-    });
-    best(hits, |i| items[i].as_ref().len())
-}
-
-/// `rank` for a list searched again on every keystroke (the clipboard history): each text is made ready for matching
-/// once and kept while the list still holds it. Same results as `rank`.
+/// Ranks a list searched again on every keystroke (the clipboard history): each text is made ready for matching once
+/// and kept while the list still holds it.
 pub struct Cache {
     ready: FastMap<String, Ready>,
     matcher: Matcher,
@@ -117,6 +89,8 @@ struct Ready {
 }
 
 impl Cache {
+    /// Indices of `items` matching `query`, best first. An empty query keeps the given order.
+    /// `boost` adds to an item's score (for example recent use), so a frequent one wins a tie.
     pub fn rank<S: AsRef<str>>(&mut self, query: &str, items: &[S], boost: impl Fn(usize) -> u32) -> Vec<usize> {
         let query = query.trim();
         if query.is_empty() {
@@ -153,7 +127,7 @@ impl Cache {
         if self.ready.len() > unique {
             self.ready.retain(|_, r| r.round == round);
         }
-        best(hits, |i| items[i].as_ref().len())
+        sorted(hits, |i| items[i].as_ref().len()).into_iter().map(|(_, i)| i).collect()
     }
 }
 
@@ -192,28 +166,16 @@ fn name_bonus_ascii(name: &[u8], ql: &[u8]) -> u32 {
     }
 }
 
-/// Indices by score, best first; ties go to the shorter text.
-fn best(hits: Vec<(u32, usize)>, len: impl Fn(usize) -> usize) -> Vec<usize> {
-    sorted(hits, len).into_iter().map(|(_, i)| i).collect()
-}
-
+/// By score, best first; ties go to the shorter text.
 fn sorted(mut hits: Vec<(u32, usize)>, len: impl Fn(usize) -> usize) -> Vec<(u32, usize)> {
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(len(a.1).cmp(&len(b.1))));
     hits
 }
 
-/// Like `rank`, for items with hidden search words: `(name, words)`. The name counts first (an exact name beats a
-/// name that starts with the query, which beats one that merely contains it); the words only find an item whose name
-/// does not match ("wifi" finds Wi-Fi, "dark mode" finds Colors). Ties go to the shorter name.
-pub fn rank_words<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N, W)], boost: impl Fn(usize) -> u32) -> Vec<usize> {
-    if query.trim().is_empty() {
-        return (0..items.len()).collect();
-    }
-    rank_words_scored(query, items, boost).into_iter().map(|(_, i)| i).collect()
-}
-
-/// `rank_words` with each item's score, best first, so lists ranked apart (apps, commands, quicklinks) can be
-/// merged into one order. An empty query matches nothing.
+/// Items `(name, words)` with hidden search words, as (score, index), best first. The name counts first (an exact name
+/// beats a name that starts with the query, which beats one that merely contains it); the words only find an item whose
+/// name does not match ("wifi" finds Wi-Fi, "dark mode" finds Colors). Ties go to the shorter name. The scores let
+/// lists ranked apart (apps, commands, quicklinks) be merged into one order. An empty query matches nothing.
 pub fn rank_words_scored<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N, W)], boost: impl Fn(usize) -> u32) -> Vec<(u32, usize)> {
     let query = query.trim();
     if query.is_empty() {
@@ -263,10 +225,15 @@ pub fn rank_words_scored<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N,
 
 #[cfg(test)]
 mod tests {
-    use super::{rank, rank_words_scored, Cache};
+    use super::{rank_words_scored, Cache};
+
+    /// A cache used for the first time: nothing kept from another query.
+    fn rank(query: &str, items: &[&str], boost: impl Fn(usize) -> u32) -> Vec<usize> {
+        Cache::default().rank(query, items, boost)
+    }
 
     #[test]
-    fn cache_ranks_as_rank_does() {
+    fn a_used_cache_ranks_as_a_new_one() {
         let items = ["Résumé été", "resume", "e\u{301}te", "Project notes", "notes project", "ünïcode Σ", "report.pdf"];
         let mut cache = Cache::default();
         for q in ["r", "re", "res", "e", "été", "pro not", "Σ", "zzz", " "] {
@@ -313,8 +280,6 @@ mod tests {
 
     #[test]
     fn reentrant_boost_callback_does_not_panic() {
-        let r = rank("a", &["a", "ab"], |_| rank("a", &["a"], |_| 0).len() as u32);
-        assert_eq!(r, vec![0, 1]);
         let rw = rank_words_scored("a", &[("a", ""), ("ab", "")], |_| {
             rank_words_scored("a", &[("a", "")], |_| 0).len() as u32
         });

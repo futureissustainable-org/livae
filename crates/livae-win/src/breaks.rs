@@ -15,20 +15,18 @@ use livae_core::breaks::{self, Action, Break, Deck, GazeReason, GazeState, Naive
 use livae_core::gaze::MonitorLayout;
 use livae_core::rangefinder::{self, RangefinderSmoother, RangefinderUpdate, LUMA_H, LUMA_W};
 use livae_core::settings::BreakMode;
-use windows::core::{s, w, Interface, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{s, w, Interface};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
 };
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::glass::{self, gfx, Font, Rgba, Surface, SECONDARY, TEXT};
+use crate::glass::{self, black, gfx, Font, Monitor, Rgba, Surface, SECONDARY, TEXT};
 use crate::shell::{self, Pixels};
 use crate::{app, config};
 
@@ -128,7 +126,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 fn rules() -> Rules {
-    config::get().breaks.rules()
+    config::with(|s| s.breaks.rules())
 }
 
 fn quotes_file() -> PathBuf {
@@ -204,7 +202,8 @@ pub fn quiet() -> bool {
         return false;
     }
     let busy = unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| matches!(s, QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN));
-    busy || with(|st| st.focus).unwrap_or(false) || focus_assist()
+    // Asked now: what the last tick saw can be an hour old, and stays for good once breaks are turned off.
+    busy || focus_assist()
 }
 
 impl State {
@@ -392,43 +391,23 @@ fn notify_away_change(was_away: bool) {
     }
 }
 
-pub fn set_locked(on: bool) {
+fn set_away(on: bool, reason: impl FnOnce(&mut Away) -> &mut bool) {
     let was_away = is_away();
-    let changed = with(|st| {
-        let old = st.away.locked;
-        st.away.locked = on;
-        old != on
-    })
-    .unwrap_or(false);
-    if changed {
+    if with(|st| std::mem::replace(reason(&mut st.away), on) != on).unwrap_or(false) {
         notify_away_change(was_away);
     }
+}
+
+pub fn set_locked(on: bool) {
+    set_away(on, |a| &mut a.locked);
 }
 
 pub fn set_asleep(on: bool) {
-    let was_away = is_away();
-    let changed = with(|st| {
-        let old = st.away.asleep;
-        st.away.asleep = on;
-        old != on
-    })
-    .unwrap_or(false);
-    if changed {
-        notify_away_change(was_away);
-    }
+    set_away(on, |a| &mut a.asleep);
 }
 
 pub fn set_displays_off(off: bool) {
-    let was_away = is_away();
-    let changed = with(|st| {
-        let old = st.away.displays_off;
-        st.away.displays_off = off;
-        old != off
-    })
-    .unwrap_or(false);
-    if changed {
-        notify_away_change(was_away);
-    }
+    set_away(off, |a| &mut a.displays_off);
 }
 
 /// Run `f` on the scheduler with the current settings and time, then do what it returns.
@@ -453,44 +432,32 @@ fn apply(action: Action) {
     }
 }
 
-pub fn pause_for(minutes: u32) {
-    act(|s, _, _, local| s.pause_for(local, minutes));
+/// A choice from the tray menu that moves the schedule: the warning goes, and the timer and the tray follow.
+fn choose(f: impl FnOnce(&mut Scheduler, NaiveDateTime) -> Action) {
+    act(|s, _, _, local| f(s, local));
     glass::hide_notice();
     app::reschedule_breaks();
-    if !config::test_mode() {
-        crate::tray::update(app::main_hwnd());
-    }
+    crate::tray::refresh();
+}
+
+pub fn pause_for(minutes: u32) {
+    choose(|s, local| s.pause_for(local, minutes));
 }
 
 pub fn pause_until_morning() {
-    act(|s, _, _, local| s.pause_until_morning(local));
-    glass::hide_notice();
-    app::reschedule_breaks();
-    if !config::test_mode() {
-        crate::tray::update(app::main_hwnd());
-    }
+    choose(|s, local| s.pause_until_morning(local));
 }
 
 pub fn resume() {
-    act(|s, _, _, _| {
+    choose(|s, _| {
         s.resume();
         Action::None
     });
-    glass::hide_notice();
-    app::reschedule_breaks();
-    if !config::test_mode() {
-        crate::tray::update(app::main_hwnd());
-    }
 }
 
 /// Ends a break that may be skipped; otherwise the next break comes a full interval from now.
 pub fn skip_to_next_break() {
-    act(|s, _, _, local| s.skip_to_next(local));
-    glass::hide_notice();
-    app::reschedule_breaks();
-    if !config::test_mode() {
-        crate::tray::update(app::main_hwnd());
-    }
+    choose(|s, local| s.skip_to_next(local));
 }
 
 /// The coming break, now (long when a long one is due). Nothing while Stretchly Zen runs.
@@ -542,31 +509,27 @@ thread_local! {
     static CHIMED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The break chime (Windows' own notification sound): with the warning, or with a break that comes without one,
-/// at most once in 30 s. A test copy only logs it.
+/// The break chime: with the warning, or with a break that comes without one, at most once in 30 s.
 fn chime() {
     let now = unsafe { GetTickCount() };
-    if CHIMED.with(|c| c.get().is_some_and(|t| now.wrapping_sub(t) < 30_000)) || !config::get().breaks.sound {
+    if CHIMED.with(|c| c.get().is_some_and(|t| now.wrapping_sub(t) < 30_000)) || !config::with(|s| s.breaks.sound) {
         return;
     }
     CHIMED.with(|c| c.set(Some(now)));
-    if config::offscreen() {
-        eprintln!("livae: break chime (silent in a test copy)");
-        return;
-    }
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
-    unsafe {
-        let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
-    }
+    ring("break chime");
 }
 
 /// Gentle chime when a look-away break finishes naturally so the user knows they can look back.
 fn done_chime() {
-    if !config::get().breaks.sound {
-        return;
+    if config::with(|s| s.breaks.sound) {
+        ring("look-away break done chime");
     }
+}
+
+/// Windows' own notification sound; an offscreen test copy only says what would sound.
+fn ring(what: &str) {
     if config::offscreen() {
-        eprintln!("livae: look-away break done chime (silent in a test copy)");
+        eprintln!("livae: {what} (silent in a test copy)");
         return;
     }
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
@@ -578,50 +541,31 @@ fn done_chime() {
 /// "Break in 10 s" with Skip break, at the top of the main monitor, refreshed every second until the break.
 fn notice(seconds: u32, long: bool) {
     chime();
-    let m = glass::monitor_at(POINT { x: 0, y: 0 });
-    let top = POINT { x: (m.work.left + m.work.right) / 2, y: m.work.top + (16.0 * m.scale).round() as i32 };
     let text = format!("{} in {seconds} s", if long { "Long break" } else { "Break" });
-    glass::notice(&text, Some(("Skip break", delay_from_notice)), top, 1600);
+    glass::notice(&text, Some(("Skip break", skip_from_notice)), 1600);
 }
 
 /// The warning's "Skip break": the coming break does not happen; the next one is a full interval away.
-pub fn delay_from_notice() {
+fn skip_from_notice() {
     act(|s, _, _, _| s.skip_break());
     glass::hide_notice();
 }
-struct Display {
-    rect: RECT,
-    scale: f32,
-    primary: bool,
-}
 
-/// Every monitor, whole (the taskbar too); one screen-sized place far outside them for an `--offscreen` copy.
-fn displays() -> Vec<Display> {
-    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-        let out = unsafe { &mut *(data.0 as *mut Vec<Display>) };
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() {
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
-            let scale = (dx.max(48) as f32 / 96.0).clamp(0.5, 5.0);
-            out.push(Display { rect: mi.rcMonitor, scale, primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0 });
-        }
-        true.into()
-    }
-    let mut out: Vec<Display> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut Vec<Display> as isize));
-    }
-    if out.is_empty() {
-        out.push(Display { rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0, primary: true });
+/// Every monitor; one screen-sized place far outside them for an `--offscreen` copy.
+fn displays() -> Vec<Monitor> {
+    let mut all = glass::monitors();
+    if all.is_empty() {
+        all.push(Monitor::stand_in(1920, 1080));
     }
     if config::offscreen() {
-        let main = out.iter().find(|d| d.primary).unwrap_or(&out[0]);
+        let mut main = all.swap_remove(all.iter().position(|m| m.primary).unwrap_or(0));
         let (x, y) = glass::offscreen_origin();
-        let (w, h) = (main.rect.right - main.rect.left, main.rect.bottom - main.rect.top);
-        return vec![Display { rect: RECT { left: x, top: y, right: x + w, bottom: y + h }, scale: main.scale, primary: true }];
+        let r = main.full;
+        main.full = RECT { left: x, top: y, right: x + r.right - r.left, bottom: y + r.bottom - r.top };
+        main.primary = true;
+        return vec![main];
     }
-    out
+    all
 }
 
 /// The quote with the owner's line breaks, centred, lines 1.3 apart (the half-leading on both sides, as CSS
@@ -782,7 +726,6 @@ impl State {
         let Screen { surface, scale, primary: _, before, words, words_h } = &mut self.screens[i];
         let words_h = *words_h;
         surface.draw(*scale, |c| {
-            let black = |a: f32| Rgba(0.0, 0.0, 0.0, a);
             if let Some(g) = rf_geom {
                 // Full-bleed OLED black + Rangefinder smoked-glass silhouette + full-white precision optics.
                 c.fill(0.0, 0.0, c.w, c.h, black(1.0));
@@ -949,14 +892,10 @@ fn next_quote(st: &mut State) -> Quote {
     quotes.swap_remove(i.min(quotes.len().saturating_sub(1)))
 }
 
-fn monitor_layout(displays: &[Display]) -> MonitorLayout {
-    // Windows does not identify which monitor holds an external webcam; on any multi-monitor setup,
-    // widen both horizontal sides so looking at any connected display stays paused.
-    if displays.len() > 1 {
-        MonitorLayout { extra_left: true, extra_right: true }
-    } else {
-        MonitorLayout::default()
-    }
+/// Windows does not identify which monitor holds an external webcam; on any multi-monitor setup, widen both horizontal
+/// sides so looking at any connected display stays paused.
+fn monitor_layout(monitors: usize) -> MonitorLayout {
+    MonitorLayout { extra_left: monitors > 1, extra_right: monitors > 1 }
 }
 
 fn show(b: Break) {
@@ -975,11 +914,11 @@ fn show(b: Break) {
     // Copy every monitor before any break window is on it.
     let offscreen = config::offscreen();
     let all_displays = displays();
-    let layout = monitor_layout(&all_displays);
-    let shots: Vec<(Display, Option<Pixels>)> = all_displays
+    let layout = monitor_layout(all_displays.len());
+    let shots: Vec<(Monitor, Option<Pixels>)> = all_displays
         .into_iter()
         .map(|d| {
-            let r = d.rect;
+            let r = d.full;
             let shot = if offscreen { None } else { glass::screen_copy(r.left, r.top, r.right - r.left, r.bottom - r.top) };
             (d, shot)
         })
@@ -989,8 +928,9 @@ fn show(b: Break) {
     for (d, before) in shots {
         let mut surface = Surface::new(glass::BREAK, None, true);
         surface.full_screen();
-        surface.backdrop = before.as_ref().map(|p| glass::blurred(p, d.rect.left, d.rect.top, d.scale, 1.0));
-        let w_dip = (d.rect.right - d.rect.left) as f32 / d.scale;
+        let r = d.full;
+        surface.backdrop = before.as_ref().map(|p| glass::blurred(p, r.left, r.top, d.scale, 1.0));
+        let w_dip = (r.right - r.left) as f32 / d.scale;
         let (_, width) = column(w_dip);
         let (words, words_h) = if b.show_quotes() {
             quote_layout(&text, width).map_or((None, 0.0), |(l, h)| (Some(l), h))
@@ -999,15 +939,7 @@ fn show(b: Break) {
         };
         surface.cloak_until_drawn();
         unsafe {
-            let _ = SetWindowPos(
-                surface.hwnd,
-                Some(HWND_TOPMOST),
-                d.rect.left,
-                d.rect.top,
-                d.rect.right - d.rect.left,
-                d.rect.bottom - d.rect.top,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(surface.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
         if d.primary {
             primary = Some(surface.hwnd);

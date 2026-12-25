@@ -185,7 +185,7 @@ fn is_newer(release: &Release, tag: Tag, commit: &str) -> bool {
 }
 
 /// A system program that never opens a console window.
-fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null());
     #[cfg(windows)]
@@ -202,13 +202,20 @@ fn system32(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(name)
 }
 
-fn curl(source: &Source, url: &str, seconds: u32, max: u64) -> Command {
+/// The system's own curl, for everything Livae fetches: silent, following redirects, failing on an HTTP error.
+pub(crate) fn curl() -> Command {
     #[cfg(windows)]
     let mut cmd = quiet(system32("curl.exe"));
     #[cfg(not(windows))]
     let mut cmd = quiet("/usr/bin/curl");
     // -q first: the user's own curl settings stay out of it.
-    cmd.args(["-q", "-fsSL", "--proto", source.proto, "--proto-redir", source.proto, "--connect-timeout", "15", "--max-redirs", "5"]);
+    cmd.args(["-q", "-fsSL"]);
+    cmd
+}
+
+fn request(source: &Source, url: &str, seconds: u32, max: u64) -> Command {
+    let mut cmd = curl();
+    cmd.args(["--proto", source.proto, "--proto-redir", source.proto, "--connect-timeout", "15", "--max-redirs", "5"]);
     cmd.args(["--max-time", &seconds.to_string(), "--max-filesize", &max.to_string(), "-A", "Livae"]).arg(url);
     cmd
 }
@@ -220,7 +227,7 @@ fn curl_error(out: &std::process::Output) -> Error {
 
 /// The newest release for this system, if it is newer than the build `tag` made from `commit`.
 fn check(source: &Source, target: &str, tag: Tag, commit: &str) -> Result<Option<Release>, Error> {
-    let out = curl(source, &source.manifest, 20, MAX_MANIFEST).output().map_err(|_| Error::Offline)?;
+    let out = request(source, &source.manifest, 20, MAX_MANIFEST).output().map_err(|_| Error::Offline)?;
     if !out.status.success() {
         return match curl_error(&out) {
             // Releases from before the updater have no manifest: nothing newer to offer.
@@ -231,8 +238,8 @@ fn check(source: &Source, target: &str, tag: Tag, commit: &str) -> Result<Option
     Ok(parse(&out.stdout, target, source)?.filter(|r| is_newer(r, tag, commit)))
 }
 
-/// `file` has the release's size and SHA-256.
-fn verify(file: &Path, asset: &Asset) -> Result<(), Error> {
+/// `file` has the size and SHA-256 it should.
+pub(crate) fn verify(file: &Path, expected: u64, sha256: &str) -> Result<(), Error> {
     let mut f = std::fs::File::open(file).map_err(|_| Error::Damaged)?;
     let (mut hash, mut buf, mut size) = (Sha256::new(), vec![0u8; 64 * 1024], 0u64);
     loop {
@@ -244,15 +251,15 @@ fn verify(file: &Path, asset: &Asset) -> Result<(), Error> {
         hash.update(&buf[..n]);
     }
     let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if size == asset.size && hex.eq_ignore_ascii_case(&asset.sha256) { Ok(()) } else { Err(Error::Damaged) }
+    if size == expected && hex.eq_ignore_ascii_case(sha256) { Ok(()) } else { Err(Error::Damaged) }
 }
 
 fn download(source: &Source, asset: &Asset, to: &Path) -> Result<(), Error> {
-    let out = curl(source, &asset.url, 600, asset.size).arg("-o").arg(to).output().map_err(|_| Error::Offline)?;
+    let out = request(source, &asset.url, 600, asset.size).arg("-o").arg(to).output().map_err(|_| Error::Offline)?;
     if !out.status.success() {
         return Err(curl_error(&out));
     }
-    verify(to, asset)
+    verify(to, asset.size, &asset.sha256)
 }
 
 fn unpack(zip: &Path, into: &Path) -> Result<(), Error> {
@@ -437,6 +444,37 @@ struct Updater {
     schedule: Schedule,
     release: Option<Release>,
     status: Status,
+    /// It was said that the restart waits for a note.
+    waits_said: bool,
+}
+
+impl Updater {
+    /// A look at GitHub came back.
+    fn looked(&mut self, found: Result<Option<Release>, Error>, now: i64) {
+        self.schedule.checked(now, found.is_ok());
+        if self.status != Status::Checking {
+            return; // "Update" was pressed meanwhile: that install goes on, with the release it was given
+        }
+        match found {
+            Ok(release) => {
+                self.release = release;
+                self.status = Status::Checked;
+            }
+            // What was found before stays on offer.
+            Err(e) => self.status = Status::CheckFailed(e),
+        }
+    }
+
+    /// The release to get ready, unless one is on its way. A look at GitHub going on is no reason to wait: the apps
+    /// already say "Installing", and nothing would ever take that back.
+    fn begin(&mut self) -> Option<Release> {
+        if matches!(self.status, Status::Installing | Status::Prepared(_)) {
+            return None;
+        }
+        let release = self.release.clone()?;
+        self.status = Status::Installing;
+        Some(release)
+    }
 }
 
 static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
@@ -456,7 +494,7 @@ pub fn start(setup: Setup) -> Option<Tag> {
     if updated.is_some() {
         memory.save(&setup.dir);
     }
-    let updater = Updater { setup, memory, schedule: Schedule::new(unix_now()), release: None, status: Status::Idle };
+    let updater = Updater { setup, memory, schedule: Schedule::new(unix_now()), release: None, status: Status::Idle, waits_said: false };
     *UPDATER.lock().ok()? = Some(updater);
     updated.filter(|t| *t == current().0)
 }
@@ -491,17 +529,7 @@ fn look() {
     std::thread::spawn(move || {
         let (tag, commit) = current();
         let found = check(&source, TARGET, tag, commit);
-        with(|u| {
-            u.schedule.checked(unix_now(), found.is_ok());
-            match found {
-                Ok(release) => {
-                    u.release = release;
-                    u.status = Status::Checked;
-                }
-                // What was found before stays on offer.
-                Err(e) => u.status = Status::CheckFailed(e),
-            }
-        });
+        with(|u| u.looked(found, unix_now()));
         changed();
     });
 }
@@ -546,6 +574,12 @@ pub fn installing() -> bool {
     with(|u| matches!(u.status, Status::Installing | Status::Prepared(_))).unwrap_or(false)
 }
 
+/// Only the restart is left, and a note that is put away holds it back: what to say about that, once.
+pub fn waits_for_note() -> Option<&'static str> {
+    let first = with(|u| matches!(u.status, Status::Prepared(_)) && !std::mem::replace(&mut u.waits_said, true));
+    first.unwrap_or(false).then_some("Livae updates once your note is saved")
+}
+
 /// Why the last install did not happen, until the next try.
 pub fn failure() -> Option<Error> {
     with(|u| match &u.status {
@@ -557,14 +591,7 @@ pub fn failure() -> Option<Error> {
 
 /// "Update": get the offered version ready in the background; `apply` then puts it in place.
 pub fn install() {
-    let job = with(|u| {
-        if matches!(u.status, Status::Checking | Status::Installing | Status::Prepared(_)) {
-            return None;
-        }
-        let release = u.release.clone()?;
-        u.status = Status::Installing;
-        Some((u.setup.clone(), release))
-    });
+    let job = with(|u| u.begin().map(|release| (u.setup.clone(), release)));
     let Some(Some((setup, release))) = job else { return };
     (setup.changed)();
     std::thread::spawn(move || {
@@ -755,6 +782,23 @@ mod tests {
         assert_eq!(s.next, 5000 + EVERY);
         // A clock set back by a day does not silence it for a day.
         assert!(s.due(5000 - 86400));
+    }
+
+    /// The hourly look can take 20 seconds; "Update" pressed in them did nothing, with "Installing" left on screen.
+    #[test]
+    fn update_pressed_during_a_look_still_installs() {
+        let known = release([0, 2, 0], 49);
+        let setup = Setup { dir: PathBuf::new(), installed: None, source: Source::github(), sign: |_| Ok(()), changed: || {} };
+        let mut u = Updater { setup, memory: Memory::default(), schedule: Schedule::new(0), release: Some(known.clone()), status: Status::Checking, waits_said: false };
+        assert_eq!(u.begin(), Some(known.clone()));
+        assert_eq!(u.begin(), None, "a second press starts nothing");
+        // The look ends: the install stays, with the release it is getting ready.
+        u.looked(Ok(Some(release([0, 2, 0], 50))), 100);
+        assert_eq!((&u.status, u.release.as_ref(), u.schedule.next), (&Status::Installing, Some(&known), 100 + EVERY));
+        // With nothing pressed, the look's answer counts.
+        u.status = Status::Checking;
+        u.looked(Ok(None), 200);
+        assert_eq!((&u.status, u.release.as_ref()), (&Status::Checked, None));
     }
 
     #[test]

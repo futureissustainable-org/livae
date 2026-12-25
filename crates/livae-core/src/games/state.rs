@@ -3,7 +3,7 @@
 //!
 //! ```json
 //! { "days": { "2026-12-24": { "run": "5/7", "board": "4/5", "evening": "played" } },
-//!   "rounds": [{ "day": "2026-12-24", "game": "run", "q": "1", "sure": 80, "ok": true }] }
+//!   "rounds": [{ "day": "2026-12-24", "game": "run", "q": "1", "ok": true }] }
 //! ```
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::path::Path;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use super::run::{self, Told};
+use super::run;
 
 /// The file's name inside the app's data folder.
 pub const FILE: &str = "games-state.json";
@@ -41,11 +41,8 @@ pub struct Round {
     pub game: String,
     /// The card's place in the run, from 1.
     pub q: String,
-    /// How sure the answer was, in percent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sure: Option<u8>,
     pub ok: bool,
-    /// What else a round from before 0.3.0 says (its points, its day): written back as it was.
+    /// What else an older round says (its points, how sure it was): written back as it was.
     #[serde(flatten)]
     pub older: BTreeMap<String, serde_json::Value>,
 }
@@ -88,11 +85,11 @@ impl GamesState {
         self.result(date, EVENING)
     }
 
-    /// The cards of `date`'s run answered so far, in their order.
-    pub fn run(&self, date: NaiveDate) -> Vec<Told> {
+    /// How the cards of `date`'s run answered so far went, in their order.
+    pub fn run(&self, date: NaiveDate) -> Vec<bool> {
         let day = key(date);
         let told = |n: usize| self.rounds.iter().find(|r| r.game == run::ID && r.day == day && r.q == n.to_string());
-        (1..=run::CARDS).map_while(told).map(|r| Told { ok: r.ok, sure: r.sure }).collect()
+        (1..=run::CARDS).map_while(told).map(|r| r.ok).collect()
     }
 
     /// Drop days more than `KEEP_DAYS` before `today`, and names that are not dates.
@@ -147,7 +144,7 @@ mod tests {
     }
 
     fn round(d: u32, q: &str, ok: bool) -> Round {
-        Round { day: key(day(d)), game: run::ID.into(), q: q.into(), sure: Some(80), ok, ..Round::default() }
+        Round { day: key(day(d)), game: run::ID.into(), q: q.into(), ok, ..Round::default() }
     }
 
     #[test]
@@ -162,7 +159,7 @@ mod tests {
         }
         let kept = GamesState::load(&path);
         assert_eq!((kept.result(day(1), "run"), kept.result(day(1), "board"), kept.result(day(2), "board")), (Some("3/7"), None, Some("4/5")));
-        assert_eq!(kept.run(day(2)).iter().map(|t| t.ok).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(kept.run(day(2)), [true, false]);
         assert!(kept.run(day(1)).is_empty());
         // No copy is left behind.
         let names: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
@@ -186,7 +183,8 @@ mod tests {
         record_round(&path, day(2), round(2, "1", true)).unwrap();
         let s = GamesState::load(&path);
         assert_eq!((s.result(day(1), "lexis"), s.rounds.len(), s.run(day(2)).len()), (Some("3/6"), 2, 1));
-        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""points":60"#), "an old round is written back whole");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""points":60"#) && text.contains(r#""sure":80"#), "an old round is written back whole");
 
         let mut s = GamesState::default();
         s.set(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(), "run", "6/7");

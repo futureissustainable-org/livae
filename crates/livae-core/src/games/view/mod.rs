@@ -199,7 +199,7 @@ pub enum Item {
 pub enum Action {
     /// The note's left cell: what closing it does (snooze, close or cancel).
     Dismiss,
-    /// Leave the game: Stop, and Done.
+    /// Leave the game: Skip game, Stop, and Done.
     Leave,
     /// The next card, or how the run went.
     Next,
@@ -420,7 +420,7 @@ pub enum Outcome {
     None,
     /// Draw again; and ask `Session::sky` again.
     Redraw,
-    /// The game was left: Stop, Done, or Esc.
+    /// The game was left: Skip game, Stop, Done, or Esc.
     Leave,
 }
 
@@ -452,7 +452,7 @@ pub struct Session {
     said: String,
     hover: Option<Action>,
     pressed: Option<Action>,
-    /// How sure the pointer or the keyboard is, and on which half.
+    /// The half under the pointer or the keyboard, and how far the white has run into it.
     lean: Option<(usize, f32)>,
     /// A drag on the number: where it began, and the number then.
     pull: Option<(f32, f64)>,
@@ -545,8 +545,8 @@ impl Session {
             Stage::Run => {
                 let cover = match self.run.told().last().filter(|_| self.run.answer().is_some()) {
                     None => COVER[3],
-                    Some(t) if t.ok => 0.0,
-                    Some(_) => 1.0,
+                    Some(true) => 0.0,
+                    Some(false) => 1.0,
                 };
                 Sky { hour: Some(self.run.hour()), cover, glow: 1.0 }
             }
@@ -605,7 +605,7 @@ impl Session {
             // A press that hardly moves is a press, not a pull.
             if (x - from).abs() >= 4.0 || self.typed.is_none() && self.run.number != value {
                 self.typed = None;
-                self.run.number = self.pulled(value * ((x - from) as f64 / 200.0).exp());
+                self.run.number = Self::pulled(value * ((x - from) as f64 / 200.0).exp());
                 return Outcome::Redraw;
             }
             return Outcome::None;
@@ -650,7 +650,7 @@ impl Session {
         self.motion.finish(self.lay().h);
     }
 
-    fn written(&self, r: std::io::Result<()>) {
+    fn written(r: std::io::Result<()>) {
         if let Err(e) = r {
             eprintln!("livae: game result not saved: {e}");
         }
@@ -662,7 +662,7 @@ impl Session {
         if self.log.set(self.date, game, result)
             && let Some(path) = &self.store
         {
-            self.written(state::record(path, self.date, game, result));
+            Self::written(state::record(path, self.date, game, result));
         }
     }
 }

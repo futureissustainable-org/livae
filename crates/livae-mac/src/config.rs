@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Breaks, the journal and sleep nudges have the same tables on the PC; their types live in the core.
 pub use livae_core::settings::{Breaks, Habit, Journal, Sleep};
-use livae_core::{quicklinks::Quicklink, snippets::Snippet};
+use livae_core::{gate::Gate, quicklinks::Quicklink, snippets::Snippet};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -51,45 +51,6 @@ pub struct Settings {
     /// Shortcuts for launcher commands by id ("left-half" = "Hyper+Left").
     pub hotkeys: BTreeMap<String, String>,
     pub sound: livae_core::sound::Sound,
-}
-
-/// A pause before a site: `seconds` the first time each day, `step` more for every pass that day.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct GateSite {
-    pub id: String,
-    pub label: String,
-    pub domains: Vec<String>,
-    pub seconds: u32,
-    pub step: u32,
-}
-
-/// Defaults are Livae for Zen 1.3.4 (now Livae for Zen)'s config.js (31.10.2026).
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Gate {
-    pub pass_minutes: u32,
-    pub sites: Vec<GateSite>,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        let site = |id: &str, label: &str, domains: &[&str], seconds, step| GateSite {
-            id: id.into(),
-            label: label.into(),
-            domains: domains.iter().map(|d| d.to_string()).collect(),
-            seconds,
-            step,
-        };
-        Self {
-            pass_minutes: 15,
-            sites: vec![
-                site("x", "X", &["twitter.com", "x.com"], 20, 5),
-                site("reddit", "Reddit", &["reddit.com"], 20, 5),
-                site("youtube", "YouTube", &["youtube.com"], 5, 0),
-                site("instagram", "Instagram", &["instagram.com"], 5, 0),
-            ],
-        }
-    }
 }
 
 impl Default for Settings {
@@ -238,12 +199,9 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
     if !changed_vs_disk && s == before {
         return;
     }
-    if crate::app::test_mode() {
-        CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
-        crate::app::settings_changed(&before, &s);
-        return;
-    }
+    // A test copy keeps the change in memory only.
     if changed_vs_disk
+        && !crate::app::test_mode()
         && let Ok(text) = toml::to_string_pretty(&s)
     {
         // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.

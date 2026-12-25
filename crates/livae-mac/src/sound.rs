@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use livae_core::eq::{Chain, Design};
-use livae_core::sound::pick;
+use livae_core::sound::{pick, SwitchGuard};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AnyThread;
@@ -465,7 +465,7 @@ impl Drop for Engine {
 struct State {
     engine: Option<Engine>,
     status: Status,
-    /// The device whose start failed, not tried again until something changes.
+    /// The device whose start failed, not tried again until something changes (turning the equaliser off and on does).
     failed: Option<AudioObjectID>,
     /// Asked this run: hearing apps, the microphone.
     asked: [bool; 2],
@@ -477,8 +477,8 @@ thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State { engine: None, status: Status::Off, failed: None, asked: [false; 2], listeners: Vec::new(), woke: None }) };
     /// A refresh is already on its way (Core Audio sends changes in bursts).
     static PENDING: Cell<bool> = const { Cell::new(false) };
-    /// Livae's recent switches of the output and the microphone, and until when it stands down from fighting.
-    static GUARD: RefCell<[(Vec<std::time::Instant>, Option<std::time::Instant>); 2]> = const { RefCell::new([(Vec::new(), None), (Vec::new(), None)]) };
+    /// The output's guard and the microphone's.
+    static GUARD: RefCell<[SwitchGuard; 2]> = const { RefCell::new([SwitchGuard::new(), SwitchGuard::new()]) };
 }
 
 pub fn status() -> Status {
@@ -495,26 +495,9 @@ pub fn schedule() {
     }
 }
 
-/// Switch to the chosen device, unless something switched away from it six times in ten seconds: then leave it
-/// for a minute rather than fight.
+/// Switch to the chosen device, unless something keeps switching away from it.
 fn switch_to(output: bool, id: AudioObjectID) {
-    let now = std::time::Instant::now();
-    let allowed = GUARD.with(|g| {
-        let mut g = g.borrow_mut();
-        let (times, until) = &mut g[usize::from(!output)];
-        if until.is_some_and(|u| now < u) {
-            return false;
-        }
-        times.retain(|t| now.duration_since(*t).as_secs() < 10);
-        if times.len() >= 6 {
-            *until = Some(now + std::time::Duration::from_secs(60));
-            times.clear();
-            return false;
-        }
-        times.push(now);
-        true
-    });
-    if allowed {
+    if GUARD.with(|g| g.borrow_mut()[usize::from(!output)].allow(std::time::Instant::now())) {
         use_device(output, id);
     }
 }
@@ -578,6 +561,7 @@ pub fn refresh() {
         let mut st = state.borrow_mut();
         let Some(device) = out else {
             st.engine = None;
+            st.failed = None;
             st.status = Status::Off;
             return;
         };
@@ -585,11 +569,13 @@ pub fn refresh() {
             Ok(Some(d)) => d,
             Ok(None) => {
                 st.engine = None;
+                st.failed = None;
                 st.status = if settings.eq { Status::Flat(device.name) } else { Status::Off };
                 return;
             }
             Err(e) => {
                 st.engine = None;
+                st.failed = None;
                 st.status = Status::Failed(e);
                 return;
             }
@@ -644,6 +630,19 @@ pub fn refresh() {
 /// `--ask-microphone`: show macOS's microphone prompt for Livae now (outputs that have a microphone need it).
 pub fn ask_microphone() {
     ask(tcc::Service::Microphone);
+}
+
+/// Every few seconds: start once the permission the equaliser waits for was given in System Settings, which tells
+/// no app about it.
+pub fn recheck() {
+    let service = match status() {
+        Status::NeedsPermission => tcc::Service::AudioCapture,
+        Status::NeedsMicrophone => tcc::Service::Microphone,
+        _ => return,
+    };
+    if tcc::preflight(service) == tcc::Access::Granted {
+        schedule();
+    }
 }
 
 /// Ask macOS once per run for a permission; refresh with the answer.
