@@ -16,8 +16,8 @@ use livae_core::needs;
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSColor,
-    NSEvent, NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBezierPath, NSColor,
+    NSEvent, NSPanel, NSResponder, NSScreen, NSView, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSTimer};
 
@@ -75,7 +75,7 @@ define_class!(
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(8.0, y - 3.0), NSSize::new(DOT + 6.0, DOT + 6.0))).fill();
             dot.setFill();
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(11.0, y), NSSize::new(DOT, DOT))).fill();
-            let text = crate::games::styled(&minutes_seconds(iv.left.get()), 13.0, Weight::Medium, ink, Align::Left, false, 0.0, true, false);
+            let text = crate::games::styled(&minutes_seconds(iv.left.get()), 13.0, Weight::Medium, ink, Align::Left, true, 0.0);
             let th = text.size().height;
             text.drawInRect(NSRect::new(NSPoint::new(25.0, ((H - th) / 2.0).round()), NSSize::new(W - 25.0 - 8.0, th)));
         }
@@ -98,22 +98,10 @@ thread_local! {
 fn build(mtm: MainThreadMarker) -> Pill {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H));
     // Non-activating and never key: showing it, ticking it and clicking it leave the keyboard where it is.
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        frame,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let panel = ui::capsule_panel(mtm, frame.size, NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
     panel.setHasShadow(false);
     panel.setIgnoresMouseEvents(false);
-    panel.setHidesOnDeactivate(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
-    panel.setLevel(NSStatusWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
-    unsafe { panel.setReleasedWhenClosed(false) };
     panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     let glass = Glass::new(mtm, H / 2.0, 1.0);
     panel.setContentView(Some(&glass.root));
@@ -156,22 +144,43 @@ fn hide() {
     });
 }
 
-/// Every second: show, count on, or go away.
+fn stop_timer() {
+    TIMER.with(|t| {
+        if let Some(old) = t.borrow_mut().take() {
+            old.invalidate();
+        }
+    });
+}
+
+fn ensure_timer() {
+    TIMER.with(|t| {
+        if t.borrow().is_none() {
+            let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
+            let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
+            timer.setTolerance(0.1);
+            *t.borrow_mut() = Some(timer);
+        }
+    });
+}
+
+/// Every second while a snooze countdown is active: show, count on, or go away (and stop the timer when idle).
 fn tick() {
     let mtm = MainThreadMarker::new().unwrap();
     let test = TEST.with(Cell::get).is_some();
     let left = left();
-    // Asked only while something counts down.
-    let quiet = left.is_some() && crate::breaks::quiet(mtm);
+    // Asked only while something counts down; never show over an active break.
+    let quiet = left.is_some() && (crate::breaks::quiet(mtm) || crate::breaks::on_screen());
     if left.is_none() {
         // A test's countdown is over once it has run out, shown or not: the journal's own snooze counts again.
         TEST.with(|t| t.set(None));
     }
     let (seconds, last_minute) = match pill_step(left, test, quiet, shown()) {
         PillStep::Show { seconds, last_minute } => (seconds, last_minute),
+        // Quiet for now: the timer goes on, so it comes back.
         PillStep::Hide => return hide(),
         PillStep::Ended(end) => {
             hide();
+            stop_timer();
             // Run out (and not turned off, written or quiet): the note comes back now, not at the next half
             // minute. A test's own countdown opens the test note; the usual check would stay silent outside the
             // journal's hour. A test note already open is left as it is (opening it anew would empty it).
@@ -182,7 +191,14 @@ fn tick() {
             }
             return;
         }
-        PillStep::Rest => return,
+        PillStep::Rest => {
+            // Stop the timer only when no snooze countdown remains; if temporarily suppressed by a break,
+            // Focus mode, or fullscreen, keep ticking so the pill returns as soon as suppression ends.
+            if left.is_none() {
+                stop_timer();
+            }
+            return;
+        }
     };
     PILL.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -203,21 +219,21 @@ fn tick() {
 /// A click anywhere on the capsule: it goes, and the note opens early.
 fn clicked() {
     hide();
+    stop_timer();
     let test = TEST.with(|t| t.take()).is_some();
     // After this click's own event is done: opening the note makes another window key.
     dispatch2::DispatchQueue::main().exec_async(move || if test { crate::journal::show_test(None) } else { crate::journal::open_early() });
 }
 
-/// Start the capsule's clock.
-pub fn install(_mtm: MainThreadMarker) {
-    let block = RcBlock::new(|_t: NonNull<NSTimer>| tick());
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block) };
-    TIMER.with(|t| *t.borrow_mut() = Some(timer));
+/// Start ticking when a journal snooze or test countdown begins: until then there is no timer at all.
+pub fn wake() {
+    ensure_timer();
+    tick();
 }
 
 /// `--snooze-pill [seconds]` (test copies): the capsule counting down from `seconds` (15 minutes unless given);
 /// a click, or the countdown running out, opens the test note.
 pub fn show_test(seconds: Option<u64>) {
     TEST.with(|t| t.set(Some(Instant::now() + Duration::from_secs(seconds.unwrap_or(900)))));
-    tick();
+    wake();
 }

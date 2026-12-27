@@ -78,6 +78,8 @@ pub fn run(action: Action, id: &str, pid: Option<i32>) {
     // The focused window; an app in the background may only report its main window.
     let window = |name| crate::access::attribute(&app, name).and_then(|w| w.downcast::<AXUIElement>().ok());
     let Some(win) = window("AXFocusedWindow").or_else(|| window("AXMainWindow")) else { return };
+    // The app's timeout is not its window's, which would take the process-wide one (0.1 s, see `access::caret_rect`).
+    unsafe { win.set_messaging_timeout(0.3) };
     let Some(now) = frame(&win) else { return };
     let screens = areas(mtm);
     let target = match action {

@@ -4,30 +4,31 @@
 //! Opened from the menu; Esc, ⌘W or a click elsewhere closes it. Data comes from `livae_core::journal` and is
 //! read again whenever the journal is saved.
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use livae_core::journal::{self as core, Datelike, DaySummary, NaiveDate, DAY_COLORS, DAY_LABELS};
 use livae_core::tokens::color::dark;
+use livae_core::year::{alpha, cell, done, Group, Tab, Year, MONTHS, WEEKDAYS, WEEKS};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSExtendedStringDrawing,
     NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSButton, NSButtonType, NSColor, NSControl,
     NSEvent, NSEventMask, NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSFontWeightMedium,
     NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSResponder,
-    NSScreen, NSStringDrawingOptions, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSStringDrawingOptions, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
-use crate::config::{self, Habit};
+use crate::config;
 use crate::glass::Glass;
+use crate::pane::rect;
 use crate::ui::{self, SECONDARY, TERTIARY, TEXT};
 
 const PAD_X: f64 = 34.0;
@@ -39,10 +40,11 @@ const PITCH: f64 = 24.0;
 const CELL_RADIUS: f64 = 3.5;
 /// A day with no entry: its dot's white.
 const NO_ENTRY: f64 = 0.16;
+/// A recorded day with no habit done: its ring's white.
+const NONE_DONE: f64 = 0.30;
 /// The grid starts after the weekday letters and under the month names.
 const GRID_X: f64 = 26.0;
 const GRID_Y: f64 = 26.0;
-const WEEKS: usize = 54;
 const GRID_W: f64 = GRID_X + WEEKS as f64 * PITCH;
 const GRID_H: f64 = GRID_Y + 7.0 * PITCH;
 /// The ring around the day under the pointer: 3.5 pt outside the square.
@@ -65,39 +67,7 @@ const CARD_RADIUS: f64 = 16.0;
 /// The note in the card: 14 regular on 20 pt lines, at most four.
 const CARD_LINE: f64 = 20.0;
 const CARD_LINES: f64 = 4.0;
-const LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 // Button tags: year back -1 and forward +1.
-
-#[derive(Default)]
-struct State {
-    year: i32,
-    habits: Vec<Habit>,
-    days: BTreeMap<NaiveDate, DaySummary>,
-    /// Each habit's current streak, by key.
-    streaks: Vec<(String, u32)>,
-    today: NaiveDate,
-    hover: Option<NaiveDate>,
-    /// The legend item under the pointer, when it is on the legend instead of a day.
-    legend_hover: Option<Group>,
-    tab: Tab,
-}
-
-/// What a day belongs to in the current tab: its rating, or how many habits it has done. Pointing at a day or a
-/// legend item lights every day of the same group and counts them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group {
-    Rating(usize),
-    NoEntry,
-    Habits(usize),
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    #[default]
-    Mood,
-    Streak,
-}
 
 struct Ui {
     window: Retained<YearPanel>,
@@ -114,7 +84,7 @@ struct Ui {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
+    static STATE: RefCell<Year> = RefCell::new(Year::default());
     /// Built once, then only ever borrowed shared, so AppKit callbacks may re-enter safely.
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     static TARGET: OnceCell<Retained<Target>> = const { OnceCell::new() };
@@ -124,7 +94,7 @@ fn with_ui<R>(f: impl FnOnce(&Ui) -> R) -> Option<R> {
     UI.with(|u| u.borrow().as_ref().map(f))
 }
 
-fn with_state<R>(f: impl FnOnce(&State) -> R) -> R {
+fn with_state<R>(f: impl FnOnce(&Year) -> R) -> R {
     STATE.with(|s| f(&s.borrow()))
 }
 
@@ -142,7 +112,7 @@ define_class!(
         fn window_did_resign_key(&self, _n: &NSNotification) {
             // A test copy started in the background loses the keyboard at once; it stays until it is quit.
             if !crate::app::test_mode() {
-                close();
+                close(false);
             }
         }
     }
@@ -219,8 +189,8 @@ define_class!(
             let on_legend = with_state(|s| legend_layout(s).into_iter().find(|(r, ..)| p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height).map(|(_, g, ..)| g));
             let legend_changed = STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                let changed = s.legend_hover != on_legend;
-                s.legend_hover = on_legend;
+                let changed = s.legend != on_legend;
+                s.legend = on_legend;
                 changed
             });
             if legend_changed {
@@ -231,7 +201,7 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            STATE.with(|s| s.borrow_mut().legend_hover = None);
+            STATE.with(|s| s.borrow_mut().legend = None);
             self.setNeedsDisplay(true);
             hover(None);
         }
@@ -272,10 +242,6 @@ define_class!(
     }
 );
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
-}
-
 fn font(size: f64, medium: bool) -> Retained<NSFont> {
     if medium { crate::font::sans(size, unsafe { NSFontWeightMedium }) } else { crate::font::regular(size) }
 }
@@ -297,7 +263,7 @@ fn centred(text: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedS
 
 fn day_color(i: usize) -> Retained<NSColor> {
     let (r, g, b) = DAY_COLORS[i];
-    NSColor::colorWithSRGBRed_green_blue_alpha(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
+    ui::rgb([r, g, b])
 }
 
 fn fill_round(r: NSRect, radius: f64, color: &NSColor) {
@@ -328,35 +294,19 @@ fn text_at(s: &NSAttributedString, x: f64, mid: f64) -> f64 {
     size.width.ceil()
 }
 
-fn jan1(year: i32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or_default()
-}
-
-/// Days before Monday in the first week.
-fn lead(year: i32) -> i64 {
-    jan1(year).weekday().num_days_from_monday() as i64
-}
-
 fn cell_origin(d: NaiveDate) -> NSPoint {
-    let index = d.ordinal0() as i64 + lead(d.year());
-    NSPoint::new(GRID_X + (index / 7) as f64 * PITCH, GRID_Y + (index % 7) as f64 * PITCH)
+    let (week, weekday) = cell(d);
+    NSPoint::new(GRID_X + week as f64 * PITCH, GRID_Y + weekday as f64 * PITCH)
 }
 
-fn date_at(s: &State, p: NSPoint) -> Option<NaiveDate> {
+fn date_at(s: &Year, p: NSPoint) -> Option<NaiveDate> {
     if p.x < GRID_X || p.y < GRID_Y || p.x >= GRID_W || p.y >= GRID_H {
         return None;
     }
-    let (col, row) = (((p.x - GRID_X) / PITCH) as i64, ((p.y - GRID_Y) / PITCH) as i64);
-    let index = col * 7 + row - lead(s.year);
-    u32::try_from(index).ok().and_then(|i| NaiveDate::from_yo_opt(s.year, i + 1))
+    s.date(((p.x - GRID_X) / PITCH) as usize, ((p.y - GRID_Y) / PITCH) as usize)
 }
 
-fn habit_done(day: &DaySummary, key: &str) -> bool {
-    day.habits.iter().any(|(k, v)| k == key && *v)
-}
-
-/// The day's group in the current tab; days still to come have none.
-/// A day with no entry, or still to come: a 4 pt dot in both tabs; a recorded day is a full square.
+/// A day with no entry, or still to come: a 6 pt dot in both tabs; a recorded day is a full square.
 fn mood_side(g: Option<Group>) -> f64 {
     match g {
         Some(Group::Rating(_)) => CELL,
@@ -396,88 +346,20 @@ fn cell_rect(o: NSPoint, side: f64) -> (NSRect, f64) {
     (rect(o.x + inset, o.y + inset, side, side), (CELL_RADIUS * side / CELL).max(1.5))
 }
 
-fn group_of(s: &State, d: NaiveDate) -> Option<Group> {
-    if d > s.today {
-        return None;
-    }
-    let Some(day) = s.days.get(&d) else { return Some(Group::NoEntry) };
-    Some(match s.tab {
-        Tab::Mood => match day.rating.filter(|r| *r < DAY_COLORS.len()) {
-            Some(r) => Group::Rating(r),
-            None => Group::NoEntry,
-        },
-        Tab::Streak => Group::Habits(habits_done(s, day).0),
-    })
-}
-
-/// What is lit: the legend item under the pointer, else the group of the day under it.
-fn focus(s: &State) -> Option<Group> {
-    s.legend_hover.or_else(|| s.hover.and_then(|d| group_of(s, d)))
-}
-
-/// Days of the year so far in group `g`.
-fn count(s: &State, g: Group) -> u32 {
-    let mut n = 0;
-    let mut d = jan1(s.year);
-    while d.year() == s.year && d <= s.today {
-        if group_of(s, d) == Some(g) {
-            n += 1;
-        }
-        match d.succ_opt() {
-            Some(x) => d = x,
-            None => break,
-        }
-    }
-    n
-}
-
-/// Consecutive days up to and including `d` on which habit `key` was done.
-fn streak_at(s: &State, key: &str, d: NaiveDate) -> u32 {
-    let mut n = 0;
-    let mut day = d;
-    while s.days.get(&day).is_some_and(|x| habit_done(x, key)) {
-        n += 1;
-        match day.pred_opt() {
-            Some(p) => day = p,
-            None => break,
-        }
-    }
-    n
-}
-
 /// The legend items of the current tab: (hit rectangle, group, colour, label). Drawing and pointing share it.
-fn legend_layout(s: &State) -> Vec<(NSRect, Group, Retained<NSColor>, String)> {
-    let mut items: Vec<(Group, Retained<NSColor>, String)> = Vec::new();
-    match s.tab {
-        Tab::Mood => {
-            for (i, label) in DAY_LABELS.iter().enumerate() {
-                items.push((Group::Rating(i), day_color(i), label.to_string()));
-            }
-            items.push((Group::NoEntry, ui::white(NO_ENTRY), "No entry".into()));
-        }
-        Tab::Streak => {
-            let n = s.habits.len();
-            items.push((Group::Habits(0), ui::white(0.30), "None".into()));
-            for done in 1..=n {
-                let label = match (done, n) {
-                    (1, 1) => "Done".to_string(),
-                    (d, t) if d == t && t == 2 => "Both habits".to_string(),
-                    (d, t) if d == t => "All habits".to_string(),
-                    (1, _) => "1 habit".to_string(),
-                    (d, _) => format!("{d} habits"),
-                };
-                items.push((Group::Habits(done), ui::white(streak_alpha(done, n).unwrap_or(1.0)), label));
-            }
-            items.push((Group::NoEntry, ui::white(NO_ENTRY), "No entry".into()));
-        }
-    }
+fn legend_layout(s: &Year) -> Vec<(NSRect, Group, Retained<NSColor>, String)> {
     // Each slot keeps room for its count ("Great  39 days"), so pointing at a group never moves its neighbours.
     let bold = font(14.0, true);
     let mid = LEGEND_MID;
     let mut x = 0.0;
     let mut out = Vec::new();
-    for (g, color, label) in items {
-        let widest = format!("{label}  {}", days_label(count(s, g)));
+    for (g, label) in s.groups() {
+        let color = match g {
+            Group::Rating(r) => day_color(r),
+            Group::Habits(done) => ui::white(alpha(done, s.habits.len()).unwrap_or(NONE_DONE)),
+            Group::NoEntry => ui::white(NO_ENTRY),
+        };
+        let widest = format!("{label}  {}", days_label(s.count(g)));
         let w = CELL + 6.0 + styled(&widest, &bold, &ui::rgb(TEXT), None).size().width.ceil();
         out.push((rect(x, mid - 10.0, w, 20.0), g, color, label));
         x += w + 14.0;
@@ -487,38 +369,22 @@ fn legend_layout(s: &State) -> Vec<(NSRect, Group, Retained<NSColor>, String)> {
 
 /// Mood: the day's rating colour. Streak: white by habits done (none dim, one of two 35%, all 100%).
 /// Days without an entry, and the days still to come, stay dim in both.
-fn cell_color(s: &State, d: NaiveDate) -> Retained<NSColor> {
+fn cell_color(s: &Year, d: NaiveDate) -> Retained<NSColor> {
     if d > s.today {
         return ui::white(0.03);
     }
     // No entry: a dot, bright enough to see; a recorded day with no habit done: a dim full square.
     let Some(day) = s.days.get(&d) else { return ui::white(NO_ENTRY) };
     match s.tab {
-        Tab::Mood => match day.rating.filter(|r| *r < DAY_COLORS.len()) {
+        Tab::Mood => match Year::rating(day) {
             Some(r) => day_color(r),
             None => ui::white(NO_ENTRY),
         },
         Tab::Streak => {
-            let (done, total) = habits_done(s, day);
-            ui::white(streak_alpha(done, total).unwrap_or(0.30))
+            let (done, total) = s.habits_done(day);
+            ui::white(alpha(done, total).unwrap_or(NONE_DONE))
         }
     }
-}
-
-/// White for `done` of `total` habits: nothing when none, a 35% base for one, rising to full white for all.
-fn streak_alpha(done: usize, total: usize) -> Option<f64> {
-    const BASE: f64 = 0.35;
-    match (done, total) {
-        (0, _) | (_, 0) => None,
-        (_, 1) => Some(1.0),
-        (d, t) => Some(BASE + (1.0 - BASE) * (d.min(t) - 1) as f64 / (t - 1) as f64),
-    }
-}
-
-/// Counts only the habits in Settings that the day answered, so a habit added later never changes older days.
-fn habits_done(s: &State, day: &DaySummary) -> (usize, usize) {
-    let answered: Vec<bool> = s.habits.iter().filter_map(|h| day.habits.iter().find(|(k, _)| *k == h.key).map(|(_, v)| *v)).collect();
-    (answered.iter().filter(|v| **v).count(), answered.len())
 }
 
 fn outset(r: NSRect, by: f64) -> NSRect {
@@ -529,7 +395,7 @@ fn days_label(n: u32) -> String {
     if n == 1 { "1 day".into() } else { format!("{n} days") }
 }
 
-fn draw_board(s: &State) {
+fn draw_board(s: &Year) {
     // Months and weekday letters at 14 pt in the text colour.
     let small = font(14.0, false);
     let text = ui::rgb(TEXT);
@@ -539,15 +405,15 @@ fn draw_board(s: &State) {
         }
     }
     let secondary = ui::rgb(SECONDARY);
-    for (k, l) in LETTERS.iter().enumerate() {
+    for (k, l) in WEEKDAYS.iter().enumerate() {
         text_at(&styled(l, &small, &text, None), 0.0, GRID_Y + k as f64 * PITCH + CELL / 2.0);
     }
-    let focus = focus(s);
-    let mut d = jan1(s.year);
-    while d.year() == s.year {
+    let focus = s.focus();
+    for d in s.dates() {
+        let group = s.group(d);
         let o = cell_origin(d);
         let r = rect(o.x, o.y, CELL, CELL);
-        let (cell, radius) = match (s.tab, group_of(s, d)) {
+        let (cell, radius) = match (s.tab, group) {
             (Tab::Mood, g) => cell_rect(o, mood_side(g)),
             // Streak: a recorded day is a full square (its brightness is the count); no entry is the same dot as Mood's.
             (Tab::Streak, None | Some(Group::NoEntry)) => cell_rect(o, mood_side(None)),
@@ -557,7 +423,7 @@ fn draw_board(s: &State) {
         // Lit days keep their colour; the rest fade (Mood keeps a hint of its hue, Streak drops to near black,
         // since brightness is its only signal). Lit empty days are raised so they stand out too.
         let color = match focus {
-            Some(g) if d <= s.today && group_of(s, d) != Some(g) => match s.tab {
+            Some(g) if d <= s.today && group != Some(g) => match s.tab {
                 Tab::Mood => color.colorWithAlphaComponent(color.alphaComponent() * 0.22),
                 // Dimmed, never below a recorded day's floor: still apart from the days with no entry.
                 Tab::Streak => ui::white((color.alphaComponent() * 0.25).max(0.08)),
@@ -566,7 +432,7 @@ fn draw_board(s: &State) {
             _ => color,
         };
         fill_round(cell, radius, &color);
-        match (s.tab, group_of(s, d)) {
+        match (s.tab, group) {
             (Tab::Mood, g) => punch(cell, mood_hole(g)),
             (Tab::Streak, Some(Group::Habits(done))) => punch(cell, streak_hole(done, s.habits.len())),
             _ => {}
@@ -576,10 +442,6 @@ fn draw_board(s: &State) {
         }
         if s.hover == Some(d) {
             stroke_round(outset(r, HOVER_OUT), RING_RADIUS + 2.0, 1.5, &ui::rgb(TEXT));
-        }
-        match d.succ_opt() {
-            Some(n) => d = n,
-            None => break,
         }
     }
 
@@ -599,20 +461,19 @@ fn draw_board(s: &State) {
             (Tab::Streak, Group::Habits(done)) => punch(mark, streak_hole(done, s.habits.len())),
             _ => {}
         }
-        let text = if on { format!("{label}  {}", days_label(count(s, g))) } else { label };
+        let text = if on { format!("{label}  {}", days_label(s.count(g))) } else { label };
         let f = if on { font(14.0, true) } else { small.clone() };
         let style = styled(&text, &f, &ui::rgb(TEXT), None);
         text_at(&style, r.origin.x + CELL + 6.0, mid);
     }
-    let shown: Vec<&Habit> = s.habits.iter().collect();
     let (body, strong) = (font(14.0, false), font(14.0, true));
-    if !shown.is_empty() {
+    if !s.habits.is_empty() {
         // "Current streaks", then each habit's name and its run in a quiet chip: 8 pt inside a pair, 24 pt between.
         let mid = STREAKS_MID;
         let head = styled("Current streaks", &strong, &ui::rgb(TEXT), None);
         text_at(&head, 0.0, mid);
         let mut x = head.size().width.ceil() + 24.0;
-        for h in &shown {
+        for h in &s.habits {
             let n = s.streaks.iter().find(|(k, _)| *k == h.key).map_or(0, |(_, n)| *n);
             let value = if n == 0 { styled("No streak", &body, &secondary, None) } else { styled(&format!("{n}-day streak"), &strong, &ui::rgb(TEXT), None) };
             let label = styled(&h.label, &body, &secondary, None);
@@ -641,23 +502,23 @@ fn note_height(note: &NSAttributedString) -> f64 {
     h.ceil().min(CARD_LINE * CARD_LINES)
 }
 
-/// One check per habit, wrapping inside the card: (line, x, done, label).
-fn card_habits(s: &State, day: &DaySummary) -> Vec<(bool, Retained<NSAttributedString>, Option<Retained<NSAttributedString>>)> {
+/// One line per habit: whether it was done, its name, and its run.
+fn card_habits(s: &Year, day: &DaySummary) -> Vec<(bool, Retained<NSAttributedString>, Option<Retained<NSAttributedString>>)> {
     let label_font = font(14.0, false);
     s.habits
         .iter()
         .map(|h| {
-            let done = habit_done(day, &h.key);
+            let done = done(day, &h.key);
             let label = styled(&h.label, &label_font, &ui::rgb(if done { TEXT } else { SECONDARY }), None);
             // A done habit shows its run on that day, right-aligned ("3-day streak").
-            let run = done.then(|| styled(&format!("{}-day streak", streak_at(s, &h.key, day.date)), &label_font, &ui::rgb(SECONDARY), None));
+            let run = done.then(|| styled(&format!("{}-day streak", s.streak_at(&h.key, day.date)), &label_font, &ui::rgb(SECONDARY), None));
             (done, label, run)
         })
         .collect()
 }
 
 /// The card for the pointed-at day: just the date and "No entry", or the date, rating, note and habits.
-fn card_height(s: &State, d: NaiveDate) -> f64 {
+fn card_height(s: &Year, d: NaiveDate) -> f64 {
     let Some(day) = s.days.get(&d) else { return 2.0 * CARD_Y + 20.0 };
     let mut h = CARD_Y + 20.0;
     if !day.note.trim().is_empty() {
@@ -670,7 +531,7 @@ fn card_height(s: &State, d: NaiveDate) -> f64 {
     h + CARD_Y
 }
 
-fn draw_card(s: &State) {
+fn draw_card(s: &Year) {
     let Some(d) = s.hover else { return };
     let inner = CARD_W - 2.0 * CARD_X;
     let mid = CARD_Y + 10.0;
@@ -717,20 +578,12 @@ fn draw_card(s: &State) {
 
 /// Read the year and the streaks from the journal file.
 fn load(year: i32) {
-    let path = crate::journal::file();
-    let habits = config::get().journal.habits;
-    let keys: Vec<String> = habits.iter().map(|h| h.key.clone()).collect();
-    let today = core::day(core::now());
-    let days = core::year(&path, year).into_iter().map(|d| (d.date, d)).collect();
-    let streaks = core::streaks(&path, &keys, today);
+    let (path, habits) = (crate::journal::file(), config::get().journal.habits);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        s.year = year;
-        s.habits = habits;
-        s.days = days;
-        s.streaks = streaks;
-        s.today = today;
+        s.load(&path, habits, year);
         s.hover = None;
+        s.legend = None;
     });
 }
 
@@ -750,19 +603,21 @@ fn hover(d: Option<NaiveDate>) {
 }
 
 fn set_tab(tab: Tab) {
-    STATE.with(|s| s.borrow_mut().tab = tab);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.tab = tab;
+        // The other tab has other groups: one left lit here would only dim every day.
+        s.legend = None;
+    });
     with_ui(|u| u.refresh());
 }
 
 fn step_year(by: i32) {
-    let (year, now) = with_state(|s| (s.year, s.today.year()));
-    let next = (year + by).min(now);
-    if next != year {
-        load(next);
+    if let Some(year) = with_state(|s| s.stepped(by)) {
+        load(year);
         with_ui(|u| u.refresh());
     }
 }
-
 
 impl Ui {
     /// The year with its arrows, the board and the card, from the current state.
@@ -839,7 +694,7 @@ fn panel_like(window: &NSWindow) {
     window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
 }
 
-fn plain_button(mtm: MainThreadMarker, parent: &NSView, tag: isize) -> Retained<NSButton> {
+fn plain_button(mtm: MainThreadMarker, parent: &NSView, tag: isize, action: Sel) -> Retained<NSButton> {
     let b = NSButton::new(mtm);
     b.setButtonType(NSButtonType::MomentaryChange);
     b.setBordered(false);
@@ -848,7 +703,7 @@ fn plain_button(mtm: MainThreadMarker, parent: &NSView, tag: isize) -> Retained<
     let t: &AnyObject = &t;
     unsafe {
         b.setTarget(Some(t));
-        b.setAction(Some(sel!(year:)));
+        b.setAction(Some(action));
     }
     parent.addSubview(&b);
     b
@@ -874,17 +729,12 @@ fn build(mtm: MainThreadMarker) -> Ui {
 
     let year_label = ui::label(mtm, 20.0, TEXT);
     v.addSubview(&year_label);
-    let prev = plain_button(mtm, v, -1);
+    let prev = plain_button(mtm, v, -1, sel!(year:));
     prev.setAccessibilityLabel(Some(&NSString::from_str("Previous year")));
-    let next = plain_button(mtm, v, 1);
+    let next = plain_button(mtm, v, 1, sel!(year:));
     next.setAccessibilityLabel(Some(&NSString::from_str("Next year")));
     let tab_button = |tag: isize| {
-        let b = plain_button(mtm, v, tag);
-        let t: &AnyObject = &target;
-        unsafe {
-            b.setTarget(Some(t));
-            b.setAction(Some(sel!(tab:)));
-        }
+        let b = plain_button(mtm, v, tag, sel!(tab:));
         b.setWantsLayer(true);
         if let Some(l) = b.layer() {
             l.setCornerRadius(9.0);
@@ -950,8 +800,8 @@ fn key_down(ev: &NSEvent) -> bool {
     let cmd = flags.contains(NSEventModifierFlags::Command);
     let key = ev.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
     match ev.keyCode() {
-        53 => close(),
-        _ if cmd && key == "w" => close(),
+        53 => close(true),
+        _ if cmd && key == "w" => close(true),
         123 if !cmd => step_year(-1),
         124 if !cmd => step_year(1),
         48 => set_tab(if with_state(|s| s.tab) == Tab::Mood { Tab::Streak } else { Tab::Mood }),
@@ -960,15 +810,23 @@ fn key_down(ev: &NSEvent) -> bool {
     true
 }
 
-fn close() {
+/// Close the window. After Esc or ⌘W (`back`) the focus goes back to the app the user came from; a click elsewhere has
+/// already moved it.
+fn close(back: bool) {
+    thread_local! { static CLOSING: Cell<bool> = const { Cell::new(false) }; }
+    // Ordered out, the window gives up the keyboard, which asks to close it a second time.
+    if CLOSING.with(|c| c.replace(true)) {
+        return;
+    }
     STATE.with(|s| s.borrow_mut().hover = None);
     with_ui(|u| {
         u.card.orderOut(None);
-        crate::motion::hide(&u.window, crate::motion::Kind::Bloom);
+        if back { ui::leave(&u.window) } else { crate::motion::hide(&u.window, crate::motion::Kind::Bloom) }
     });
+    CLOSING.with(|c| c.set(false));
 }
 
-fn visible() -> bool {
+pub fn visible() -> bool {
     with_ui(|u| crate::motion::shown(&u.window)).unwrap_or(false)
 }
 
@@ -982,13 +840,7 @@ pub fn show() {
     }
     with_ui(|u| {
         u.refresh();
-        let p = NSEvent::mouseLocation();
-        let screens = NSScreen::screens(mtm);
-        let screen = screens.iter().find(|s| {
-            let f = s.frame();
-            p.x >= f.origin.x && p.x <= f.origin.x + f.size.width && p.y >= f.origin.y && p.y <= f.origin.y + f.size.height
-        });
-        let vf = screen.or_else(|| NSScreen::mainScreen(mtm)).map(|s| s.visibleFrame()).unwrap_or(rect(0.0, 0.0, W, H));
+        let vf = ui::visible_frame_at(mtm, NSEvent::mouseLocation());
         let x = vf.origin.x + ((vf.size.width - W) / 2.0).max(0.0);
         let y = vf.origin.y + ((vf.size.height - H) / 2.0).max(0.0);
         u.window.setFrame_display(rect(x.round(), y.round(), W, H), true);
@@ -1017,7 +869,7 @@ pub fn show_test(args: &[String]) {
     }
     let item = args.iter().position(|a| a == "--legend").and_then(|i| args.get(i + 1)?.parse::<usize>().ok());
     if let Some(g) = item.and_then(|i| with_state(|s| legend_layout(s).get(i).map(|l| l.1))) {
-        STATE.with(|s| s.borrow_mut().legend_hover = Some(g));
+        STATE.with(|s| s.borrow_mut().legend = Some(g));
         with_ui(|u| u.board.setNeedsDisplay(true));
     }
 }

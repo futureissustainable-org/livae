@@ -10,9 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSButton, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSLineBreakMode, NSOpenPanel, NSPopUpButton, NSSlider, NSSwitch,
-    NSAccessibility, NSResponder, NSTextField, NSView, NSWindow, NSWindowTitleVisibility,
+    NSAccessibility, NSApplication, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSLineBreakMode, NSOpenPanel, NSPopUpButton, NSResponder, NSSlider, NSSwitch, NSTextField, NSView, NSWindow,
 };
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSWindowDelegate};
@@ -20,9 +19,9 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSObject, NS
 
 use crate::config;
 use crate::glass::Glass;
-use livae_core::evening;
+use livae_core::gaze;
 use livae_core::icons::Icon;
-use livae_core::settings::{DrillMode, EveningFlow};
+use livae_core::settings::{BreakMode, EveningFlow, Tonight};
 use livae_core::tokens;
 
 const W: f64 = 720.0;
@@ -47,7 +46,7 @@ const BUTTON_W: f64 = 104.0;
 const CONTROL_H: f64 = 32.0;
 const VALUE_W: f64 = 220.0;
 /// The panes: id, title, icon.
-const PANES: [(&str, &str, Icon); 7] = [
+const PANES: [(&str, &str, Icon); 8] = [
     ("general", "General", Icon::Settings),
     ("search", "Search", Icon::Search),
     ("clipboard", "Clipboard", Icon::Clipboard),
@@ -55,12 +54,15 @@ const PANES: [(&str, &str, Icon); 7] = [
     ("journal", "Journal", Icon::Book),
     ("sound", "Sound", Icon::Volume2),
     ("expansion", "Text Expansion", Icon::TextCursorInput),
+    ("sleep", "Sleep", Icon::Moon),
 ];
 const HISTORY: [usize; 4] = [100, 500, 1000, 5000];
 const RESULTS: [u32; 7] = [5, 6, 7, 8, 9, 10, 12];
 const BREAK_EVERY: [u32; 5] = [15, 20, 30, 45, 60];
 const BREAK_SECONDS: [u32; 4] = [20, 30, 60, 120];
 const JOURNAL_AT: [&str; 6] = ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"];
+const SLEEP_AFTER: [&str; 9] = ["21:00", "21:30", "22:00", "22:30", "23:00", "23:30", "00:00", "00:30", "01:00"];
+const SLEEP_EVERY: [u32; 7] = [5, 10, 15, 20, 30, 45, 60];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recording {
@@ -71,23 +73,40 @@ enum Recording {
 struct Ui {
     window: Retained<NSWindow>,
     glass: Glass,
+    glass_slider: Retained<NSSlider>,
     launcher: Retained<NSButton>,
     clipboard: Retained<NSButton>,
+    results: Retained<NSPopUpButton>,
+    recent: Retained<NSSwitch>,
     folders: Retained<NSTextField>,
     home_only: Retained<NSButton>,
+    paste: Retained<NSSwitch>,
+    keep: Retained<NSPopUpButton>,
     ignored: Retained<NSTextField>,
     ignore_reset: Retained<NSButton>,
     history_count: Retained<NSTextField>,
+    breaks_on: Retained<NSSwitch>,
     breaks_status: Retained<NSTextField>,
+    break_mode: Retained<NSPopUpButton>,
+    break_mode_help: Retained<NSTextField>,
+    break_every: Retained<NSPopUpButton>,
+    break_length: Retained<NSPopUpButton>,
+    weekends: Retained<NSSwitch>,
+    camera_access: Permission,
+    journal_on: Retained<NSSwitch>,
+    journal_at: Retained<NSPopUpButton>,
     journal_status: Retained<NSTextField>,
+    sleep_on: Retained<NSSwitch>,
+    sleep_status: Retained<NSTextField>,
+    sleep_after: Retained<NSPopUpButton>,
+    sleep_every: Retained<NSPopUpButton>,
     /// The habits' names under their row, and the menus that rename and remove one.
     habits_help: Retained<NSTextField>,
     rename: Retained<NSPopUpButton>,
     remove: Retained<NSPopUpButton>,
-    /// The evening's order, the drills it deals from, and how it picks one.
+    /// The evening's order, and tonight's game.
     evening: Retained<NSPopUpButton>,
-    pool: Retained<NSPopUpButton>,
-    pick: Retained<NSPopUpButton>,
+    game: Retained<NSPopUpButton>,
     private_allow: Retained<NSButton>,
     login: Retained<NSSwitch>,
     updates: Retained<NSSwitch>,
@@ -178,16 +197,11 @@ define_class!(
             finish_recording(None);
         }
 
-        /// Closing fades the window out, then hands the focus back to the app the user came from, so the next paste
-        /// lands there.
+        /// Closing fades the window out, then hands the focus back.
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
             finish_recording(None);
-            crate::motion::hide_then(sender, crate::motion::Kind::Bloom, || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    NSApplication::sharedApplication(mtm).hide(None);
-                }
-            });
+            crate::ui::leave(sender);
             false
         }
     }
@@ -213,11 +227,9 @@ define_class!(
 
         #[unsafe(method(pasteToggled:))]
         fn paste_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.paste = on);
-                refresh();
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.paste = on);
+            refresh();
         }
 
         #[unsafe(method(allowAccessibility:))]
@@ -227,71 +239,112 @@ define_class!(
 
         #[unsafe(method(resultsChanged:))]
         fn results_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, RESULTS.len() as isize - 1) as usize;
-                config::update(|s| s.results = RESULTS[i]);
-            }
+            let Some(picked) = choice(sender, &RESULTS) else { return };
+            config::update(|s| s.results = picked);
+            refresh();
         }
 
         #[unsafe(method(historyChanged:))]
         fn history_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, HISTORY.len() as isize - 1) as usize;
-                config::update(|s| s.history = HISTORY[i]);
-            }
+            let Some(picked) = choice(sender, &HISTORY) else { return };
+            config::update(|s| s.history = picked);
+            refresh();
         }
 
         #[unsafe(method(breaksToggled:))]
         fn breaks_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.breaks.enabled = on);
-                refresh();
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.breaks.enabled = on);
+            // The gaze model comes with the changed setting (see `app::settings_changed`).
+            if on
+                && config::get().breaks.mode == BreakMode::LookAway
+                && !crate::app::test_mode()
+                && crate::camera::access() == crate::camera::CameraAccess::NotDetermined
+            {
+                crate::camera::allow(refresh);
             }
+            refresh();
+        }
+
+        #[unsafe(method(breakModeChanged:))]
+        fn break_mode_changed(&self, sender: Option<&AnyObject>) {
+            let Some(mode) = choice(sender, &BreakMode::ALL) else { return };
+            config::update(|s| s.breaks.mode = mode);
+            if mode == BreakMode::LookAway && !crate::app::test_mode() {
+                gaze::ensure_models_async(config::support_dir(), || {
+                    dispatch2::DispatchQueue::main().exec_async(refresh);
+                });
+                if crate::camera::access() == crate::camera::CameraAccess::NotDetermined {
+                    crate::camera::allow(refresh);
+                }
+            }
+            refresh();
+        }
+
+        #[unsafe(method(allowCamera:))]
+        fn allow_camera(&self, _s: Option<&AnyObject>) {
+            crate::camera::allow(refresh);
         }
 
         #[unsafe(method(breakEveryChanged:))]
         fn break_every_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, BREAK_EVERY.len() as isize - 1) as usize;
-                config::update(|s| s.breaks.mini_every_min = BREAK_EVERY[i]);
-                refresh();
-            }
+            let Some(picked) = choice(sender, &BREAK_EVERY) else { return };
+            config::update(|s| s.breaks.mini_every_min = picked);
+            refresh();
         }
 
         #[unsafe(method(breakLengthChanged:))]
         fn break_length_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, BREAK_SECONDS.len() as isize - 1) as usize;
-                config::update(|s| s.breaks.mini_seconds = BREAK_SECONDS[i]);
-            }
+            let Some(picked) = choice(sender, &BREAK_SECONDS) else { return };
+            config::update(|s| s.breaks.mini_seconds = picked);
+            refresh();
         }
 
         #[unsafe(method(weekendsToggled:))]
         fn weekends_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.breaks.weekends_off = on);
-                refresh();
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.breaks.weekends_off = on);
+            refresh();
         }
 
         #[unsafe(method(journalToggled:))]
         fn journal_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.journal.enabled = on);
-                refresh();
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.journal.enabled = on);
+            refresh();
         }
 
         #[unsafe(method(journalAtChanged:))]
         fn journal_at_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, JOURNAL_AT.len() as isize - 1) as usize;
-                config::update(|s| s.journal.at = JOURNAL_AT[i].to_string());
-                refresh();
-            }
+            let Some(picked) = choice(sender, &JOURNAL_AT) else { return };
+            config::update(|s| s.journal.at = picked.to_string());
+            refresh();
+        }
+
+        #[unsafe(method(sleepToggled:))]
+        fn sleep_toggled(&self, sender: Option<&AnyObject>) {
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.sleep.enabled = on);
+            refresh();
+        }
+
+        #[unsafe(method(sleepAfterChanged:))]
+        fn sleep_after_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &SLEEP_AFTER) else { return };
+            config::update(|s| s.sleep.after = picked.to_string());
+            refresh();
+        }
+
+        #[unsafe(method(sleepEveryChanged:))]
+        fn sleep_every_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &SLEEP_EVERY) else { return };
+            config::update(|s| s.sleep.every_min = picked);
+            refresh();
+        }
+
+        #[unsafe(method(previewSleep:))]
+        fn preview_sleep(&self, _s: Option<&AnyObject>) {
+            crate::sleep::show();
         }
 
         #[unsafe(method(addHabit:))]
@@ -307,9 +360,10 @@ define_class!(
             let Some(i) = picked(sender) else { return };
             let Some(h) = config::get().journal.habits.get(i).cloned() else { return };
             let Some(name) = ask_habit(&format!("Rename \u{201c}{}\u{201d}", h.label), "Rename", &h.label, Some(i)) else { return };
+            let key = h.key;
             config::update(|s| {
-                if let Some(h) = s.journal.habits.get_mut(i) {
-                    h.label = name;
+                if let Some(target) = s.journal.habits.iter_mut().find(|x| x.key == key) {
+                    target.label = name;
                 }
             });
             refresh();
@@ -335,36 +389,15 @@ define_class!(
 
         #[unsafe(method(eveningChanged:))]
         fn evening_changed(&self, sender: Option<&AnyObject>) {
-            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
-                let i = p.indexOfSelectedItem().clamp(0, EveningFlow::ALL.len() as isize - 1) as usize;
-                config::update(|s| s.journal.evening = EveningFlow::ALL[i]);
-                refresh();
-            }
-        }
-
-        /// A tick in the pool's menu: the drill joins the pool or leaves it.
-        #[unsafe(method(poolPicked:))]
-        fn pool_picked(&self, sender: Option<&AnyObject>) {
-            let Some(i) = picked(sender) else { return };
-            if let Some(&place) = evening::DRILLS.get(i) {
-                config::update(|s| s.journal.drills.toggle(place));
-            }
+            let Some(picked) = choice(sender, &EveningFlow::ALL) else { return };
+            config::update(|s| s.journal.evening = picked);
             refresh();
         }
 
-        /// "Random from the pool", or always one drill.
-        #[unsafe(method(pickChanged:))]
-        fn pick_changed(&self, sender: Option<&AnyObject>) {
-            let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) else { return };
-            let i = p.indexOfSelectedItem();
-            let drill = usize::try_from(i - 1).ok().and_then(|i| evening::DRILLS.get(i));
-            config::update(|s| match drill {
-                Some(place) => {
-                    s.journal.drills.mode = DrillMode::Pick;
-                    s.journal.drills.pick = place.id().to_string();
-                }
-                None => s.journal.drills.mode = DrillMode::Random,
-            });
+        #[unsafe(method(gameChanged:))]
+        fn game_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &Tonight::ALL) else { return };
+            config::update(|s| s.journal.game = picked);
             refresh();
         }
 
@@ -435,10 +468,8 @@ define_class!(
 
         #[unsafe(method(recentToggled:))]
         fn recent_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.recent_apps = on);
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.recent_apps = on);
         }
 
         #[unsafe(method(allowFolders:))]
@@ -454,14 +485,12 @@ define_class!(
 
         #[unsafe(method(expansionToggled:))]
         fn expansion_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                if on && !crate::access::trusted() {
-                    crate::access::request();
-                }
-                config::update(|s| s.expansion = on);
-                refresh();
+            let Some(on) = switched(sender) else { return };
+            if on && !crate::access::trusted() {
+                crate::access::request();
             }
+            config::update(|s| s.expansion = on);
+            refresh();
         }
 
         /// Snippets, quicklinks and command shortcuts are edited in the file; a saved edit applies within seconds.
@@ -493,10 +522,8 @@ define_class!(
 
         #[unsafe(method(eqToggled:))]
         fn eq_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.sound.eq = on);
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.sound.eq = on);
         }
 
         #[unsafe(method(editEq:))]
@@ -508,9 +535,7 @@ define_class!(
         #[unsafe(method(allowAudio:))]
         fn allow_audio(&self, _s: Option<&AnyObject>) {
             let pane = if crate::sound::status() == crate::sound::Status::NeedsMicrophone { "Privacy_Microphone" } else { "Privacy_AudioCapture" };
-            if let Some(url) = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:com.apple.preference.security?{pane}"))) {
-                objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
-            }
+            crate::access::open_privacy(pane);
         }
 
         #[unsafe(method(openWelcome:))]
@@ -520,10 +545,8 @@ define_class!(
 
         #[unsafe(method(updatesToggled:))]
         fn updates_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let on = sw.state() == NSControlStateValueOn;
-                config::update(|s| s.updates = on);
-            }
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.updates = on);
         }
 
         /// Check Now, or Update once a new version is out.
@@ -538,15 +561,26 @@ define_class!(
 
         #[unsafe(method(loginToggled:))]
         fn login_toggled(&self, sender: Option<&AnyObject>) {
-            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
-                let _ = crate::access::set_open_at_login(sw.state() == NSControlStateValueOn);
-                refresh();
-            }
+            let Some(on) = switched(sender) else { return };
+            let _ = crate::access::set_open_at_login(on);
+            refresh();
         }
     }
 );
 
-/// The tag of the item picked in a pull-down (the habit or drill it stands for).
+/// A switch's new state.
+fn switched(sender: Option<&AnyObject>) -> Option<bool> {
+    sender.and_then(|s| s.downcast_ref::<NSSwitch>()).map(|sw| sw.state() == NSControlStateValueOn)
+}
+
+/// What was picked in the menu of `list`. None for an item after the list: the file's own value, which is set already
+/// (see `sync_popup_value`).
+fn choice<T: Copy>(sender: Option<&AnyObject>, list: &[T]) -> Option<T> {
+    let i = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())?.indexOfSelectedItem();
+    list.get(usize::try_from(i).ok()?).copied()
+}
+
+/// The tag of the item picked in a pull-down (the habit it stands for).
 fn picked(sender: Option<&AnyObject>) -> Option<usize> {
     let p = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())?;
     usize::try_from(p.selectedItem()?.tag()).ok()
@@ -602,7 +636,6 @@ fn text(mtm: MainThreadMarker, s: &str, size: f64, color: [u8; 3]) -> Retained<N
     t
 }
 
-/// Shortcut text from a key event: "Hyper+V", "Cmd+Shift+L", … None when the key is not supported yet.
 /// Whether macOS lets a feature work, on its own row under the feature's switch (which keeps the preference):
 /// "Allowed"; or the amber mark, "Not allowed" and Allow… (the pane's primary action); or a note while it does
 /// not apply yet.
@@ -654,6 +687,7 @@ impl Permission {
     }
 }
 
+/// Shortcut text from a key event: "Hyper+V", "Cmd+Shift+L", … None when the key is not supported yet.
 fn shortcut_from(event: &NSEvent) -> Option<String> {
     let f = event.modifierFlags();
     let (cmd, ctrl, opt, shift) = (
@@ -680,12 +714,14 @@ fn shortcut_from(event: &NSEvent) -> Option<String> {
 }
 
 fn start_recording(which: Recording) {
+    // One under way for the other shortcut ends first, so its button shows its shortcut again.
+    finish_recording(None);
     RECORDING.with(|r| r.set(Some(which)));
     crate::app::suspend_shortcuts();
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
             let b = if which == Recording::Launcher { &ui.launcher } else { &ui.clipboard };
-            crate::ui::set_title(&b, "Press new shortcut…", tokens::color::dark::TEXT);
+            crate::ui::set_title(b, "Press new shortcut…", tokens::color::dark::TEXT);
             b.setToolTip(Some(ns_string!("Esc cancels")));
         }
     });
@@ -707,7 +743,6 @@ fn finish_recording(shortcut: Option<String>) {
     refresh();
 }
 
-/// Bring every control in line with the saved settings and the system state.
 /// The equaliser's state or the devices changed: show it.
 pub fn sound_changed() {
     refresh();
@@ -773,19 +808,87 @@ fn fill_choices(menu: &NSPopUpButton, order: &[String], connected: &[String]) ->
     names
 }
 
+/// A break's length in its menu; a length from the file may be no whole minute.
+fn length_label(sec: u32) -> String {
+    if sec < 60 || !sec.is_multiple_of(60) { format!("{sec} s") } else { format!("{} min", sec / 60) }
+}
+
+/// Keep a popup in sync with `current`, appending a custom item when `settings.toml` holds a valid non-preset value.
+fn sync_popup_value(popup: &NSPopUpButton, presets: &[String], current: &str) {
+    let base = presets.len() as isize;
+    while popup.numberOfItems() > base {
+        popup.removeItemAtIndex(popup.numberOfItems() - 1);
+    }
+    if let Some(i) = presets.iter().position(|p| p == current) {
+        popup.selectItemAtIndex(i as isize);
+    } else {
+        popup.addItemWithTitle(&NSString::from_str(current));
+        popup.selectItemAtIndex(base);
+    }
+}
+
+pub fn visible() -> bool {
+    UI.with(|u| u.borrow().as_ref().is_some_and(|ui| ui.window.isVisible()))
+}
+
+/// Bring every control in line with the saved settings and the system state, while the window is open.
 pub fn refresh() {
+    if !visible() {
+        return;
+    }
+    refresh_now();
+}
+
+fn refresh_now() {
     let s = config::get();
     UI.with(|u| {
-        let Some(ui) = u.borrow().as_ref().map(|ui| {
-            (ui.launcher.clone(), ui.clipboard.clone(), ui.folders.clone(), ui.login.clone(), ui.private_allow.clone(), ui.home_only.clone(), ui.ignored.clone(), ui.breaks_status.clone(), ui.journal_status.clone(), ui.ignore_reset.clone(), ui.history_count.clone())
-        }) else {
-            return;
-        };
-        let (launcher, clipboard, folders, login, private_allow, home_only, ignored, breaks_status, journal_status, ignore_reset, history_count) = ui;
-        ignore_reset.setHidden(s.ignore_apps == config::Settings::default().ignore_apps);
+        let ui = u.borrow();
+        let Some(ui) = ui.as_ref() else { return };
+        ui.glass_slider.setDoubleValue(s.glass);
+        sync_popup_value(&ui.results, &RESULTS.map(|n| n.to_string()), &s.rows().to_string());
+        ui.recent.setState(if s.recent_apps { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.paste.setState(if s.paste { NSControlStateValueOn } else { NSControlStateValueOff });
+        sync_popup_value(&ui.keep, &HISTORY.map(|n| format!("{n} items")), &format!("{} items", s.history));
+        ui.breaks_on.setState(if s.breaks.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+        sync_popup_value(&ui.break_every, &BREAK_EVERY.map(|m| format!("{m} min")), &format!("{} min", s.breaks.mini_every_min.max(1)));
+        sync_popup_value(&ui.break_length, &BREAK_SECONDS.map(length_label), &length_label(s.breaks.mini_seconds.max(1)));
+        ui.weekends.setState(if s.breaks.weekends_off { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.journal_on.setState(if s.journal.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+        sync_popup_value(&ui.journal_at, &JOURNAL_AT.map(str::to_string), &s.journal.schedule().at.format("%H:%M").to_string());
+        ui.sleep_on.setState(if s.sleep.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.sleep_status.setStringValue(&NSString::from_str(&crate::sleep::status_line()));
+        sync_popup_value(&ui.sleep_after, &SLEEP_AFTER.map(str::to_string), &s.sleep.schedule().after.format("%H:%M").to_string());
+        sync_popup_value(&ui.sleep_every, &SLEEP_EVERY.map(|m| format!("{m} min")), &format!("{} min", s.sleep.every_min.max(1)));
+        ui.sleep_after.setEnabled(s.sleep.enabled);
+        ui.sleep_every.setEnabled(s.sleep.enabled);
+        ui.ignore_reset.setHidden(s.ignore_apps == config::Settings::default().ignore_apps);
         let (items, pinned) = crate::clipboard::counts();
-        history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
-        breaks_status.setStringValue(&NSString::from_str(&crate::breaks::status_line()));
+        ui.history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
+        ui.breaks_status.setStringValue(&NSString::from_str(&crate::breaks::status_line()));
+        let mode_idx = BreakMode::ALL.iter().position(|m| *m == s.breaks.mode).unwrap_or(0);
+        ui.break_mode.selectItemAtIndex(mode_idx as isize);
+        let look_away = s.breaks.mode == BreakMode::LookAway;
+        ui.break_every.setEnabled(!look_away);
+        ui.break_length.setEnabled(!look_away);
+        let help_line = if !look_away {
+            "Timed breaks with quotes on your schedule".to_string()
+        } else {
+            match gaze::download_status(&config::support_dir()) {
+                gaze::DownloadStatus::Ready => "20 s every 20 min, 3 s warning, no quotes. Camera only during breaks.".to_string(),
+                gaze::DownloadStatus::Downloading => "Downloading local gaze model (7 MB)...".to_string(),
+                gaze::DownloadStatus::Failed(why) => format!("Gaze model download failed: {why}"),
+                gaze::DownloadStatus::Missing => "20 s every 20 min, 3 s warning, no quotes (7 MB local model).".to_string(),
+            }
+        };
+        ui.break_mode_help.setStringValue(&NSString::from_str(&help_line));
+        ui.camera_access.set(if !look_away {
+            Access::Note("Used only in Look away mode")
+        } else {
+            match crate::camera::access() {
+                crate::camera::CameraAccess::Authorized => Access::Allowed,
+                crate::camera::CameraAccess::NotDetermined | crate::camera::CameraAccess::Denied => Access::Blocked,
+            }
+        });
         // The time has its own row below: here, only whether today's note is done.
         let journal_line = if !s.journal.enabled {
             "Off".to_string()
@@ -794,32 +897,16 @@ pub fn refresh() {
         } else {
             "One short note each evening".to_string()
         };
-        journal_status.setStringValue(&NSString::from_str(&journal_line));
-        if let Some(ui) = u.borrow().as_ref() {
-            let names: Vec<String> = s.journal.habits.iter().map(|h| h.label.clone()).collect();
-            ui.habits_help.setStringValue(&NSString::from_str(&if names.is_empty() { "None yet: the journal asks only for the day and a note".to_string() } else { names.join(", ") }));
-            fill_pulldown(&ui.rename, "Rename", &names, |_| false);
-            fill_pulldown(&ui.remove, "Remove", &names, |_| false);
-            let at = EveningFlow::ALL.iter().position(|f| *f == s.journal.evening).unwrap_or(1);
-            ui.evening.selectItemAtIndex(at as isize);
-            let drills: Vec<String> = evening::DRILLS.iter().map(|d| evening::title(*d).to_string()).collect();
-            let pool = s.journal.drills.places();
-            let title = match pool.as_slice() {
-                [] => "Daily Sharp only".to_string(),
-                [one] => evening::title(*one).to_string(),
-                many => format!("{} drills", many.len()),
-            };
-            fill_pulldown(&ui.pool, &title, &drills, |i| pool.contains(&evening::DRILLS[i]));
-            let picked = match s.journal.drills.mode {
-                DrillMode::Random => 0,
-                DrillMode::Pick => evening::DRILLS.iter().position(|d| d.id() == s.journal.drills.pick).map_or(1, |i| i + 1),
-            };
-            ui.pick.selectItemAtIndex(picked as isize);
-            // The journal alone deals no drill, and one picked drill needs no pool.
-            let deals = s.journal.evening != EveningFlow::JournalOnly;
-            ui.pool.setEnabled(deals && s.journal.drills.mode == DrillMode::Random);
-            ui.pick.setEnabled(deals);
-        }
+        ui.journal_status.setStringValue(&NSString::from_str(&journal_line));
+        let names: Vec<String> = s.journal.habits.iter().map(|h| h.label.clone()).collect();
+        ui.habits_help.setStringValue(&NSString::from_str(&if names.is_empty() { "None yet: the journal asks only for the day and a note".to_string() } else { names.join(", ") }));
+        fill_pulldown(&ui.rename, "Rename", &names, |_| false);
+        fill_pulldown(&ui.remove, "Remove", &names, |_| false);
+        let at = EveningFlow::ALL.iter().position(|f| *f == s.journal.evening).unwrap_or(1);
+        ui.evening.selectItemAtIndex(at as isize);
+        ui.game.selectItemAtIndex(Tonight::ALL.iter().position(|g| *g == s.journal.game).unwrap_or(0) as isize);
+        // The journal alone has no game after it.
+        ui.game.setEnabled(s.journal.evening != EveningFlow::JournalOnly);
         // App names for the ignored bundle ids; an id with no installed app shows as itself.
         let names: Vec<String> = s
             .ignore_apps
@@ -833,12 +920,15 @@ pub fn refresh() {
                     .unwrap_or_else(|| id.clone())
             })
             .collect();
-        ignored.setStringValue(&NSString::from_str(&if names.is_empty() { "Nothing".to_string() } else { names.join(", ") }));
-        home_only.setHidden(s.file_search == ["~"]);
+        ui.ignored.setStringValue(&NSString::from_str(&if names.is_empty() { "Nothing".to_string() } else { names.join(", ") }));
+        ui.home_only.setHidden(s.file_search == ["~"]);
         let open = crate::access::folders_allowed();
-        private_allow.setHidden(open);
-        crate::ui::set_title(&launcher, &crate::ui::shortcut_label(&s.launcher), tokens::color::dark::TEXT);
-        crate::ui::set_title(&clipboard, &crate::ui::shortcut_label(&s.clipboard), tokens::color::dark::TEXT);
+        ui.private_allow.setHidden(open);
+        // Not over "Press new shortcut…": this also runs every few seconds.
+        if RECORDING.with(|r| r.get()).is_none() {
+            crate::ui::set_title(&ui.launcher, &crate::ui::shortcut_label(&s.launcher), tokens::color::dark::TEXT);
+            crate::ui::set_title(&ui.clipboard, &crate::ui::shortcut_label(&s.clipboard), tokens::color::dark::TEXT);
+        }
         let trusted = crate::access::trusted();
         let status = if !s.paste {
             "Off: the item is copied, you press ⌘V"
@@ -847,68 +937,54 @@ pub fn refresh() {
         } else {
             "Accessibility is required: until it is allowed, items are only copied"
         };
-        if let Some(ui) = u.borrow().as_ref() {
-            ui.paste_status.setStringValue(&NSString::from_str(status));
-            ui.paste_access.set(if trusted { Access::Allowed } else { Access::Blocked });
-        }
+        ui.paste_status.setStringValue(&NSString::from_str(status));
+        ui.paste_access.set(if trusted { Access::Allowed } else { Access::Blocked });
         let names: Vec<String> = s.file_search.iter().map(|f| if f == "~" { "Home folder".to_string() } else { f.clone() }).collect();
         let private = if open { ", with Desktop, Documents and Downloads" } else { ". Desktop, Documents and Downloads need your OK" };
-        folders.setStringValue(&NSString::from_str(&format!("{}{private}", names.join(", "))));
-        login.setState(if crate::access::open_at_login() { NSControlStateValueOn } else { NSControlStateValueOff });
-        if let Some(ui) = u.borrow().as_ref() {
-            ui.updates.setState(if s.updates { NSControlStateValueOn } else { NSControlStateValueOff });
-            ui.update_status.setStringValue(&NSString::from_str(&livae_core::update::status_line()));
-            let offered = livae_core::update::available().is_some();
-            ui.update.setEnabled(!livae_core::update::installing());
-            let title = if offered { "Update" } else { "Check Now" };
-            if ui.update.title().to_string() != title {
-                crate::ui::set_title(&ui.update, title, tokens::color::dark::TEXT);
-            }
+        ui.folders.setStringValue(&NSString::from_str(&format!("{}{private}", names.join(", "))));
+        ui.login.setState(if crate::access::open_at_login() { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.updates.setState(if s.updates { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.update_status.setStringValue(&NSString::from_str(&livae_core::update::status_line()));
+        let offered = livae_core::update::available().is_some();
+        ui.update.setEnabled(!livae_core::update::installing());
+        let title = if offered { "Update" } else { "Check Now" };
+        if ui.update.title().to_string() != title {
+            crate::ui::set_title(&ui.update, title, tokens::color::dark::TEXT);
         }
-        if let Some(sw) = u.borrow().as_ref().map(|ui| ui.expansion.clone()) {
-            sw.setState(if s.expansion { NSControlStateValueOn } else { NSControlStateValueOff });
-            let first = s.snippets.first().map(|x| format!(", e.g. {}", x.trigger)).unwrap_or_default();
-            let line = if !s.expansion {
-                format!("Off: triggers like {} stay as typed", s.snippets.first().map(|x| x.trigger.as_str()).unwrap_or(":date"))
-            } else if crate::access::trusted() {
-                format!("On: {} snippets{first}", s.snippets.len())
-            } else {
-                "Accessibility is required: until it is allowed, triggers stay as typed".to_string()
-            };
-            if let Some(ui) = u.borrow().as_ref() {
-                ui.expansion_status.setStringValue(&NSString::from_str(&line));
-                ui.expansion_access.set(if crate::access::trusted() { Access::Allowed } else { Access::Blocked });
-            }
-        }
-        if let Some((outputs, inputs, eq)) = u.borrow().as_ref().map(|ui| (ui.outputs.clone(), ui.inputs.clone(), ui.eq.clone())) {
-            let devices = crate::sound::devices();
-            let names = |out: bool| devices.iter().filter(|d| if out { d.output } else { d.input }).map(|d| d.name.clone()).collect::<Vec<_>>();
-            let o = fill_choices(&outputs, &s.sound.outputs, &names(true));
-            // The output in use, by name, and the rule that picked it.
-            let now = crate::sound::default_device(true).and_then(|id| devices.iter().find(|d| d.id == id)).map(|d| d.name.clone());
-            let how = if s.sound.outputs.is_empty() { "macOS picks it" } else { "the first connected one in your list" };
-            let line = match now {
-                Some(n) => format!("Now {n}: {how}"),
-                None => format!("{}{}", how[..1].to_uppercase(), &how[1..]),
-            };
-            if let Some(ui) = u.borrow().as_ref() {
-                ui.outputs_help.setStringValue(&NSString::from_str(&line));
-            }
-            let i = fill_choices(&inputs, &s.sound.inputs, &names(false));
-            CHOICES.with(|c| *c.borrow_mut() = (o, i));
-            eq.setState(if s.sound.eq { NSControlStateValueOn } else { NSControlStateValueOff });
-            let status = crate::sound::status();
-            if let Some(ui) = u.borrow().as_ref() {
-                // The switch already says off: then the line says what it does.
-                let line = if status == crate::sound::Status::Off { "Plays every app through your curves".to_string() } else { status.text() };
-                ui.eq_status.setStringValue(&NSString::from_str(&line));
-                ui.eq_access.set(match status {
-                    crate::sound::Status::NeedsPermission | crate::sound::Status::NeedsMicrophone => Access::Blocked,
-                    crate::sound::Status::Running(_) | crate::sound::Status::Flat(_) => Access::Allowed,
-                    _ => Access::Note("macOS asks when the equaliser starts"),
-                });
-            }
-        }
+        ui.expansion.setState(if s.expansion { NSControlStateValueOn } else { NSControlStateValueOff });
+        let first = s.snippets.first().map(|x| format!(", e.g. {}", x.trigger)).unwrap_or_default();
+        let line = if !s.expansion {
+            format!("Off: triggers like {} stay as typed", s.snippets.first().map(|x| x.trigger.as_str()).unwrap_or(":date"))
+        } else if trusted {
+            format!("On: {} snippets{first}", s.snippets.len())
+        } else {
+            "Accessibility is required: until it is allowed, triggers stay as typed".to_string()
+        };
+        ui.expansion_status.setStringValue(&NSString::from_str(&line));
+        ui.expansion_access.set(if trusted { Access::Allowed } else { Access::Blocked });
+        let devices = crate::sound::devices();
+        let names = |out: bool| devices.iter().filter(|d| if out { d.output } else { d.input }).map(|d| d.name.clone()).collect::<Vec<_>>();
+        let o = fill_choices(&ui.outputs, &s.sound.outputs, &names(true));
+        // The output in use, by name, and the rule that picked it.
+        let now = crate::sound::default_device(true).and_then(|id| devices.iter().find(|d| d.id == id)).map(|d| d.name.clone());
+        let how = if s.sound.outputs.is_empty() { "macOS picks it" } else { "the first connected one in your list" };
+        let line = match now {
+            Some(n) => format!("Now {n}: {how}"),
+            None => format!("{}{}", how[..1].to_uppercase(), &how[1..]),
+        };
+        ui.outputs_help.setStringValue(&NSString::from_str(&line));
+        let i = fill_choices(&ui.inputs, &s.sound.inputs, &names(false));
+        CHOICES.with(|c| *c.borrow_mut() = (o, i));
+        ui.eq.setState(if s.sound.eq { NSControlStateValueOn } else { NSControlStateValueOff });
+        let status = crate::sound::status();
+        // The switch already says off: then the line says what it does.
+        let line = if status == crate::sound::Status::Off { "Plays every app through your curves".to_string() } else { status.text() };
+        ui.eq_status.setStringValue(&NSString::from_str(&line));
+        ui.eq_access.set(match status {
+            crate::sound::Status::NeedsPermission | crate::sound::Status::NeedsMicrophone => Access::Blocked,
+            crate::sound::Status::Running(_) | crate::sound::Status::Flat(_) => Access::Allowed,
+            _ => Access::Note("macOS asks when the equaliser starts"),
+        });
     });
 }
 
@@ -921,7 +997,7 @@ pub fn panes() -> Vec<&'static str> {
 pub fn show_pane(pane: &str) {
     if UI.with(|u| u.borrow().is_none()) {
         build(MainThreadMarker::new().unwrap());
-        refresh();
+        refresh_now();
     }
     let chosen = PANES.iter().position(|p| p.0 == pane).unwrap_or(0);
     PANE.with(|p| p.set(chosen));
@@ -961,7 +1037,7 @@ pub fn show() {
     if !exists {
         build(mtm);
     }
-    refresh();
+    refresh_now();
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
             ui.window.center();
@@ -973,6 +1049,7 @@ pub fn show() {
         #[allow(deprecated)]
         NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
+    crate::app::schedule_housekeeping();
 }
 
 /// Lays out one pane top-down: rows of a label, its controls on the right edge, and an optional help line under
@@ -1030,20 +1107,13 @@ fn build(mtm: MainThreadMarker) {
     let target: Retained<Target> = unsafe { msg_send![super(this), init] };
     let tgt = Some(&*target as &AnyObject);
     let window = crate::ui::titled_window(mtm, NSSize::new(W, H));
-    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Livae Settings"));
-    window.setTitlebarAppearsTransparent(true);
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    window.setMovableByWindowBackground(true);
     let glass = Glass::new(mtm, 0.0, s.glass.max(0.85));
     window.setContentView(Some(&glass.root));
     let root: &NSView = &glass.content;
 
     // The sidebar: one row per pane, its icon and name; the chosen one sits on the lit lane from the window's edge,
-    // its name white. Arrow keys and Cmd+1 to 7 move between panes too.
+    // its name white. Arrow keys and Cmd+1 to 8 move between panes too.
     let selection = crate::ui::lane(mtm);
     root.addSubview(&selection);
     let mut buttons = Vec::new();
@@ -1185,9 +1255,18 @@ fn build(mtm: MainThreadMarker) {
     let breaks_status = help();
     p.row("Break reminders", &[(&breaks_on, 40.0, 22.0)], Some(&breaks_status));
     p.group();
+    let break_mode = popup(
+        BreakMode::ALL.iter().map(|m| m.label().to_string()).collect(),
+        BreakMode::ALL.iter().position(|m| *m == s.breaks.mode).unwrap_or(0),
+        sel!(breakModeChanged:),
+    );
+    let break_mode_help = help();
+    p.row("Mode", &[(&break_mode, VALUE_W, CONTROL_H)], Some(&break_mode_help));
+    let cam_allow = button("Allow…", sel!(allowCamera:));
+    let camera_access = Permission::new(&mut p, "Camera", &cam_allow);
+    p.group();
     let every = popup(BREAK_EVERY.iter().map(|m| format!("{m} min")).collect(), BREAK_EVERY.iter().position(|&m| m == s.breaks.mini_every_min).unwrap_or(1), sel!(breakEveryChanged:));
     p.row("Every", &[(&every, VALUE_W, CONTROL_H)], None);
-    let length_label = |sec: u32| if sec < 60 { format!("{sec} s") } else { format!("{} min", sec / 60) };
     let length = popup(BREAK_SECONDS.iter().map(|&sec| length_label(sec)).collect(), BREAK_SECONDS.iter().position(|&x| x == s.breaks.mini_seconds).unwrap_or(0), sel!(breakLengthChanged:));
     p.row("Length", &[(&length, VALUE_W, CONTROL_H)], None);
     let weekends = switch(s.breaks.weekends_off, sel!(weekendsToggled:));
@@ -1210,15 +1289,11 @@ fn build(mtm: MainThreadMarker) {
     let habits_help = help();
     p.row("Habits", &[(&remove, BUTTON_W, CONTROL_H), (&rename, BUTTON_W, CONTROL_H), (&add_habit, BUTTON_W, CONTROL_H)], Some(&habits_help));
     p.group();
-    // One thing at a time: the journal, today's drill, or one after the other.
+    // One thing at a time: the journal, tonight's game, or one after the other.
     let evening_menu = popup(EveningFlow::ALL.iter().map(|f| f.label().to_string()).collect(), 1, sel!(eveningChanged:));
     p.row("Evening", &[(&evening_menu, VALUE_W, CONTROL_H)], None);
-    let pool = pulldown(sel!(poolPicked:));
-    p.row("Drill pool", &[(&pool, VALUE_W, CONTROL_H)], None);
-    let mut picks = vec!["Random from the pool".to_string()];
-    picks.extend(evening::DRILLS.iter().map(|d| evening::title(*d).to_string()));
-    let pick = popup(picks, 0, sel!(pickChanged:));
-    p.row("Today's drill", &[(&pick, VALUE_W, CONTROL_H)], None);
+    let game = popup(Tonight::ALL.iter().map(|g| g.label().to_string()).collect(), 0, sel!(gameChanged:));
+    p.row("Tonight's game", &[(&game, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
     // Sound: the devices kept in use, and the equaliser.
@@ -1259,6 +1334,34 @@ fn build(mtm: MainThreadMarker) {
     p.row("Settings file", &[(&edit, BUTTON_W, CONTROL_H)], Some(&edit_help));
     views.push(v);
 
+    // Sleep (Cmd+8, last so Cmd+1 to 7 stay where they were): the nudge on or off with what it will do next, then
+    // the bedtime and how often it comes back, then a look at the card. The same three groups as Breaks and Journal.
+    let v = pane_view();
+    let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
+    p.title("Sleep");
+    let sleep_on = switch(s.sleep.enabled, sel!(sleepToggled:));
+    let sleep_status = help();
+    p.row("Sleep nudge", &[(&sleep_on, 40.0, 22.0)], Some(&sleep_status));
+    p.group();
+    let sleep_after = popup(
+        SLEEP_AFTER.iter().map(|t| t.to_string()).collect(),
+        SLEEP_AFTER.iter().position(|&t| t == s.sleep.after).unwrap_or(4),
+        sel!(sleepAfterChanged:),
+    );
+    p.row("Bedtime", &[(&sleep_after, VALUE_W, CONTROL_H)], None);
+    let sleep_every = popup(
+        SLEEP_EVERY.iter().map(|m| format!("{m} min")).collect(),
+        SLEEP_EVERY.iter().position(|&m| m == s.sleep.every_min).unwrap_or(2),
+        sel!(sleepEveryChanged:),
+    );
+    p.row("Repeat every", &[(&sleep_every, VALUE_W, CONTROL_H)], None);
+    p.group();
+    let sleep_preview = button("Preview…", sel!(previewSleep:));
+    let sleep_help = help();
+    sleep_help.setStringValue(ns_string!("Returns until you sleep or turn it off for the night"));
+    p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
+    views.push(v);
+
     // Shortcut recording: the next key press in this window becomes the shortcut; Esc cancels.
     let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
@@ -1267,7 +1370,7 @@ fn build(mtm: MainThreadMarker) {
             return event.as_ptr();
         }
         if RECORDING.with(|r| r.get()).is_none() {
-            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 7 jump to one.
+            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 8 jump to one.
             let typing = ev.window(MainThreadMarker::new().unwrap()).and_then(|w| w.firstResponder()).is_some_and(|r| r.isKindOfClass(<objc2_app_kit::NSTextView as objc2::ClassType>::class()));
             let now = PANE.with(|p| p.get());
             let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);
@@ -1301,8 +1404,10 @@ fn build(mtm: MainThreadMarker) {
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
-            window, glass, launcher, clipboard, folders, home_only: reset, ignored, ignore_reset, history_count,
-            breaks_status, journal_status, habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            window, glass, glass_slider: slider, launcher, clipboard, results, recent, folders, home_only: reset, paste, keep, ignored, ignore_reset, history_count,
+            breaks_on, breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, weekends, camera_access,
+            journal_on, journal_at: at, journal_status, sleep_on, sleep_status, sleep_after, sleep_every,
+            habits_help, rename, remove, evening: evening_menu, game, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });

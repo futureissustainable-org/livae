@@ -146,23 +146,12 @@ fn next_boundary(text: &str, i: usize) -> usize {
 
 /// Back over spaces, then over the word before them.
 fn word_start(text: &str, i: usize) -> usize {
-    let chars: Vec<(usize, char)> = text[..i].char_indices().collect();
-    let mut k = chars.len();
-    while k > 0 && chars[k - 1].1.is_whitespace() {
-        k -= 1;
-    }
-    while k > 0 && !chars[k - 1].1.is_whitespace() {
-        k -= 1;
-    }
-    chars.get(k).map_or(i, |c| c.0).min(i)
+    text[..i].trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len()
 }
 
 /// Forward over spaces, then over the next word.
 fn word_end(text: &str, i: usize) -> usize {
-    let mut it = text[i..].char_indices().peekable();
-    while it.next_if(|c| c.1.is_whitespace()).is_some() {}
-    while it.next_if(|c| !c.1.is_whitespace()).is_some() {}
-    it.peek().map_or(text.len(), |c| i + c.0)
+    text.len() - text[i..].trim_start().trim_start_matches(|c: char| !c.is_whitespace()).len()
 }
 
 #[cfg(test)]
@@ -190,6 +179,13 @@ mod tests {
         f.set("x👍🏽");
         f.backspace(false);
         assert_eq!(f.text(), "x");
+        // Words end at any space, and the spaces beside the caret go with the word.
+        f.set("né \u{a0}👍  ");
+        f.left(false, true);
+        assert_eq!(f.caret(), "né \u{a0}".len());
+        f.left(false, true);
+        f.right(false, true);
+        assert_eq!(f.caret(), "né".len());
         f.set("ab cd");
         f.home(false);
         f.delete(true);

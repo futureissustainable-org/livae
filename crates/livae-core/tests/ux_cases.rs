@@ -20,6 +20,10 @@ fn entry(note: &str) -> Entry {
     e
 }
 
+fn save(path: &std::path::Path, entry: &Entry, snoozes: u32, now: chrono::NaiveDateTime) -> std::io::Result<()> {
+    journal::save(path, entry, snoozes, journal::day(now), now)
+}
+
 // ---- bad: failed on the baseline ----
 
 /// A history file Livae cannot read (a damaged byte) must be kept aside, never left to be overwritten by the next copy.
@@ -44,16 +48,16 @@ fn bad_note_with_a_heading_line_survives_an_edit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Journal.md");
     let (d1, d2) = (day(2026, 11, 10), day(2026, 11, 11));
-    journal::save(&path, &entry(NOTE), 0, at(d1, 20, 5)).unwrap();
+    save(&path, &entry(NOTE), 0, at(d1, 20, 5)).unwrap();
     let note = format!("{NOTE}\n## Tomorrow\nCall the architect before noon.");
-    journal::save(&path, &entry(&note), 0, at(d2, 20, 5)).unwrap();
+    save(&path, &entry(&note), 0, at(d2, 20, 5)).unwrap();
     let read = journal::parse(&path, d2).unwrap().unwrap();
     assert_eq!(read.note, note);
     assert_eq!(read.habit("Exercise"), Some(true));
     // Edit the day: the body is swapped, nothing of the old body stays behind.
     let mut edited = read.clone();
     edited.day = Some(4);
-    journal::save(&path, &edited, 0, at(d2, 21, 0)).unwrap();
+    save(&path, &edited, 0, at(d2, 21, 0)).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.matches("Call the architect").count(), 1, "{text}");
     assert_eq!(text.matches("Exercise: Yes").count(), 2, "{text}");
@@ -142,8 +146,8 @@ fn control_division_by_zero_gives_no_answer() {
 fn guard_journal_file_format_stays() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Journal.md");
-    journal::save(&path, &entry(NOTE), 2, at(day(2026, 11, 10), 20, 5)).unwrap();
-    journal::save(&path, &entry(NOTE), 0, at(day(2026, 11, 11), 20, 7)).unwrap();
+    save(&path, &entry(NOTE), 2, at(day(2026, 11, 10), 20, 5)).unwrap();
+    save(&path, &entry(NOTE), 0, at(day(2026, 11, 11), 20, 7)).unwrap();
     let want = format!("# Journal\n\n## 2026-11-11 - 20:07\nDay: 🟢 Great\n{NOTE}\nExercise: Yes\n\n## 2026-11-10 - 20:05   (snoozed 2×)\nDay: 🟢 Great\n{NOTE}\nExercise: Yes\n");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
 }
@@ -154,7 +158,7 @@ fn control_note_lines_that_are_not_headings_stay_as_typed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Journal.md");
     let note = format!("{NOTE}\n##notes without a space\n# one hash\n#tag and \\ a backslash");
-    journal::save(&path, &entry(&note), 0, at(day(2026, 11, 11), 20, 7)).unwrap();
+    save(&path, &entry(&note), 0, at(day(2026, 11, 11), 20, 7)).unwrap();
     assert!(std::fs::read_to_string(&path).unwrap().contains(&note));
     assert_eq!(journal::parse(&path, day(2026, 11, 11)).unwrap().unwrap().note, note);
 }
@@ -198,7 +202,7 @@ fn holdout_crlf_journal_edit_keeps_one_entry() {
     std::fs::write(&path, lf.replace('\n', "\r\n")).unwrap();
     let mut e = journal::parse(&path, day(2026, 11, 11)).unwrap().unwrap();
     e.day = Some(4);
-    journal::save(&path, &e, 0, at(day(2026, 11, 11), 22, 0)).unwrap();
+    save(&path, &e, 0, at(day(2026, 11, 11), 22, 0)).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# Daily Learnings"), "{text}");
     assert_eq!(text.matches("## 2026-11-11").count(), 1, "{text}");

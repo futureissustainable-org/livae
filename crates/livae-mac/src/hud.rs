@@ -3,10 +3,8 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSPanel, NSStatusWindowLevel,
-    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSPanel, NSTextAlignment, NSTextField, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -27,23 +25,8 @@ thread_local! {
 }
 
 fn build(mtm: MainThreadMarker) -> Hud {
-    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, H));
-    let panel = {
-        NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
-            rect,
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    let panel = ui::capsule_panel(mtm, NSSize::new(200.0, H), NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
     panel.setHasShadow(false);
-    panel.setIgnoresMouseEvents(true);
-    panel.setLevel(NSStatusWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
-    unsafe { panel.setReleasedWhenClosed(false) };
     panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     let glass = Glass::new(mtm, H / 2.0, 1.0);
     let label = ui::label(mtm, 14.0, TEXT);
@@ -70,10 +53,9 @@ pub fn show(text: &str, at: NSPoint) {
         hud.panel.orderFrontRegardless();
         ui::test_backdrop(&hud.panel);
         if !was {
-            crate::motion::show(&hud.panel, crate::motion::Kind::Bloom);
+            // A confirmation never takes a click from the app below.
+            crate::motion::show_passthrough(&hud.panel, crate::motion::Kind::Bloom);
         }
-        // A confirmation never takes a click from the app below.
-        hud.panel.setIgnoresMouseEvents(true);
         hud.shown += 1;
         hud.shown
     });

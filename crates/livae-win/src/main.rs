@@ -8,6 +8,8 @@ mod app;
 #[cfg(windows)]
 mod breaks;
 #[cfg(windows)]
+mod camera;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod config;
@@ -24,15 +26,23 @@ mod hotkeys;
 #[cfg(windows)]
 mod journal;
 #[cfg(windows)]
+mod keys;
+#[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
 mod liquid;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
+mod note;
+#[cfg(windows)]
+mod pane;
+#[cfg(windows)]
 mod pill;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod sleep;
 #[cfg(windows)]
 mod sound;
 #[cfg(windows)]

@@ -1,6 +1,7 @@
 //! The clipboard history model shared by both systems: what a copied item is, the order it is kept in, and how
 //! the list is saved (`clipboard.json`, images as PNG files in `clips/`). The format is the Mac's, field for field.
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -105,11 +106,13 @@ impl History {
         format!("{}.png", self.next_id)
     }
 
-    /// A new copy goes to the top. The same thing copied again moves up, keeping its id, pin and image file.
+    /// A new copy goes to the top. The same thing copied again moves up, keeping its id, pin and image file. The same
+    /// words are one item whether they read as code (from a terminal) or as text (from a page).
     /// Returns an image file that is no longer needed (the new copy's own, when the old one is kept).
     pub fn add(&mut self, mut clip: Clip) -> Option<String> {
         let mut unused = None;
-        if let Some(i) = self.clips.iter().position(|c| c.hash == clip.hash && c.kind == clip.kind) {
+        let kind = |c: &Clip| if c.kind == Kind::Code { Kind::Text } else { c.kind };
+        if let Some(i) = self.clips.iter().position(|c| c.hash == clip.hash && kind(c) == kind(&clip)) {
             let old = self.clips.remove(i);
             clip.pinned = old.pinned;
             clip.id = old.id;
@@ -180,17 +183,20 @@ impl History {
             v.sort_by_key(|&i| !self.clips[i].pinned);
             return v;
         }
-        let keys: Vec<String> = self.clips.iter().map(search_key).collect();
+        let keys: Vec<Cow<'_, str>> = self.clips.iter().map(search_key).collect();
         self.search.borrow_mut().rank(q, &keys, |_| 0)
     }
 }
 
 /// What the search looks at: the text, a file's name, or "image" and the app for pictures.
-fn search_key(c: &Clip) -> String {
+fn search_key(c: &Clip) -> Cow<'_, str> {
     match c.kind {
-        Kind::Image => format!("image {}", c.app),
-        Kind::File => c.text.lines().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p)).collect::<Vec<_>>().join(" "),
-        _ => c.text.chars().take(500).collect(),
+        Kind::Image => Cow::Owned(format!("image {}", c.app)),
+        Kind::File => Cow::Owned(c.text.lines().map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p)).collect::<Vec<_>>().join(" ")),
+        _ => match c.text.char_indices().nth(500) {
+            Some((end, _)) => Cow::Borrowed(&c.text[..end]),
+            None => Cow::Borrowed(&c.text),
+        },
     }
 }
 
@@ -208,7 +214,13 @@ pub fn load(path: &Path) -> Vec<Clip> {
         }
     };
     // A byte-order mark (a file written by Windows PowerShell) is not part of the JSON.
-    match serde_json::from_str::<Vec<serde_json::Value>>(text.trim_start_matches('\u{feff}')) {
+    let trimmed = text.trim_start_matches('\u{feff}');
+    // Fast path: deserialize directly into `Vec<Clip>` without building an intermediate JSON DOM.
+    if let Ok(clips) = serde_json::from_str::<Vec<Clip>>(trimmed) {
+        return clips;
+    }
+    // Fallback: tolerate individual items written by a newer build (e.g. an unknown `Kind`).
+    match serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
         Ok(items) => items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
         Err(_) => {
             let _ = aside();
@@ -244,6 +256,18 @@ mod tests {
         assert_eq!(h.add(img("3.png")), None);
         assert_eq!(h.add(img("4.png")).as_deref(), Some("4.png"));
         assert_eq!(h.clips[0].image.as_deref(), Some("3.png"));
+    }
+
+    #[test]
+    fn the_same_words_as_code_and_as_text_are_one_item() {
+        let from = |app: &str, time| Clip { kind: classify("a = b", app), app: app.into(), ..text("a = b", time) };
+        let mut h = History::default();
+        h.add(from("Ghostty", 1));
+        h.add(from("Safari", 2));
+        assert_eq!(h.clips.iter().map(|c| (c.kind, c.time)).collect::<Vec<_>>(), [(Kind::Text, 2)]);
+        // A file and its path as text stay two items.
+        h.add(Clip { kind: Kind::File, ..text("a = b", 3) });
+        assert_eq!(h.clips.len(), 2);
     }
 
     #[test]

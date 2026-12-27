@@ -84,11 +84,11 @@ pub fn apply(s: &Settings) {
     retry();
 }
 
-/// Try the shortcuts still held by another app. True when one is still taken.
-pub fn retry() -> bool {
+/// Try the shortcuts still held by another app (`taken` says whether one still is).
+pub fn retry() {
     HOTKEYS.with(|h| {
         let mut slot = h.borrow_mut();
-        let Some(h) = slot.as_mut() else { return false };
+        let Some(h) = slot.as_mut() else { return };
         let mut still = Vec::new();
         for (hk, target) in h.pending.drain(..) {
             if !h.active.iter().any(|(active, _)| active.id() == hk.id()) && h.manager.register(hk).is_ok() {
@@ -98,8 +98,7 @@ pub fn retry() -> bool {
             }
         }
         h.pending = still;
-        !h.pending.is_empty()
-    })
+    });
 }
 
 pub fn taken() -> bool {

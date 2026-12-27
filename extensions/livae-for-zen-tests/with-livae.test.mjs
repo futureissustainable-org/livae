@@ -9,14 +9,14 @@ test('with Livae: its sites, waits and pass length win', async () => {
     quotes: [{ text: 'Life is priceless.', author: 'Introspection' }]
   }
   const { fake, ask } = await load(reply)
-  assert.deepEqual(fake.rulesNow().map(r => r.condition.requestDomains), [['news.example']])
+  assert.deepEqual(fake.rulesNow().map(r => r.condition.requestDomains), [['news.example', 'news.example.']])
   const info = await ask({ type: 'gate:info', url: 'https://news.example/a' })
   assert.equal(info.seconds, 7)
   assert.equal(await ask({ type: 'gate:info', url: 'https://www.reddit.com/' }), null)
   const quotes = await ask({ type: 'gate:quotes' })
   assert.equal(quotes[0].author, 'Introspection')
   await ask({ type: 'gate:pass', siteId: 'news' })
-  assert.equal(fake.rulesNow().length, 0, 'a pass lifts the rule')
+  assert.deepEqual(fake.passesNow(), ['news.example'], 'a pass lies over the gate')
   const again = await ask({ type: 'gate:status' })
   assert.equal(again[0].seconds, 9, 'each pass adds the step')
 })

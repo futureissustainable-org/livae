@@ -1,10 +1,10 @@
-// Livae for Zen — the only file you need to edit to tune behaviour.
+// Livae for Zen: the only file you need to edit to tune behaviour.
 
 // Each entry is one gate. `domains` covers the domain and all its subdomains
 // (www.reddit.com, old.reddit.com, m.youtube.com all match).
 //
 // `seconds` is the first wait of the day. `step` is what each pass adds to it
-// for the rest of the day — 0 means the wait never grows. Resets at local
+// for the rest of the day; 0 means the wait never grows. Resets at local
 // midnight, and there is no ceiling where step > 0. An optional `pass_minutes`
 // gives that site its own pass length instead of PASS_MINUTES.
 export const SITES = [
@@ -36,12 +36,15 @@ export function canonicalDomain (text) {
 // The domains of a site or a block in canonical form, without the unusable ones.
 export const canonicalDomains = domains => [...new Set(domains.map(canonicalDomain).filter(Boolean))]
 
+// "reddit.com." is reddit.com to the network, but another name to the browser's rules.
+export const withDot = domains => domains.flatMap(d => [d, d + '.'])
+
 export function siteForUrl (url, sites = SITES) {
   let host
   try {
     const parsed = new URL(url)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    host = parsed.hostname.toLowerCase()
+    host = parsed.hostname.replace(/\.$/, '')
   } catch {
     return null
   }

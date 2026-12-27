@@ -19,21 +19,6 @@ pub struct UnitDef {
     pub offset: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConversionResult {
-    pub source_value: f64,
-    pub source_unit: &'static UnitDef,
-    pub target_value: f64,
-    pub target_unit: &'static UnitDef,
-}
-
-#[derive(Debug, Clone)]
-struct ParsedQuery {
-    value: f64,
-    source_unit: &'static UnitDef,
-    target_unit: Option<&'static UnitDef>,
-}
-
 const UNITS: &[UnitDef] = &[
     // Length (base: meter)
     UnitDef {
@@ -234,145 +219,49 @@ const UNITS: &[UnitDef] = &[
     },
 ];
 
-pub fn convert_query(query: &str) -> Option<Vec<ConversionResult>> {
-    let parsed = parse_query(query)?;
-    let base_value = to_base(parsed.value, parsed.source_unit);
+/// The query's value in the unit it names, or in every other unit of its kind.
+pub fn convert_query(query: &str) -> Option<Vec<(f64, &'static UnitDef)>> {
+    let (value, source, target) = parse_query(query)?;
+    let base = to_base(value, source);
+    let wanted = |u: &&UnitDef| u.name != source.name && target.map_or(u.category == source.category, |t| u.name == t.name);
+    let results: Vec<_> = UNITS.iter().filter(wanted).map(|u| (from_base(base, u), u)).collect();
+    (!results.is_empty()).then_some(results)
+}
 
-    let mut results = Vec::new();
-    let targets: Vec<&UnitDef> = match parsed.target_unit {
-        Some(target) => vec![target],
-        None => UNITS
-            .iter()
-            .filter(|unit| unit.category == parsed.source_unit.category)
-            .collect(),
+/// The value, its unit, and the unit asked for, if one is.
+fn parse_query(query: &str) -> Option<(f64, &'static UnitDef, Option<&'static UnitDef>)> {
+    let (number, rest) = parse_number_prefix(query)?;
+    // "1,5 km" is one and a half. A comma before three digits can be a thousand ("1,000 km") or a decimal ("1,609 km"):
+    // no answer is better than one wrong by a thousand.
+    if number.split_once(',').is_some_and(|(whole, part)| part.len() == 3 && whole.trim_start_matches(['+', '-']) != "0") {
+        return None;
+    }
+    let value = number.replace(',', ".").parse().ok()?;
+    let rest = rest.to_lowercase();
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let (source, target) = match words[..] {
+        [source] => (source, None),
+        [source, target] | [source, "to" | "in", target] => (source, Some(target)),
+        _ => return None,
     };
-
-    for target_unit in targets {
-        if target_unit.name == parsed.source_unit.name {
-            continue;
-        }
-        let target_value = from_base(base_value, target_unit);
-        results.push(ConversionResult {
-            source_value: parsed.value,
-            source_unit: parsed.source_unit,
-            target_value,
-            target_unit,
-        });
-    }
-
-    if results.is_empty() {
-        None
-    } else {
-        Some(results)
-    }
+    let source = find_unit(source)?;
+    let target = match target {
+        Some(t) => Some(find_unit(t).filter(|t| t.category == source.category)?),
+        None => None,
+    };
+    Some((value, source, target))
 }
 
-pub fn format_number(value: f64) -> String {
-    let value = if value.abs() < 1e-9 { 0.0 } else { value };
-    let mut s = format!("{value:.6}");
-    if let Some(dot_pos) = s.find('.') {
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') && dot_pos == s.len() - 1 {
-            s.pop();
-        }
-    }
-    s
-}
-
-fn parse_query(query: &str) -> Option<ParsedQuery> {
-    let (value_str, rest) = parse_number_prefix(query)?;
-    let value: f64 = value_str.parse().ok()?;
-    let rest = rest.trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let rest_lc = rest.to_lowercase();
-    let tokens: Vec<&str> = rest_lc.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    let source_unit = find_unit(tokens[0])?;
-    match tokens.len() {
-        1 => Some(ParsedQuery {
-            value,
-            source_unit,
-            target_unit: None,
-        }),
-        2 => {
-            let target_unit = find_unit(tokens[1])?;
-            if target_unit.category != source_unit.category {
-                return None;
-            }
-            Some(ParsedQuery {
-                value,
-                source_unit,
-                target_unit: Some(target_unit),
-            })
-        }
-        3 if tokens[1] == "to" || tokens[1] == "in" => {
-            let target_unit = find_unit(tokens[2])?;
-            if target_unit.category != source_unit.category {
-                return None;
-            }
-            Some(ParsedQuery {
-                value,
-                source_unit,
-                target_unit: Some(target_unit),
-            })
-        }
-        _ => None,
-    }
-}
-
+/// A number, signed or not, and what follows it.
 fn parse_number_prefix(s: &str) -> Option<(&str, &str)> {
     let s = s.trim_start();
-    if s.is_empty() {
-        return None;
-    }
-
-    let mut chars = s.char_indices().peekable();
-    if let Some((_, c)) = chars.peek()
-        && (*c == '+' || *c == '-')
-    {
-        chars.next();
-    }
-
-    let mut end = 0;
-    let mut has_digit = false;
-    while let Some((idx, c)) = chars.peek().cloned() {
-        if c.is_ascii_digit() {
-            has_digit = true;
-            end = idx + c.len_utf8();
-            chars.next();
-        } else if c == '.' {
-            end = idx + c.len_utf8();
-            chars.next();
-        } else {
-            break;
-        }
-    }
-
-    if !has_digit || end == 0 {
-        return None;
-    }
-
-    let (num, rest) = s.split_at(end);
-    Some((num, rest))
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s).trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+    let (number, rest) = s.split_at(s.len() - rest.len());
+    number.contains(|c: char| c.is_ascii_digit()).then_some((number, rest))
 }
 
 fn find_unit(token: &str) -> Option<&'static UnitDef> {
-    let token = token.trim();
-    if token.is_empty() {
-        return None;
-    }
-
-    UNITS
-        .iter()
-        .find(|unit| unit.name == token || unit.aliases.contains(&token))
+    UNITS.iter().find(|unit| unit.aliases.contains(&token))
 }
 
 fn to_base(value: f64, unit: &UnitDef) -> f64 {
@@ -392,13 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn format_number_trims_trailing_zeroes() {
-        assert_eq!(format_number(12.340000), "12.34");
-        assert_eq!(format_number(7.0), "7");
-        assert_eq!(format_number(0.0000000001), "0");
-    }
-
-    #[test]
     fn parse_number_prefix_supports_signs_and_decimals() {
         assert_eq!(parse_number_prefix("  -12.5 kg"), Some(("-12.5", " kg")));
         assert_eq!(parse_number_prefix("+0.75m"), Some(("+0.75", "m")));
@@ -409,21 +291,25 @@ mod tests {
     fn convert_query_returns_specific_target_conversion() {
         let results = convert_query("100 c to f").unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].source_unit.name, "c");
-        assert_eq!(results[0].target_unit.name, "f");
-        approx_eq(results[0].target_value, 212.0);
+        assert_eq!(results[0].1.name, "f");
+        approx_eq(results[0].0, 212.0);
+        assert_eq!(convert_query("100 c f"), convert_query("100 C in F"));
     }
 
     #[test]
     fn convert_query_returns_all_units_for_category_without_target() {
         let results = convert_query("1 m").unwrap();
-        assert!(
-            results
-                .iter()
-                .all(|result| result.source_unit.category == UnitCategory::Length)
-        );
-        assert!(results.iter().any(|result| result.target_unit.name == "km"));
-        assert!(results.iter().any(|result| result.target_unit.name == "ft"));
+        assert!(results.iter().all(|(_, unit)| unit.category == UnitCategory::Length && unit.name != "m"));
+        assert!(["km", "ft"].iter().all(|name| results.iter().any(|(_, unit)| unit.name == *name)));
+    }
+
+    #[test]
+    fn a_comma_is_a_decimal_unless_it_may_be_a_thousand() {
+        approx_eq(convert_query("1,5 km to m").unwrap()[0].0, 1500.0);
+        approx_eq(convert_query("-0,125 km to m").unwrap()[0].0, -125.0);
+        for q in ["1,000 km to m", "1,234.5 km to m", "1,234,567 km to m"] {
+            assert_eq!(convert_query(q), None, "{q}");
+        }
     }
 
     #[test]

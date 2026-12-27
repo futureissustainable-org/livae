@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use livae_core::games::view::{Align, Weight};
 use livae_core::journal::{minutes_seconds, pill_step, test_countdown, PillEnd, PillStep, DAY_COLORS};
 use livae_core::needs;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Foundation::{LRESULT, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::glass::{self, Rgba, Surface, TEXT};
@@ -73,10 +72,19 @@ fn draw(p: &mut Pill) {
         let y = (H - DOT) / 2.0;
         c.round(11.0 - 3.0, y - 3.0, DOT + 6.0, DOT + 6.0, (DOT + 6.0) / 2.0, Rgba(dot.0, dot.1, dot.2, 0.22));
         c.round(11.0, y, DOT, DOT, DOT / 2.0, dot);
-        if let Some(l) = crate::games::text_layout(&text, W - 25.0 - 11.0, H, 13.0, Weight::Medium, Align::Left, false, 0.0, true, false) {
+        if let Some(l) = crate::games::text_layout(&text, W - 25.0 - 11.0, H, 13.0, Weight::Medium, Align::Left, true, 0.0) {
             c.layout(&l, 25.0, 0.0, ink);
         }
     });
+}
+
+fn showing() -> bool {
+    PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false)
+}
+
+/// True when a snooze countdown or capsule needs 1 s ticks from `T_BREAKS`.
+pub fn active() -> bool {
+    left().is_some() || showing()
 }
 
 /// Every second, from the app: show, count on, or go away.
@@ -85,7 +93,7 @@ pub fn tick() {
     let left = left();
     // Asked only while something counts down.
     let quiet = left.is_some() && (breaks::quiet() || breaks::on_screen());
-    let was = PILL.with(|cell| cell.try_borrow().ok().and_then(|p| p.as_ref().map(|p| p.surface.showing()))).unwrap_or(false);
+    let was = showing();
     if left.is_none() {
         // A test's countdown is over once it has run out, shown or not: the journal's own snooze counts again.
         TEST.with(|t| t.borrow_mut().take());
@@ -145,7 +153,7 @@ fn hide() {
 }
 
 /// The capsule's window: painting, and the one click.
-pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+pub fn message(msg: u32) -> Option<LRESULT> {
     match msg {
         WM_PAINT => {
             PILL.with(|cell| {
@@ -153,9 +161,6 @@ pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option
                     draw(p);
                 }
             });
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
-            }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
@@ -173,6 +178,7 @@ pub fn message(hwnd: HWND, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option
 pub fn show_test(seconds: Option<u64>) {
     TEST.with(|t| *t.borrow_mut() = Some(Instant::now() + Duration::from_secs(seconds.unwrap_or(900))));
     tick();
+    app::reschedule_breaks();
 }
 
 /// `--dump`: what the capsule shows and where.

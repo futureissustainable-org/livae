@@ -31,7 +31,7 @@ export const pathBlocked = (block, path) => !block.paths?.length ||
   block.paths.some(p => path === p || path.startsWith(p.replace(/\/$/, '') + '/'))
 
 export function hostMatches (block, host) {
-  host = host.toLowerCase()
+  host = host.toLowerCase().replace(/\.$/, '')
   return block.domains.some(d => host === d || host.endsWith('.' + d))
 }
 

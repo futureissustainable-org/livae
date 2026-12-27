@@ -59,6 +59,8 @@ fn hotkey(text: &str) -> Option<HotKey> {
     Some(HotKey::new(Some(mods), code))
 }
 
+type MarkState = (bool, Option<[u8; 3]>, bool, String, u64, u64);
+
 struct Shortcuts {
     manager: GlobalHotKeyManager,
     active: Vec<HotKey>,
@@ -70,23 +72,33 @@ struct Shortcuts {
     dot: Retained<NSView>,
     search: Retained<NSMenuItem>,
     clip: Retained<NSMenuItem>,
+    /// Last painted mark state `(done, dot, paused, tip)` to avoid redundant AppKit mutations on idle ticks.
+    last_mark: RefCell<Option<MarkState>>,
 }
 
 /// Show `shortcut` ("Hyper+V", "Opt+Space") at the right edge of a menu item, the way macOS menus do.
 fn show_shortcut(item: &NSMenuItem, shortcut: &str) {
+    use livae_core::shortcut::{self, Key};
     use objc2_app_kit::NSEventModifierFlags as M;
     let mut mask = M::empty();
     let mut key = String::new();
-    for part in shortcut.split('+').map(|p| p.trim().to_lowercase()) {
-        match part.as_str() {
-            "hyper" => mask |= M::Command | M::Control | M::Option | M::Shift,
-            "cmd" | "command" => mask |= M::Command,
-            "ctrl" | "control" => mask |= M::Control,
-            "opt" | "option" | "alt" => mask |= M::Option,
-            "shift" => mask |= M::Shift,
-            "space" => key = " ".into(),
-            k => key = k.to_string(),
-        }
+    if let Some(s) = shortcut::parse(shortcut, shortcut::HYPER_MAC) {
+        mask.set(M::Control, s.mods.ctrl);
+        mask.set(M::Option, s.mods.alt);
+        mask.set(M::Shift, s.mods.shift);
+        mask.set(M::Command, s.mods.meta);
+        key.push(match s.key {
+            Key::Space => ' ',
+            // Lower case: a capital would add ⇧.
+            Key::Letter(c) => c.to_ascii_lowercase(),
+            Key::Digit(d) => char::from(b'0' + d),
+            // AppKit's own characters for the arrow keys (NSUpArrowFunctionKey and the ones after it).
+            Key::Up => '\u{f700}',
+            Key::Down => '\u{f701}',
+            Key::Left => '\u{f702}',
+            Key::Right => '\u{f703}',
+            Key::Return => '\r',
+        });
     }
     item.setKeyEquivalent(&NSString::from_str(&key));
     item.setKeyEquivalentModifierMask(mask);
@@ -96,12 +108,14 @@ thread_local! {
     /// The disabled first line of the Breaks submenu ("Next break in 12 min"), refreshed when the menu opens.
     static BREAKS_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static JOURNAL_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    static SLEEP_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    /// Adaptive housekeeping timer: 30 s idle, 5 s while pending shortcuts or Settings/Welcome are open.
+    static HOUSEKEEPING: RefCell<Option<(Retained<NSTimer>, f64)>> = const { RefCell::new(None) };
     /// The menu-bar menu, for `--design-dump`.
     static MENU: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
     /// The Equaliser item (its subtitle is the status), its on/off item and its compare item.
     static EQ_ITEMS: RefCell<Option<[Retained<NSMenuItem>; 3]>> = const { RefCell::new(None) };
     static SHORTCUTS: RefCell<Option<Shortcuts>> = const { RefCell::new(None) };
-    static KEEP: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
     /// Hotkey id to the launcher command it runs (`[hotkeys]` in the settings).
     static COMMANDS: RefCell<HashMap<u32, &'static livae_core::commands::Def>> = RefCell::new(HashMap::new());
     static NEEDS: RefCell<NeedLines> = const { RefCell::new(NeedLines { items: Vec::new(), line: None, target: None }) };
@@ -116,10 +130,21 @@ struct NeedLines {
 
 /// What needs you now: one list for the mark's dot and the menu's first lines.
 fn needs_now(shortcut_taken: bool) -> Vec<Need> {
-    needs::needs(crate::breaks::due(), shortcut_taken, config::broken(), crate::journal::waiting_since(), livae_core::update::available().map(|r| r.tag))
+    needs::needs(
+        crate::breaks::due(),
+        shortcut_taken,
+        config::broken(),
+        crate::journal::waiting_since(),
+        crate::sleep::waiting_since(),
+        livae_core::update::available().map(|r| r.tag),
+    )
 }
 
 fn apply_shortcuts() {
+    // A test copy never takes the shortcuts from the everyday one.
+    if test_mode() {
+        return;
+    }
     let s = config::get();
     // Anything unreadable falls back to the defaults: Opt+Space and Shift+Cmd+C.
     let launcher = hotkey(&s.launcher).unwrap_or(HotKey::new(Some(Modifiers::ALT), Code::Space));
@@ -143,6 +168,7 @@ fn apply_shortcuts() {
         }
     });
     claim_pending();
+    schedule_housekeeping();
 }
 
 pub fn suspend_shortcuts() {
@@ -177,9 +203,10 @@ fn claim_pending() {
             }
         }
         s.pending = still;
-        let settings = config::get();
-        show_shortcut(&s.search, &settings.launcher);
-        show_shortcut(&s.clip, &settings.clipboard);
+        config::with(|settings| {
+            show_shortcut(&s.search, &settings.launcher);
+            show_shortcut(&s.clip, &settings.clipboard);
+        });
         paint_mark(s);
     });
 }
@@ -195,25 +222,32 @@ pub fn refresh_mark() {
     });
 }
 
-/// Livae's grid of days, today lit; all nine squares once today's journal is written. What needs you (a break due,
-/// a shortcut another app holds, the journal waiting) shows as a dot in its colour in place of the top-right day;
+/// Livae's logo: a window with an L of its panes lit; all six once today's journal is written. What needs you (a break due,
+/// a shortcut another app holds, the journal waiting) shows as a dot in its colour in place of the top-right pane;
 /// ⏸ after the mark: clipboard history paused.
 fn paint_mark(s: &Shortcuts) {
     let Some(button) = s.status.button(MainThreadMarker::new().unwrap()) else { return };
     let list = needs_now(!s.pending.is_empty());
     let dot = needs::dot(&list);
     let done = crate::journal::state() == crate::journal::JournalState::Done;
-    button.setImage(Some(&mark_image(done, dot.is_some())));
-    button.setTitle(if crate::clipboard::paused() { ns_string!(" ⏸\u{fe0e}") } else { ns_string!("") });
+    let paused = crate::clipboard::paused();
     let tip = match list.first() {
         Some(Need::ShortcutTaken) => "Livae: another app holds one of your shortcuts; retrying".to_string(),
         Some(need) => format!("Livae: {}", need.text()),
         None => "Livae".to_string(),
     };
-    button.setToolTip(Some(&NSString::from_str(&tip)));
+    let bounds = button.bounds().size;
+    let state = (done, dot, paused, tip, bounds.width.to_bits(), bounds.height.to_bits());
+    if s.last_mark.borrow().as_ref() == Some(&state) {
+        return;
+    }
+    button.setImage(Some(&mark_image(done, dot.is_some())));
+    button.setTitle(if paused { ns_string!(" ⏸\u{fe0e}") } else { ns_string!("") });
+    button.setToolTip(Some(&NSString::from_str(&state.3)));
     s.dot.setHidden(dot.is_none());
+    *s.last_mark.borrow_mut() = Some(state);
     let (Some(color), Some(cell)) = (dot, button.cell()) else { return };
-    // Where the mark is drawn in the button; the dot sits on the top-right day's place, cut out of the mark.
+    // Where the mark is drawn in the button; the dot sits on the top-right pane's place, left out of the mark.
     let mark = cell.imageRectForBounds(button.bounds());
     let side = mark.size.width.min(mark.size.height);
     let d = side * f64::from(paint::DOT_SIZE);
@@ -245,6 +279,7 @@ fn refresh_needs() {
                 Need::BreakDue => sel!(breakNow:),
                 Need::ShortcutTaken | Need::SettingsBroken => sel!(openSettings:),
                 Need::JournalWaits(_) => sel!(openJournal:),
+                Need::SleepTime(_) => sel!(openSleep:),
                 Need::Update(_) => sel!(updateInstall:),
             };
             let item = menu_item(mtm, &need.text(), action, "", target);
@@ -304,11 +339,24 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     if before.sound != after.sound {
         crate::sound::schedule();
     }
+    if before.breaks != after.breaks {
+        crate::breaks::settings_changed();
+        if after.breaks.enabled && after.breaks.mode == livae_core::settings::BreakMode::LookAway && !test_mode() {
+            livae_core::gaze::ensure_models_async(config::support_dir(), || {
+                dispatch2::DispatchQueue::main().exec_async(crate::settings::refresh);
+            });
+        }
+    }
+    if before.journal != after.journal {
+        crate::journal::reschedule();
+    }
+    if before.sleep != after.sleep {
+        crate::sleep::settings_changed();
+    }
     if before.glass != after.glass {
         crate::launcher::set_glass(after.glass);
         crate::clipboard::set_glass(after.glass);
         crate::settings::set_glass(after.glass);
-        crate::journal::set_glass(after.glass);
         crate::year::set_glass(after.glass);
         crate::equalizer::set_glass(after.glass);
     }
@@ -368,16 +416,28 @@ define_class!(
             crate::journal::show();
         }
 
+        #[unsafe(method(openSleep:))]
+        fn open_sleep(&self, _s: Option<&AnyObject>) {
+            crate::sleep::show();
+        }
+
+        #[unsafe(method(sleepOffTonight:))]
+        fn sleep_off_tonight(&self, _s: Option<&AnyObject>) {
+            crate::sleep::dismiss_tonight();
+        }
+
         #[unsafe(method(eqToggle:))]
         fn eq_toggle(&self, _s: Option<&AnyObject>) {
-            config::update(|s| s.sound.eq = !s.sound.eq);
+            let target = !config::with(|s| s.sound.eq);
+            config::update(|s| s.sound.eq = target);
             crate::settings::refresh();
         }
 
         /// Compare: the filters pause, the preamp, boost and limiter stay.
         #[unsafe(method(eqCompare:))]
         fn eq_compare(&self, _s: Option<&AnyObject>) {
-            config::update(|s| s.sound.bypass = !s.sound.bypass);
+            let target = !config::with(|s| s.sound.bypass);
+            config::update(|s| s.sound.bypass = target);
         }
 
         #[unsafe(method(eqEdit:))]
@@ -416,7 +476,7 @@ define_class!(
             if let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) {
                 item.setState(if paused { objc2_app_kit::NSControlStateValueOn } else { objc2_app_kit::NSControlStateValueOff });
             }
-            claim_pending(); // refreshes the menu-bar symbol
+            refresh_mark();
         }
 
         #[unsafe(method(updateInstall:))]
@@ -437,11 +497,6 @@ define_class!(
         #[unsafe(method(quitLivae:))]
         fn quit_livae(&self, _s: Option<&AnyObject>) {
             NSApplication::sharedApplication(MainThreadMarker::from(self)).terminate(None);
-        }
-
-        #[unsafe(method(openWelcome:))]
-        fn open_welcome(&self, _s: Option<&AnyObject>) {
-            crate::welcome::show();
         }
     }
 );
@@ -464,6 +519,11 @@ fn refresh_menu() {
     JOURNAL_STATUS.with(|j| {
         if let Some(item) = j.borrow().as_ref() {
             subtitle(item, &crate::journal::status_line());
+        }
+    });
+    SLEEP_STATUS.with(|s| {
+        if let Some(item) = s.borrow().as_ref() {
+            subtitle(item, &crate::sleep::status_line());
         }
     });
     EQ_ITEMS.with(|e| {
@@ -516,7 +576,7 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: objc2::runtime::Sel, ke
 }
 
 /// The menu-bar mark (a template image, so it follows the menu bar's light or dark look), made once per state;
-/// `cut` leaves the top-right day's place empty for the dot.
+/// `cut` leaves the top-right pane's place empty for the dot.
 fn mark_image(done: bool, cut: bool) -> Retained<NSImage> {
     thread_local! {
         static MARKS: RefCell<[Option<Retained<NSImage>>; 4]> = const { RefCell::new([None, None, None, None]) };
@@ -524,8 +584,7 @@ fn mark_image(done: bool, cut: bool) -> Retained<NSImage> {
     MARKS.with(|m| {
         m.borrow_mut()[done as usize * 2 + cut as usize]
             .get_or_insert_with(|| {
-                let bytes: &[u8] = if done { include_bytes!("menubar-done.png") } else { include_bytes!("menubar.png") };
-                let bytes = if cut { paint::mark_with_cut(bytes).unwrap_or_else(|| bytes.to_vec()) } else { bytes.to_vec() };
+                let bytes = paint::mark(36, [0, 0, 0], 1.0, done, if cut { paint::Corner::Cut } else { paint::Corner::Pane }).png();
                 let img = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes)).expect("menu-bar mark");
                 img.setSize(NSSize::new(18.0, 18.0));
                 img.setTemplate(true);
@@ -591,6 +650,14 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     breaks_item.setSubmenu(Some(&breaks_menu));
     menu.addItem(&breaks_item);
     BREAKS_STATUS.with(|b| *b.borrow_mut() = Some(breaks_item));
+    // Sleep nudge: status subtitle, preview/open, or silence for tonight.
+    let sleep_item = item(mtm, "Sleep Nudge", None, delegate);
+    let sleep_menu = NSMenu::new(mtm);
+    sleep_menu.addItem(&menu_item(mtm, "Show Nudge Now", sel!(openSleep:), "", delegate));
+    sleep_menu.addItem(&menu_item(mtm, "Off for Tonight", sel!(sleepOffTonight:), "", delegate));
+    sleep_item.setSubmenu(Some(&sleep_menu));
+    menu.addItem(&sleep_item);
+    SLEEP_STATUS.with(|s| *s.borrow_mut() = Some(sleep_item));
     // The equaliser: what it is doing (the subtitle), on or off, compare, and its window.
     let eq_item = item(mtm, "Equaliser", None, delegate);
     let eq_menu = NSMenu::new(mtm);
@@ -618,12 +685,13 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     crate::clipboard::install(mtm);
     crate::breaks::install(mtm);
     crate::journal::install(mtm);
-    crate::pill::install(mtm);
+    crate::sleep::install(mtm);
     // A test copy leaves the real devices alone unless a check asks for them.
     if !test_mode() || std::env::var_os("LIVAE_TEST_SOUND").is_some() {
         crate::sound::install();
     }
-    crate::journal::on_change(claim_pending);
+    crate::journal::on_change(refresh_mark);
+    crate::sleep::on_change(refresh_mark);
     if !test_mode() {
         crate::gate::install_manifest();
     }
@@ -653,7 +721,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
         }
     }));
     SHORTCUTS.with(|cell| {
-        *cell.borrow_mut() = Some(Shortcuts { manager, active: Vec::new(), pending: Vec::new(), suspended: test_mode(), status, dot, search, clip })
+        *cell.borrow_mut() = Some(Shortcuts { manager, active: Vec::new(), pending: Vec::new(), suspended: test_mode(), status, dot, search, clip, last_mark: RefCell::new(None) })
     });
     if test_mode() {
         // A test copy is the same bundle, so while it runs, opening Livae.app only activates it (02.11.2026): it quits
@@ -668,16 +736,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     livae_core::currency::load_from(&config::support_dir(), !test_mode());
     crate::expand::apply();
     crate::update::start();
-    let retry = RcBlock::new(|_t: NonNull<NSTimer>| {
-        config::reload();
-        // Accessibility granted since the last tick: text expansion can start.
-        crate::expand::apply();
-        claim_pending();
-        crate::update::tick();
-        crate::welcome::refresh();
-        crate::settings::refresh();
-    });
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(5.0, true, &retry) };
+    schedule_housekeeping();
 
     // Close an open panel on any click in another app (not for an offscreen check copy: the owner's clicks are not for it).
     let click = RcBlock::new(|_e: NonNull<NSEvent>| {
@@ -688,13 +747,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
         &click,
     ) };
-    KEEP.with(|k| {
-        let mut k = k.borrow_mut();
-        k.push(Retained::into_super(Retained::into_super(timer)));
-        if let Some(m) = monitor {
-            k.push(m);
-        }
-    });
+    std::mem::forget(monitor); // lives as long as the app
 
     // Test aids: `--show`, `--clipboard`, `--settings` open a panel; `--query text` fills the launcher field.
     let args: Vec<String> = std::env::args().collect();
@@ -733,8 +786,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     if args.iter().any(|a| a == "--year") {
         crate::year::show_test(&args);
     }
-    // `--game <id>` (sharp, drills, flaw, dial, verdict, digits, groups, lexis, pulse, chrono, trivia) opens the test
-    // note too, then that page in it.
+    // `--game run|board` opens the test note too, then that game in it.
     let game = args.iter().position(|a| a == "--game").and_then(|i| args.get(i + 1)).and_then(|id| livae_core::games::view::Place::from_id(id));
     let journal = args.iter().position(|a| a == "--journal");
     if journal.is_some() || game.is_some() {
@@ -747,6 +799,10 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     // running out, opens the test note.
     if let Some(i) = args.iter().position(|a| a == "--snooze-pill").filter(|_| test_mode()) {
         crate::pill::show_test(args.get(i + 1).and_then(|s| s.parse().ok()));
+    }
+    // `--sleep-nudge [minutes_past]`: open a Sleep Nudge preview cleanly at bedtime + minutes_past.
+    if let Some(i) = args.iter().position(|a| a == "--sleep-nudge") {
+        crate::sleep::show_test(args.get(i + 1).and_then(|s| s.parse().ok()));
     }
     if let Some(i) = args.iter().position(|a| a == "--update-notice").filter(|_| test_mode()) {
         crate::update::show_test(args.get(i + 1).filter(|a| !a.starts_with("--")).map(String::as_str));
@@ -762,7 +818,11 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
         crate::hud::show(text, NSPoint::new(crate::ui::OFFSCREEN, crate::ui::OFFSCREEN));
     }
     if let Some(kind) = args.iter().position(|a| a == "--break").and_then(|i| args.get(i + 1)) {
-        crate::breaks::show_test_break(kind == "long");
+        if kind == "look-away" {
+            crate::breaks::show_test_look_away();
+        } else {
+            crate::breaks::show_test_break(kind == "long");
+        }
     }
     if let Some(q) = args.iter().position(|a| a == "--query").and_then(|i| args.get(i + 1)) {
         let q = q.clone();
@@ -809,6 +869,36 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
             }
         }
     }
+}
+
+/// Adaptive housekeeping timer: 5 s only while retrying a contended shortcut or while Settings/Welcome is open
+/// (so permission grants turn green promptly); 30 s with 10 s coalescing tolerance when idle (120/hr vs 720/hr).
+pub(crate) fn schedule_housekeeping() {
+    let busy = SHORTCUTS.with(|c| c.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| !s.pending.is_empty())))
+        || crate::settings::visible()
+        || crate::welcome::visible();
+    let want = if busy { 5.0 } else { 30.0 };
+    HOUSEKEEPING.with(|h| {
+        if h.borrow().as_ref().is_some_and(|(_, cur)| (*cur - want).abs() < 0.1) {
+            return;
+        }
+        if let Some((old, _)) = h.borrow_mut().take() {
+            old.invalidate();
+        }
+        let block = RcBlock::new(|_t: NonNull<NSTimer>| {
+            config::reload();
+            crate::expand::apply();
+            crate::sound::recheck();
+            claim_pending();
+            crate::update::tick();
+            crate::welcome::refresh();
+            crate::settings::refresh();
+            schedule_housekeeping();
+        });
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(want, true, &block) };
+        timer.setTolerance(if busy { 1.0 } else { 10.0 });
+        *h.borrow_mut() = Some((timer, want));
+    });
 }
 
 pub fn run() {

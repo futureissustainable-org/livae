@@ -1,2 +1,31 @@
 // The exe icon (Explorer, the Start menu shortcut, the taskbar): Livae's logo.
 1 ICON "../../assets/livae.ico"
+
+// What Windows shows under Properties, Details, and in Task Manager. The numbers come from build.rs.
+#define TEXT_OF(x) #x
+#define DOTTED(a, b, c) TEXT_OF(a) "." TEXT_OF(b) "." TEXT_OF(c)
+1 VERSIONINFO
+FILEVERSION MAJOR,MINOR,PATCH,0
+PRODUCTVERSION MAJOR,MINOR,PATCH,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904B0"
+    {
+      VALUE "CompanyName", "Mateus Muste"
+      VALUE "FileDescription", "Livae"
+      VALUE "FileVersion", DOTTED(MAJOR, MINOR, PATCH)
+      VALUE "InternalName", "livae"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "livae.exe"
+      VALUE "ProductName", "Livae"
+      VALUE "ProductVersion", DOTTED(MAJOR, MINOR, PATCH)
+    }
+  }
+  BLOCK "VarFileInfo"
+  {
+    VALUE "Translation", 0x409, 1200
+  }
+}

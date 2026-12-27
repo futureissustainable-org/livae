@@ -244,7 +244,14 @@ fn move_window(window: &NSWindow, from: f64, to: f64, how: How) {
 }
 
 fn stop_moving(window: &NSWindow) {
-    MOVES.with(|m| m.borrow_mut().retain(|mv| !same(&mv.window, window)));
+    let empty = MOVES.with(|m| {
+        let mut moves = m.borrow_mut();
+        moves.retain(|mv| !same(&mv.window, window));
+        moves.is_empty()
+    });
+    if empty && let Some(t) = TICKER.with(|t| t.borrow_mut().take()) {
+        t.invalidate();
+    }
 }
 
 /// Put a panel at its resting `frame` (its layout). While it falls or lifts, the frame becomes the place it moves to.
@@ -341,6 +348,12 @@ fn end_exit(window: &NSWindow, views: &[Retained<NSView>]) -> bool {
     true
 }
 
+/// `show` for a window that never takes a click (a backdrop, a confirmation): `show` takes them, so this is set after.
+pub fn show_passthrough(window: &NSWindow, kind: Kind) {
+    show(window, kind);
+    window.setIgnoresMouseEvents(true);
+}
+
 /// Show `window` (placed and ordered front by the caller).
 pub fn show(window: &NSWindow, kind: Kind) {
     let Some(view) = window.contentView() else { return };
@@ -358,7 +371,12 @@ pub fn show(window: &NSWindow, kind: Kind) {
         let start = if fresh { m::FOCUS_BLUR } else { blur_now(&focus) };
         blur(&focus, start, 0.0, m::FOCUS_MS, m::EASE_FOCUS);
     }
-    fade(window, 1.0, m::FOCUS_MS, m::EASE_FOCUS, move || unblur(&focus));
+    let w = window.retain();
+    fade(window, 1.0, m::FOCUS_MS, m::EASE_FOCUS, move || {
+        if !leaving(&w) {
+            unblur(&focus);
+        }
+    });
 }
 
 /// Fade `window` out, shrinking a little into a blur, then order it out (unless it was opened again meanwhile).
@@ -413,7 +431,12 @@ pub fn drop_in(window: &NSWindow, parts: &Parts, drop: f64) {
             }
         }
     }
-    fade(window, 1.0, m::FOCUS_MS, m::EASE_FOCUS, move || insides.iter().for_each(|v| unblur(v)));
+    let w = window.retain();
+    fade(window, 1.0, m::FOCUS_MS, m::EASE_FOCUS, move || {
+        if !leaving(&w) {
+            insides.iter().for_each(|v| unblur(v));
+        }
+    });
 }
 
 /// The search or the clipboard leaving: the panel lifts `EXIT_LIFT` while its contents blur and it fades; then it

@@ -145,25 +145,31 @@ pub fn flush() {
     }
 }
 
-/// Launcher insertion waits for the previous app to regain focus.
+/// Launcher insertion waits for the previous app to regain focus. With no app known (opened from the tray menu) the text
+/// is left on the clipboard.
 pub fn insert(snippet: Snippet, front: windows::Win32::Foundation::HWND) {
     if config::test_mode() {
         config::log_action(&format!("snippet {}", snippet.trigger));
         return;
+    }
+    let render = move || snippets::render(&snippet.text, livae_core::journal::now(), clipboard::get_text);
+    if front.is_invalid() {
+        clipboard::put_text(&render().0);
+        return crate::glass::toast(clipboard::PASTE_YOURSELF, crate::glass::cursor());
     }
     let front = front.0 as isize;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(120));
         app::on_main(move || {
             if unsafe { GetForegroundWindow() }.0 as isize == front {
-                let (text, left) = snippets::render(&snippet.text, livae_core::journal::now(), clipboard::get_text);
+                let (text, left) = render();
                 send(&Expansion { erase: 0, text, left });
             }
         });
     });
 }
 
-fn input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub fn input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
@@ -205,6 +211,8 @@ fn batch(expansion: &Expansion, modifiers: &[VIRTUAL_KEY]) -> Vec<INPUT> {
     }
     for unit in expansion.text.encode_utf16() {
         match unit {
+            // A snippet written in Notepad ends its lines with both; Return for each would leave empty lines between.
+            13 => {}
             10 => key(&mut inputs, VK_RETURN, 0, KEYBD_EVENT_FLAGS(0)),
             9 => key(&mut inputs, VK_TAB, 0, KEYBD_EVENT_FLAGS(0)),
             _ => key(&mut inputs, VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE),
@@ -225,7 +233,7 @@ mod tests {
 
     #[test]
     fn input_batch_erases_types_unicode_and_controls_then_moves_the_cursor() {
-        let inputs = batch(&Expansion { erase: 2, text: "é\n\t😀".into(), left: 1 }, &[VK_LSHIFT, VK_RMENU]);
+        let inputs = batch(&Expansion { erase: 2, text: "é\r\n\t😀".into(), left: 1 }, &[VK_LSHIFT, VK_RMENU]);
         let events: Vec<_> = inputs
             .iter()
             .map(|event| {
@@ -239,9 +247,9 @@ mod tests {
         let expected =
             [(VK_BACK, 0), (VK_BACK, 0), (VIRTUAL_KEY(0), 0xE9), (VK_RETURN, 0), (VK_TAB, 0), (VIRTUAL_KEY(0), 0xD83D), (VIRTUAL_KEY(0), 0xDE00), (VK_LEFT, 0)];
         assert_eq!(events.len(), expected.len() * 2 + 4);
-        for (pair, (vk, scan)) in events[2..events.len() - 2].chunks_exact(2).zip(expected) {
+        for (pair, (vk, scan)) in events[2..events.len() - 2].as_chunks::<2>().0.iter().zip(expected) {
             let flags = if vk.0 == 0 { KEYEVENTF_UNICODE } else { KEYBD_EVENT_FLAGS(0) };
-            assert_eq!(pair, [(vk, scan, flags), (vk, scan, flags | KEYEVENTF_KEYUP)]);
+            assert_eq!(*pair, [(vk, scan, flags), (vk, scan, flags | KEYEVENTF_KEYUP)]);
         }
         assert_eq!(events[events.len() - 2], (VK_LSHIFT, 0, KEYBD_EVENT_FLAGS(0)));
         assert_eq!(events[events.len() - 1], (VK_RMENU, 0, KEYEVENTF_EXTENDEDKEY));

@@ -72,16 +72,17 @@ pub fn keyword_hit(query: &str, links: &[Quicklink]) -> Option<Hit> {
     Some(Hit::Open { index, title: format!("Search {} for \u{201c}{rest}\u{201d}", l.name), url: l.address(rest) })
 }
 
-/// The row for a quicklink found by its name or keyword ("git" finds GitHub).
+/// The row for a quicklink found by its name or keyword ("git" finds GitHub). A search link without a keyword has
+/// nothing to put in the field: it opens with no words.
 pub fn named_hit(index: usize, l: &Quicklink) -> Hit {
-    if l.wants_query() {
+    if l.wants_query() && !l.keyword.is_empty() {
         Hit::Fill { index, title: format!("Search {}", l.name), text: format!("{} ", l.keyword) }
     } else {
-        Hit::Open { index, title: l.name.clone(), url: l.url.clone() }
+        Hit::Open { index, title: l.name.clone(), url: l.address("") }
     }
 }
 
-/// `(name, keyword)` pairs for `search::rank_words`, so a quicklink is found by either.
+/// `(name, keyword)` pairs for `search::rank_words_scored`, so a quicklink is found by either.
 pub fn search_names(links: &[Quicklink]) -> Vec<(&str, &str)> {
     links.iter().map(|l| (l.name.as_str(), l.keyword.as_str())).collect()
 }
@@ -108,6 +109,8 @@ mod tests {
         assert_eq!(named_hit(3, &mail), Hit::Open { index: 3, title: "Mail".into(), url: "https://mail.google.com".into() });
         assert_eq!(named_hit(1, &defaults()[1]), Hit::Fill { index: 1, title: "Search GitHub".into(), text: "gh ".into() });
         assert_eq!(keyword_hit("mail inbox", &[mail]), None);
+        let docs = link("Docs", "", "https://docs.rs/?search={query}");
+        assert_eq!(named_hit(0, &docs), Hit::Open { index: 0, title: "Docs".into(), url: "https://docs.rs/?search=".into() });
         assert_eq!(encode("é ok"), "%C3%A9%20ok");
     }
 }

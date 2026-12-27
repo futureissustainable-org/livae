@@ -28,9 +28,16 @@ Written in Rust, native on macOS (Liquid Glass) and Windows 11, true black and q
 - **Clipboard history** (Shift+Cmd+C, Win+Shift+V): text, links, colours, images and files in one list, opened at your
   text cursor. Pin what you keep; copies from password managers are never recorded.
 - **Breaks** (off until you turn them on): a calm full-screen pause with a quote, on a Stretchly-like schedule, that
-  waits while you are away, presenting or in Do Not Disturb.
+  waits while you are away, presenting or in Do Not Disturb. The other mode, Look away, takes 20 seconds every 20
+  minutes and counts them only while you look away from the screen or close your eyes. The camera checks that, during
+  the break only. It runs on your machine and keeps no picture. Its models (7 MB) are downloaded once, when you turn it
+  on.
 - **Journal** (off until you turn it on): one short note a day, a day rating and your own habit check-ins with streaks,
   written to a plain Markdown file you choose. Compatible with Vesper's format.
+  After it, tonight's game: seven quick cards of history, philosophy and science, or a board of twenty words. Each right
+  answer moves the sun on in the window at the top of the panel.
+- **Sleep nudge** (off until you turn it on): from 23:00, or the hour you set, a small panel shows the time and says it is
+  time for sleep. It comes back every 15 minutes until 05:00. "Off for tonight" in the menu ends it for the night.
 - **Year view**: every day of the year as a square, by mood or by habits done; point at a day or a colour to
   light the matching days.
 - **Livae for Zen** (optional browser extension in `extensions/livae-for-zen`): a short wait and a quote before distracting
@@ -52,8 +59,9 @@ Download the Mac (Apple silicon) and Windows builds from [Releases](https://gith
 - **macOS:** move `Livae.app` to Applications and open it. If macOS says it cannot verify the developer, open
   **System Settings → Privacy & Security** and choose **Open Anyway**. Paste-into-app needs **Accessibility**
   permission; file search outside your home folder needs folder access (Livae asks).
-- **Windows:** run `livae.exe`. If SmartScreen appears, choose **More info → Run anyway**. Livae starts with Windows
-  through a shortcut in your Startup folder.
+- **Windows:** run `livae.exe`. If SmartScreen appears, choose **More info → Run anyway**. To start Livae with
+  Windows, run `livae.exe --install-startup` once: it puts a shortcut in your Startup folder. `--remove-startup` takes
+  it out again.
 
 ## Updates
 
@@ -73,9 +81,10 @@ Everything is in one file (the Mac also has a Settings window):
 - macOS: `~/Library/Application Support/Livae/settings.toml`
 - Windows: `%APPDATA%\Livae\settings.toml`
 
-Shortcuts, glass darkness, clipboard size, ignored apps, the `[breaks]` and `[journal]` tables (`enabled = true` to
-turn them on) and Livae for Zen's sites all live there. Break quotes are in `quotes.md` next to it. A saved edit
-applies within a few seconds.
+Shortcuts, glass darkness, clipboard size, ignored apps, the `[breaks]`, `[journal]` and `[sleep]` tables
+(`enabled = true` to turn them on, `mode = "look-away"` in `[breaks]` for the other mode) and Livae for Zen's sites all
+live there. Break quotes are in `quotes.md` next to it. A saved edit applies within a minute. Livae for Zen asks for
+its sites and quotes when the browser starts and every hour.
 
 ```toml
 currency = "RON"          # what money answers convert to when none is named; empty: your region's
@@ -111,8 +120,8 @@ cargo build --release -p livae-win --target x86_64-pc-windows-gnu
 ```
 
 `livae-core` holds the shared logic (search ranking, clipboard history, break scheduler, journal format, settings);
-`livae-mac` (objc2) and `livae-win` (windows-rs, Direct2D, wgpu for the glass) are the native front ends. Design
-rules: `DESIGN.md`.
+`livae-light` (wgpu) draws the window light on the evening's panels; `livae-mac` (objc2) and `livae-win` (windows-rs,
+Direct2D, wgpu for the glass) are the native front ends. Design rules: `DESIGN.md`.
 
 ## Credits
 
@@ -120,6 +129,7 @@ rules: `DESIGN.md`.
   `THIRD_PARTY_RUSTCAST_LICENSE.md`).
 - Icons from [Lucide](https://lucide.dev) (ISC, see `THIRD_PARTY_LUCIDE_LICENSE.md`).
 - Liquid Glass on Windows drawn with [liquid-rust](https://github.com/al1h3n/liquid-rust) (MIT or Apache-2.0).
+- Optional local look-away breaks run on [rten](https://github.com/robertknight/rten) (MIT or Apache-2.0) with ONNX exports of Google's MediaPipe Face Landmarker models (Apache-2.0, downloaded on demand).
 - Livae Sans, the app's typeface (SIL Open Font License, `assets/fonts/OFL.txt`), is a modified version of Host Grotesk,
   Geist, Schibsted Grotesk, Inter Tight, Archivo and Funnel Sans, all under the same licence.
 

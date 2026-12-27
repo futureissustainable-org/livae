@@ -1,7 +1,6 @@
 @import url("theme.css");
 html, body { min-height: 100%; }
 .gate { min-height: 100svh; display: flex; flex-direction: column; padding: 24px clamp(24px, 6vw, 96px); }
-.brand { margin: 0; color: var(--dim); font-size: 13px; letter-spacing: .05em; text-transform: uppercase; }
 .stage { flex: 1; display: flex; align-items: center; padding: 64px 0; }
 .idea { margin: 0; max-width: 24em; font-weight: 500; font-size: clamp(24px, 2.4vw, 32px); line-height: 1.25; letter-spacing: -.02em; }
 .zen-author { display: block; margin-top: 16px; font-size: 14px; line-height: 1.6; font-weight: 400; letter-spacing: 0; color: var(--dim); }

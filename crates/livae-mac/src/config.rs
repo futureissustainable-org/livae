@@ -7,9 +7,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-/// Breaks and the journal have the same table on the PC; their types live in the core.
-pub use livae_core::settings::{Breaks, Habit, Journal};
-use livae_core::{quicklinks::Quicklink, snippets::Snippet};
+/// Breaks, the journal and sleep nudges have the same tables on the PC; their types live in the core.
+pub use livae_core::settings::{Breaks, Habit, Journal, Sleep};
+use livae_core::{gate::Gate, quicklinks::Quicklink, snippets::Snippet};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -34,6 +34,8 @@ pub struct Settings {
     pub breaks: Breaks,
     /// The evening journal (the Vesper prompt).
     pub journal: Journal,
+    /// Gentle late-evening sleep nudges (off until turned on in Settings).
+    pub sleep: Sleep,
     /// Livae for Zen's sites, waits and pass length (the browser add-on reads them from Livae).
     pub gate: Gate,
     /// Apps whose copies the clipboard never records (bundle ids, e.g. "com.apple.keychainaccess").
@@ -51,45 +53,6 @@ pub struct Settings {
     pub sound: livae_core::sound::Sound,
 }
 
-/// A pause before a site: `seconds` the first time each day, `step` more for every pass that day.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct GateSite {
-    pub id: String,
-    pub label: String,
-    pub domains: Vec<String>,
-    pub seconds: u32,
-    pub step: u32,
-}
-
-/// Defaults are Livae for Zen 1.3.4 (now Livae for Zen)'s config.js (31.10.2026).
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Gate {
-    pub pass_minutes: u32,
-    pub sites: Vec<GateSite>,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        let site = |id: &str, label: &str, domains: &[&str], seconds, step| GateSite {
-            id: id.into(),
-            label: label.into(),
-            domains: domains.iter().map(|d| d.to_string()).collect(),
-            seconds,
-            step,
-        };
-        Self {
-            pass_minutes: 15,
-            sites: vec![
-                site("x", "X", &["twitter.com", "x.com"], 20, 5),
-                site("reddit", "Reddit", &["reddit.com"], 20, 5),
-                site("youtube", "YouTube", &["youtube.com"], 5, 0),
-                site("instagram", "Instagram", &["instagram.com"], 5, 0),
-            ],
-        }
-    }
-}
-
 impl Default for Settings {
     /// The shared Mac defaults from livae-core, plus Livae for Zen's sites (Mac only).
     fn default() -> Self {
@@ -105,6 +68,7 @@ impl Default for Settings {
             results: c.results,
             breaks: c.breaks,
             journal: c.journal,
+            sleep: c.sleep,
             gate: Gate::default(),
             ignore_apps: c.ignore_apps,
             currency: c.currency,
@@ -186,15 +150,20 @@ pub fn broken() -> bool {
     bad
 }
 
-pub fn get() -> Settings {
+/// Borrow the current settings without cloning.
+pub fn with<R>(f: impl FnOnce(&Settings) -> R) -> R {
     CURRENT.with(|c| {
-        c.borrow_mut()
-            .get_or_insert_with(|| {
-                STAMP.with(|s| s.set(stamp()));
-                read().unwrap_or_default()
-            })
-            .clone()
+        let mut slot = c.borrow_mut();
+        let s = slot.get_or_insert_with(|| {
+            STAMP.with(|st| st.set(stamp()));
+            read().unwrap_or_default()
+        });
+        f(s)
     })
+}
+
+pub fn get() -> Settings {
+    with(Settings::clone)
 }
 
 /// Apply an edit made to the file outside Livae (snippets, quicklinks, hotkeys). A file that does not parse keeps
@@ -214,26 +183,36 @@ pub fn reload() {
 }
 
 /// Change the settings, save them, and let every part of the app pick them up.
+/// Reloads any newer external edit from disk first so slow idle polling never clobbers hand edits,
+/// keeping memory and disk consistent even when the mutation cancels out or matches the reloaded value.
 pub fn update(f: impl FnOnce(&mut Settings)) {
-    let mut s = get();
-    let before = s.clone();
+    let before = get();
+    let disk = if !crate::app::test_mode() && STAMP.with(|st| st.get()) != stamp() {
+        STAMP.with(|st| st.set(stamp()));
+        read()
+    } else {
+        None
+    };
+    let mut s = disk.clone().unwrap_or_else(|| before.clone());
     f(&mut s);
-    if s == before {
+    let changed_vs_disk = disk.as_ref().map_or(s != before, |d| s != *d);
+    if !changed_vs_disk && s == before {
         return;
     }
-    if crate::app::test_mode() {
-        CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
-        crate::app::settings_changed(&before, &s);
-        return;
-    }
-    if let Ok(text) = toml::to_string_pretty(&s) {
+    // A test copy keeps the change in memory only.
+    if changed_vs_disk
+        && !crate::app::test_mode()
+        && let Ok(text) = toml::to_string_pretty(&s)
+    {
         // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
         livae_core::settings::keep_aside(&file(), |t| toml::from_str::<Settings>(t).is_ok());
         let _ = livae_core::write_atomic(&file(), format!("{HEADER}{text}").as_bytes());
         STAMP.with(|st| st.set(stamp()));
     }
     CURRENT.with(|c| *c.borrow_mut() = Some(s.clone()));
-    crate::app::settings_changed(&before, &s);
+    if s != before {
+        crate::app::settings_changed(&before, &s);
+    }
 }
 
 const HEADER: &str = "# Livae settings. Change them in Livae → Settings, or here (Livae applies a saved edit within seconds).\n\
@@ -243,6 +222,7 @@ const HEADER: &str = "# Livae settings. Change them in Livae → Settings, or he
 # updates: look for a new version on GitHub when Livae starts and every hour; nothing installs without your click.\n\
 # [[quicklinks]]: the keyword, a space and words open the url with {query} replaced (\"gh livae\").\n\
 # [sound]: outputs and inputs = device names, first choice first (Settings, Sound); [[sound.profiles]] = the Equaliser.\n\
+# [sleep]: late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\
 # [hotkeys]: a shortcut for any launcher command, by id: left-half = \"Ctrl+Opt+Left\", lock-screen = \"Hyper+L\".\n\
 #   Window: left-half right-half top-half bottom-half maximize almost-maximize center left-third center-third right-third\n\
 #   left-two-thirds right-two-thirds top-left top-right bottom-left bottom-right next-display restore.\n\

@@ -3,7 +3,7 @@
 
 use livae_core::commands::System;
 use objc2_app_kit::NSRunningApplication;
-use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation};
+use objc2_core_graphics::CGEventFlags;
 
 /// A test copy records what would have run, so checks never lock or restart the owner's Mac.
 pub fn log_test(id: &str) {
@@ -28,12 +28,7 @@ fn run_tool(path: &'static str, arg: &'static str) {
 
 /// ⌃⌘Q, the Mac's own Lock Screen shortcut (needs the Accessibility permission Livae already asks for).
 fn lock() {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
-    for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(source.as_deref(), 12, down);
-        CGEvent::set_flags(event.as_deref(), CGEventFlags::MaskCommand | CGEventFlags::MaskControl);
-        CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
-    }
+    crate::access::press(12, CGEventFlags::MaskCommand | CGEventFlags::MaskControl);
 }
 
 /// `front` is the app that was in front when the launcher opened (or when the hotkey was pressed).

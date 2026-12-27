@@ -1,4 +1,6 @@
-@import url("tokens.css");
+/* Letters and figures are Livae Sans (OFL, fonts/); timers use its tabular figures. */
+@font-face { font-family: "Livae Sans"; font-weight: 400; font-display: swap; src: url("fonts/LivaeSans-Regular.woff2") format("woff2"); }
+@font-face { font-family: "Livae Sans"; font-weight: 500; font-display: swap; src: url("fonts/LivaeSans-Medium.woff2") format("woff2"); }
 :root { color-scheme: dark; --fg: #e6e8ea; --dim: #aaadb3; --bg: #000000; --hair: #313336; --ease: cubic-bezier(.23,1,.32,1); }
 /* Livae's motion, the same values as livae-core's motion module (a core test checks every line below). */
 :root {
@@ -17,7 +19,7 @@
   --livae-ease-exit: cubic-bezier(0.4, 0, 1, 1);
 }
 * { box-sizing: border-box; }
-body { margin: 0; color: var(--fg); background: var(--bg); font: 400 14px/1.6 var(--mm-font-ui); -webkit-font-smoothing: antialiased; }
+body { margin: 0; color: var(--fg); background: var(--bg); font: 400 14px/1.6 "Livae Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
 button, a { -webkit-tap-highlight-color: transparent; }
 button { font: inherit; cursor: pointer; }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--fg); outline-offset: 4px; }

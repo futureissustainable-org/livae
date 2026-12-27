@@ -9,11 +9,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSResponder, NSWindow, NSWindowStyleMask,
-    NSBitmapImageRep, NSBox, NSBoxType, NSColor, NSFocusRingType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageResizingMode, NSImageScaling, NSImageView, NSLineBreakMode, NSScreen, NSTextField, NSTitlePosition,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBitmapImageRep, NSBox, NSBoxType, NSColor,
+    NSColorSpace, NSDeviceRGBColorSpace, NSFocusRingType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageResizingMode,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSResponder, NSScreen, NSTextField, NSTextView, NSTitlePosition, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{ns_string, MainThreadMarker, NSAttributedString, NSDictionary, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
 
 use crate::panel::Controller;
 use livae_core::tokens;
@@ -38,12 +39,49 @@ pub fn label(mtm: MainThreadMarker, size: f64, color: [u8; 3]) -> Retained<NSTex
     t
 }
 
+/// Copy a core premultiplied RGBA `Image` directly into an AppKit-owned sRGB `NSBitmapImageRep` (no PNG round-trip).
+fn bitmap_rep(rep: &Image, size: NSSize) -> Option<Retained<NSBitmapImageRep>> {
+    let (w, h) = (isize::try_from(rep.w).ok()?, isize::try_from(rep.h).ok()?);
+    let src_row = (rep.w as usize).checked_mul(4)?;
+    if w <= 0 || h <= 0 || rep.rgba.len() != src_row.checked_mul(rep.h as usize)? {
+        return None;
+    }
+    let row_bytes = isize::try_from(src_row).ok()?;
+    let plain = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            row_bytes,
+            32,
+        )
+    }?;
+    let dst = plain.bitmapData();
+    let stride = usize::try_from(plain.bytesPerRow()).ok()?;
+    if dst.is_null() || stride < src_row {
+        return None;
+    }
+    unsafe {
+        for y in 0..rep.h as usize {
+            std::ptr::copy_nonoverlapping(rep.rgba.as_ptr().add(y * src_row), dst.add(y * stride), src_row);
+        }
+    }
+    let out = plain.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace()).unwrap_or(plain);
+    out.setSize(size);
+    Some(out)
+}
+
 /// An image `size` points big from bitmaps drawn at 1x and 2x; AppKit picks the one for the screen.
 pub fn image(reps: [Image; 2], size: NSSize) -> Retained<NSImage> {
     let img = NSImage::initWithSize(NSImage::alloc(), size);
-    for rep in reps {
-        if let Some(r) = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&rep.png())) {
-            r.setSize(size);
+    for rep in &reps {
+        if let Some(r) = bitmap_rep(rep, size) {
             img.addRepresentation(&r);
         }
     }
@@ -124,7 +162,7 @@ pub fn lane_image(size: NSSize) -> Retained<NSImage> {
 /// `tint` (white on Livae's panels). Give it its frame.
 pub fn hairline(mtm: MainThreadMarker, tint: &NSColor) -> Retained<NSImageView> {
     thread_local! {
-        static LINE: Retained<NSImage> = {
+        static TEMPLATE: Retained<NSImage> = {
             let strip = paint::hairline(512);
             let img = image([strip.clone(), strip], NSSize::new(512.0, 1.0));
             img.setTemplate(true);
@@ -132,7 +170,7 @@ pub fn hairline(mtm: MainThreadMarker, tint: &NSColor) -> Retained<NSImageView> 
         };
     }
     let v = NSImageView::new(mtm);
-    LINE.with(|img| v.setImage(Some(img)));
+    TEMPLATE.with(|img| v.setImage(Some(img)));
     v.setImageScaling(NSImageScaling::ScaleAxesIndependently);
     v.setContentTintColor(Some(tint));
     v
@@ -174,6 +212,15 @@ pub fn search_field(mtm: MainThreadMarker, controller: &Controller, hint: &str, 
     let h = size + 8.0;
     field.setFrame(NSRect::new(NSPoint::new(56.0, (height - h) / 2.0), NSSize::new(width - 56.0 - 20.0, h)));
     (icon, field, font)
+}
+
+/// Give the field's caret the text colour (AppKit's default follows the accent colour). It is the system insertion
+/// point, blinking the way macOS blinks it: the glowing 3 pt bar that stood in for it was removed on 03.11.2026
+/// (Mateus found its size, motion and position off).
+pub fn color_caret(field: &NSTextField) {
+    if let Some(editor) = field.currentEditor().and_then(|e| e.downcast::<NSTextView>().ok()) {
+        editor.setInsertionPointColor(Some(&rgb(TEXT)));
+    }
 }
 
 /// An ordinary button (DESIGN.md 7): transparent, a 1 pt line-strong edge (white 15% over glass), the text colour,
@@ -318,7 +365,8 @@ define_class!(
     }
 );
 
-/// A titled, closable window with its content under the title bar (Settings, Welcome).
+/// A titled, closable window with its content under a clear title bar, dark and see-through for its glass (Settings,
+/// Welcome, the Equaliser). It moves by any empty place in it.
 pub fn titled_window(mtm: MainThreadMarker, size: NSSize) -> Retained<NSWindow> {
     let this = TitledWindow::alloc(mtm).set_ivars(());
     let window: Retained<TitledWindow> = unsafe {
@@ -326,7 +374,49 @@ pub fn titled_window(mtm: MainThreadMarker, size: NSSize) -> Retained<NSWindow> 
             styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::FullSizeContentView,
             backing: NSBackingStoreType::Buffered, defer: false]
     };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setMovableByWindowBackground(true);
+    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     Retained::into_super(window)
+}
+
+/// Close a window that brought Livae forward: it fades out, then the focus goes back to the app the user came from,
+/// so the next paste lands there. Not while another of Livae's windows or the evening's prompt is open: hiding the app
+/// takes them all.
+pub fn leave(window: &NSWindow) {
+    crate::motion::hide_then(window, crate::motion::Kind::Bloom, || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        let prompt = crate::journal::showing() || crate::sleep::showing() || crate::breaks::on_screen();
+        if !prompt && !app.windows().iter().any(|w| w.isVisible() && w.canBecomeMainWindow()) {
+            app.hide(None);
+        }
+    });
+}
+
+/// The window of a capsule (the break warning, the snooze countdown, a new version, "Copied"): clear, over the others
+/// in `spaces`, never bringing Livae forward. It stays up when Livae stops being the app in front or hides (`leave`): a
+/// panel goes then unless told not to, and the break warning would come back a second later with a second chime.
+pub fn capsule_panel(mtm: MainThreadMarker, size: NSSize, spaces: objc2_app_kit::NSWindowCollectionBehavior) -> Retained<objc2_app_kit::NSPanel> {
+    let panel = objc2_app_kit::NSPanel::initWithContentRect_styleMask_backing_defer(
+        objc2_app_kit::NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), size),
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHidesOnDeactivate(false);
+    panel.setCanHide(false);
+    panel.setLevel(objc2_app_kit::NSStatusWindowLevel);
+    panel.setCollectionBehavior(spaces);
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel
 }
 
 /// Show a window and give it the keyboard; an `--offscreen` test copy shows it outside every screen instead,
@@ -398,17 +488,21 @@ pub fn primary_height(mtm: MainThreadMarker) -> f64 {
 }
 
 /// "Shift+Cmd+C" → "⇧⌘C", "Opt+Space" → "⌥ Space", "Hyper+V" → "⌃⌥⇧⌘V": the macOS symbols, in the menu's order
-/// (⌃⌥⇧⌘), so Settings and Welcome write a shortcut the way the menu-bar menu draws it.
-pub fn shortcut_label(s: &str) -> String {
-    let parts: Vec<String> = s.split('+').map(|p| p.trim().to_lowercase()).collect();
-    let key = parts.last().cloned().unwrap_or_default();
-    let has = |n: &[&str]| parts[..parts.len().saturating_sub(1)].iter().any(|p| n.contains(&p.as_str()) || p == "hyper");
-    let key = if key == "space" { "Space".to_string() } else { key.to_uppercase() };
-    let mut out = String::new();
-    for (names, sym) in [(&["ctrl", "control"][..], "⌃"), (&["opt", "option", "alt"][..], "⌥"), (&["shift"][..], "⇧"), (&["cmd", "command"][..], "⌘")] {
-        if has(names) {
-            out.push_str(sym);
-        }
+/// (⌃⌥⇧⌘), so Settings and Welcome write a shortcut the way the menu-bar menu draws it. Text that is no shortcut stays
+/// as it is.
+pub fn shortcut_label(text: &str) -> String {
+    use livae_core::shortcut::{self, Key};
+    let Some(s) = shortcut::parse(text, shortcut::HYPER_MAC) else { return text.to_string() };
+    let mut out: String = [(s.mods.ctrl, '⌃'), (s.mods.alt, '⌥'), (s.mods.shift, '⇧'), (s.mods.meta, '⌘')].iter().filter(|(on, _)| *on).map(|(_, sign)| *sign).collect();
+    match s.key {
+        Key::Space => out.push_str(" Space"),
+        Key::Letter(c) => out.push(c),
+        Key::Digit(d) => out.push_str(&d.to_string()),
+        Key::Left => out.push('←'),
+        Key::Right => out.push('→'),
+        Key::Up => out.push('↑'),
+        Key::Down => out.push('↓'),
+        Key::Return => out.push('↩'),
     }
-    if key.len() > 1 { format!("{out} {key}") } else { format!("{out}{key}") }
+    out
 }

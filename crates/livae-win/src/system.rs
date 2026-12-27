@@ -12,9 +12,9 @@ use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PWSTR, w};
+use windows::core::{BOOL, w};
 
-use crate::{app, config};
+use crate::{app, config, shell};
 
 /// Enable the privilege required for sleep, restart and shutdown.
 fn shutdown_privilege() -> bool {
@@ -77,13 +77,9 @@ pub fn run(action: System, front: HWND) {
 
 fn dark_mode() {
     unsafe {
-        let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-        let mut light = 1u32;
-        let mut size = size_of::<u32>() as u32;
-        let _ = RegGetValueW(HKEY_CURRENT_USER, key, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut size));
-        let value = u32::from(light == 0);
+        let value = u32::from(shell::personalization(w!("AppsUseLightTheme")) == Some(0));
         for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD.0, Some((&value as *const u32).cast()), size_of::<u32>() as u32);
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, shell::PERSONALIZE, name, REG_DWORD.0, Some((&value as *const u32).cast()), size_of::<u32>() as u32);
         }
         let _ =
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
@@ -92,27 +88,60 @@ fn dark_mode() {
 
 /// Refuse the shell and ourselves even if a hotkey is pressed over one of our windows.
 fn quit_app(front: HWND, force: bool) {
+    if front.is_invalid() || app::is_ours(front) {
+        return;
+    }
+    let name = shell::process_name(front);
+    if name.is_empty() || name.eq_ignore_ascii_case("explorer") {
+        return;
+    }
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(front, Some(&mut pid));
-        if front.is_invalid() || pid == 0 || app::is_ours(front) {
-            return;
-        }
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | if force { PROCESS_TERMINATE } else { PROCESS_ACCESS_RIGHTS(0) };
-        let Ok(process) = OpenProcess(access, false, pid) else { return };
-        let mut path = [0u16; 32768];
-        let mut len = path.len() as u32;
-        let known = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok();
-        let path = String::from_utf16_lossy(&path[..len.min(path.len() as u32) as usize]);
-        let explorer = path.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("explorer.exe"));
-        if known && !explorer {
-            if force {
-                let _ = TerminateProcess(process, 1);
-            } else {
-                let _ = EnumWindows(Some(close_window), LPARAM(pid as isize));
+        if name.eq_ignore_ascii_case("ApplicationFrameHost") {
+            // One Windows program holds the windows of all Store apps: only this app's own may go.
+            match store_app(front, pid).filter(|_| force) {
+                Some(app) => terminate(app),
+                None => {
+                    let _ = PostMessageW(Some(front), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
+        } else if force {
+            terminate(pid);
+        } else {
+            let _ = EnumWindows(Some(close_window), LPARAM(pid as isize));
         }
-        let _ = CloseHandle(process);
+    }
+}
+
+fn terminate(pid: u32) {
+    unsafe {
+        if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(process, 1);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// The process of the Store app inside the frame window `front`, whose own process is `host`.
+fn store_app(front: HWND, host: u32) -> Option<u32> {
+    let mut found = (host, None);
+    unsafe {
+        let _ = EnumChildWindows(Some(front), Some(app_window), LPARAM(&mut found as *mut (u32, Option<u32>) as isize));
+    }
+    found.1
+}
+
+/// Stops at the first child window of another process than the frame's.
+unsafe extern "system" fn app_window(hwnd: HWND, param: LPARAM) -> BOOL {
+    unsafe {
+        let (host, found) = &mut *(param.0 as *mut (u32, Option<u32>));
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != *host {
+            *found = Some(pid);
+        }
+        BOOL::from(found.is_none())
     }
 }
 

@@ -12,9 +12,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBezierPath, NSButton, NSColor, NSFont,
-    NSFontWeightRegular, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScrollView, NSSlider, NSTextAlignment, NSTextDidChangeNotification,
-    NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowTitleVisibility,
+    NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSFontWeightRegular, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScrollView,
+    NSSlider, NSTextAlignment, NSTextDidChangeNotification, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
@@ -64,6 +63,17 @@ struct Edit {
     scope: String,
     /// The device popup's names after "All devices".
     devices: Vec<String>,
+    /// Profile scopes actually modified in this window; `save_now` persists ONLY these so closing an untouched
+    /// Equaliser or saving one device never clobbers external edits to other fields or profiles.
+    dirty_scopes: Vec<String>,
+}
+
+impl Edit {
+    fn mark_dirty(&mut self, scope: &str) {
+        if !self.dirty_scopes.iter().any(|s| s == scope) {
+            self.dirty_scopes.push(scope.to_string());
+        }
+    }
 }
 
 thread_local! {
@@ -141,9 +151,12 @@ define_class!(
     unsafe impl NSObjectProtocol for Target {}
 
     unsafe impl NSWindowDelegate for Target {
-        #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _n: &NSNotification) {
+        /// Closing saves the last edit, then hands the focus back, as from Settings.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
             save_now();
+            ui::leave(sender);
+            false
         }
     }
 
@@ -164,6 +177,7 @@ define_class!(
             edit(|e| {
                 let scope = e.scope.clone();
                 e.draft.profile_mut(&scope).bands[band.min(9)] = db;
+                e.mark_dirty(&scope);
             });
             changed();
         }
@@ -175,6 +189,7 @@ define_class!(
             edit(|e| {
                 let scope = e.scope.clone();
                 e.draft.profile_mut(&scope).boost = db;
+                e.mark_dirty(&scope);
             });
             changed();
         }
@@ -203,7 +218,10 @@ define_class!(
             edit(|e| e.draft.eq = true);
             config::update(|s| s.sound.eq = true);
             crate::settings::refresh();
-            changed();
+            paint();
+            if let Some((sound, _)) = draft() {
+                crate::sound::preview(&sound);
+            }
         }
 
         /// The chosen profile back to flat (nothing changed on that output).
@@ -212,6 +230,7 @@ define_class!(
             edit(|e| {
                 let scope = e.scope.clone();
                 e.draft.profiles.retain(|p| p.device != scope);
+                e.mark_dirty(&scope);
             });
             show_scope();
             changed();
@@ -237,6 +256,7 @@ fn filters_typed() {
     edit(|e| {
         let scope = e.scope.clone();
         e.draft.profile_mut(&scope).filters = text;
+        e.mark_dirty(&scope);
     });
     changed();
 }
@@ -259,17 +279,39 @@ fn changed() {
 }
 
 fn save_now() {
-    if let Some((sound, _)) = draft() {
-        config::update(|s| s.sound = sound);
-    }
+    let pending = EDIT.with(|e| {
+        let mut slot = e.borrow_mut();
+        let e = slot.as_mut()?;
+        if e.dirty_scopes.is_empty() {
+            return None;
+        }
+        let scopes: Vec<String> = std::mem::take(&mut e.dirty_scopes);
+        let updates: Vec<(String, Option<_>)> = scopes
+            .into_iter()
+            .map(|sc| {
+                let prof = e.draft.profiles.iter().find(|p| p.device == sc).cloned();
+                (sc, prof)
+            })
+            .collect();
+        Some(updates)
+    });
+    let Some(updates) = pending else { return };
+    config::update(|s| {
+        for (scope, prof) in updates {
+            s.sound.profiles.retain(|p| p.device != scope);
+            if let Some(p) = prof {
+                s.sound.profiles.push(p);
+            }
+        }
+    });
 }
 
 /// Values, curve and note for what is in the draft.
 fn paint() {
     let Some((sound, scope)) = draft() else { return };
     UI.with(|u| {
-        let Some(ui) = u.borrow().as_ref().map(|ui| (ui.values.clone(), ui.boost_value.clone(), ui.note.clone(), ui.graph.clone(), ui.scale.clone(), ui.state.clone(), ui.empty.clone(), ui.turn_on.clone())) else { return };
-        let (values, boost_value, note, graph, scale, state, empty, turn_on) = ui;
+        let ui = u.borrow();
+        let Some(Ui { values, boost_value, note, graph, scale, state, empty, turn_on, .. }) = ui.as_ref() else { return };
         state.setStringValue(&NSString::from_str(if sound.eq { "On: what you change here plays at once" } else { "Off: your changes are kept and play once it is on" }));
         turn_on.setHidden(sound.eq);
         let own = sound.profiles.iter().find(|p| p.device == scope).cloned().unwrap_or_default();
@@ -363,7 +405,8 @@ pub fn reload() {
     let fresh = config::get().sound;
     let mut differs = false;
     edit(|e| {
-        if e.draft != fresh {
+        // The save's own echo comes back a moment later, over what was typed or dragged since.
+        if e.dirty_scopes.is_empty() && e.draft != fresh {
             e.draft = fresh;
             differs = true;
         }
@@ -382,7 +425,7 @@ pub fn show() {
     let in_use = crate::sound::default_device(true).and_then(|id| crate::sound::devices().into_iter().find(|d| d.id == id)).map(|d| d.name);
     let sound = config::get().sound;
     let scope = in_use.filter(|n| sound.profiles.iter().any(|p| p.device == *n) || !sound.profiles.iter().any(|p| p.device.is_empty())).unwrap_or_default();
-    EDIT.with(|e| *e.borrow_mut() = Some(Edit { draft: sound, scope, devices: Vec::new() }));
+    EDIT.with(|e| *e.borrow_mut() = Some(Edit { draft: sound, scope, devices: Vec::new(), dirty_scopes: Vec::new() }));
     if UI.with(|u| u.borrow().is_none()) {
         build(mtm);
     }
@@ -423,14 +466,7 @@ fn build(mtm: MainThreadMarker) {
     let bands_h = 16.0 + 6.0 + SLIDER_H + 6.0 + 16.0;
     let h = TITLEBAR + 28.0 + STATE_H + 20.0 + GRAPH_H + 28.0 + bands_h + 20.0 + 32.0 + 20.0 + 28.0 + 8.0 + FILTERS_H + 8.0 + 36.0 + PAD;
     let window = ui::titled_window(mtm, NSSize::new(W, h));
-    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Livae Equaliser"));
-    window.setTitlebarAppearsTransparent(true);
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-    window.setOpaque(false);
-    window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    window.setMovableByWindowBackground(true);
     let glass = Glass::new(mtm, 0.0, s.glass.max(0.85));
     window.setContentView(Some(&glass.root));
     let v: &NSView = &glass.content;

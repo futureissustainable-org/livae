@@ -35,14 +35,18 @@ async function localTuning () {
 export async function refreshFromLivae () {
   try {
     const reply = await api.runtime.sendNativeMessage(HOST, { get: 'gate' })
+    // Its settings file has an error: the last copy stays, not the defaults.
+    if (reply?.error) return false
     // Domains as typed in Livae's settings, made canonical; a site left without one is skipped.
     const sites = (reply?.sites || []).filter(validSite)
       .map(s => ({ ...s, domains: canonicalDomains(s.domains) })).filter(s => s.domains.length > 0)
     const quotes = (reply?.quotes || []).filter(validQuote)
-    if (!sites.length && !quotes.length) return false
+    // An empty list is a choice (no sites); a list with nothing usable in it is not.
+    const none = Array.isArray(reply?.sites) && reply.sites.length === 0
+    if (!sites.length && !quotes.length && !none) return false
     await api.storage.local.set({
       livae: {
-        sites: sites.length ? sites : null,
+        sites: sites.length || none ? sites : null,
         passMinutes: Number.isFinite(reply.pass_minutes) && reply.pass_minutes > 0 ? reply.pass_minutes : null,
         quotes: quotes.length ? quotes.map(q => ({ text: q.text, author: q.author || '' })) : null,
         at: Date.now()

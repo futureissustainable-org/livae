@@ -19,6 +19,14 @@ pub fn request() {
     unsafe { AXIsProcessTrustedWithOptions(Some(dict.as_opaque())) };
 }
 
+/// Open System Settings on a Privacy & Security pane ("Privacy_Camera").
+pub fn open_privacy(pane: &str) {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    if let Some(url) = objc2_foundation::NSURL::URLWithString(&objc2_foundation::NSString::from_str(&url)) {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
 /// Folders macOS hides from apps (Spotlight results included) until the user allows each one.
 fn protected() -> [std::path::PathBuf; 3] {
     let home = crate::config::home();
@@ -42,12 +50,7 @@ pub fn folders_allowed() -> bool {
 /// Ask for the folders the first time; afterwards macOS no longer prompts, so open Files and Folders in Settings.
 pub fn allow_folders(done: fn()) {
     if folders_asked() {
-        let url = objc2_foundation::NSURL::URLWithString(objc2_foundation::ns_string!(
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
-        ));
-        if let Some(url) = url {
-            objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
-        }
+        open_privacy("Privacy_FilesAndFolders");
     } else {
         request_folders(done);
     }
@@ -106,10 +109,15 @@ pub fn caret_rect(primary_screen_height: f64) -> Option<CGRect> {
 
 /// ⌘V into whatever app is in front (needs the Accessibility permission).
 pub fn post_paste() {
+    press(9, CGEventFlags::MaskCommand);
+}
+
+/// One key pressed and let go with `flags` held, as if typed (needs the Accessibility permission).
+pub fn press(code: u16, flags: CGEventFlags) {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
     for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(source.as_deref(), 9, down);
-        CGEvent::set_flags(event.as_deref(), CGEventFlags::MaskCommand);
+        let event = CGEvent::new_keyboard_event(source.as_deref(), code, down);
+        CGEvent::set_flags(event.as_deref(), flags);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
     }
 }

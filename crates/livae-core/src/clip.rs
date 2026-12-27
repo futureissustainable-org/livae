@@ -30,8 +30,7 @@ pub fn color_of(t: &str) -> Option<(f64, f64, f64)> {
 /// Code reads as code: commands, symbols, few sentences. Prose copied from a terminal stays text.
 fn looks_like_code(t: &str, app: &str) -> bool {
     // Links are symbol-heavy but are not code: count symbols without them.
-    let body: String = t.split_whitespace().filter(|w| !w.contains("://")).collect::<Vec<_>>().join(" ");
-    let symbols = body.chars().filter(|c| "{}[]();=<>$|&/\\_:`".contains(*c)).count();
+    let symbols = t.split_whitespace().filter(|w| !w.contains("://")).flat_map(str::chars).filter(|c| "{}[]();=<>$|&/\\_:`".contains(*c)).count();
     let words = t.split_whitespace().count().max(1);
     // Sentence ends, not commas (code is full of commas).
     let sentences = t.matches(". ").count() + t.matches("? ").count() + t.matches("! ").count();
@@ -40,11 +39,15 @@ fn looks_like_code(t: &str, app: &str) -> bool {
         "cd", "ls", "git", "cargo", "npm", "npx", "pnpm", "brew", "ssh", "scp", "rsync", "python3", "python", "node", "sudo", "curl",
         "docker", "make", "bash", "sh", "echo", "export", "kill", "open",
     ];
-    if COMMANDS.contains(&first) && !t.contains(". ") {
+    // These start plain sentences too ("open the window"): a command only from a terminal, or with a symbol or a flag.
+    const ENGLISH: [&str; 5] = ["make", "echo", "export", "kill", "open"];
+    let terminal = TERMINALS.contains(&app);
+    let command = || terminal || symbols > 0 || t.split_whitespace().any(|w| w.len() > 1 && w.starts_with('-'));
+    if COMMANDS.contains(&first) && !t.contains(". ") && (!ENGLISH.contains(&first) || command()) {
         return true;
     }
     let dense = symbols as f64 / words as f64;
-    (dense > 0.6 && sentences * 10 <= words) || (TERMINALS.contains(&app) && dense > 0.3 && sentences == 0)
+    (dense > 0.6 && sentences * 10 <= words) || (terminal && dense > 0.3 && sentences == 0)
 }
 
 pub fn classify(text: &str, app: &str) -> TextKind {
@@ -77,6 +80,13 @@ mod tests {
         let prose = "**1. Framer, \"That's Framer\"** (38 s, 33M YouTube views). My pick. One continuous camera move flies through the canvas.";
         assert_eq!(classify(prose, "Ghostty"), TextKind::Text);
         assert_eq!(classify("Come in every single day and just try to do a little better.", ""), TextKind::Text);
+        // Sentences that start like a command are prose; the command itself is code.
+        for t in ["make sure to call Ana before six", "open the window", "kill the lights"] {
+            assert_eq!(classify(t, "Safari"), TextKind::Text, "{t}");
+        }
+        for (t, app) in [("make install", "Ghostty"), ("make -j4", ""), ("open ~/Downloads", ""), ("kill -9 4242", ""), ("git status", "")] {
+            assert_eq!(classify(t, app), TextKind::Code, "{t}");
+        }
         assert_eq!(color_of("#B07F53").map(|c| (c.0 * 255.0).round() as u8), Some(176));
     }
 }

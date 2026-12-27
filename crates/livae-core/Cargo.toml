@@ -18,6 +18,9 @@ sha2 = "0.11"
 toml = "0.9"
 # Draws the vendored Lucide icons and the selection lane (pure Rust; no text, fonts or raster decoders).
 resvg = { version = "0.48.1", default-features = false }
+# Local ONNX inference for opt-in look-away breaks (pure Rust, MIT/Apache-2.0, zero C++ deps).
+rten = "0.28.0"
+rten-tensor = "0.28.0"
 
 [dev-dependencies]
 tempfile = "3"

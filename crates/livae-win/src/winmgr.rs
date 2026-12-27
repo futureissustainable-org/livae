@@ -6,13 +6,11 @@ use std::collections::HashMap;
 use livae_core::commands::{self, Command};
 use livae_core::settings::Platform;
 use livae_core::window::{self, Action, Rect};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::BOOL;
 
-use crate::{app, config};
+use crate::{app, config, glass};
 
 thread_local! {
     static ORIGINALS: RefCell<HashMap<isize, (u32, Rect)>> = RefCell::new(HashMap::new());
@@ -30,16 +28,6 @@ fn frame(hwnd: HWND) -> Option<(Rect, Rect)> {
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut visible as *mut RECT).cast(), size_of::<RECT>() as u32);
         Some((rect(outer), rect(visible)))
     }
-}
-
-unsafe extern "system" fn monitor(mon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
-    unsafe {
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() {
-            (*(data.0 as *mut Vec<Rect>)).push(rect(info.rcWork));
-        }
-    }
-    BOOL(1)
 }
 
 pub fn run(action: Action, target: HWND) {
@@ -79,8 +67,7 @@ pub fn run(action: Action, target: HWND) {
             if action == Action::Restore && restore.is_none() {
                 return;
             }
-            let mut areas = Vec::new();
-            let _ = EnumDisplayMonitors(None, None, Some(monitor), LPARAM((&mut areas as *mut Vec<Rect>) as isize));
+            let areas: Vec<Rect> = glass::monitors().iter().map(|m| rect(m.work)).collect();
             if action != Action::Restore && (areas.is_empty() || (action == Action::NextDisplay && areas.len() < 2)) {
                 return;
             }
@@ -88,7 +75,7 @@ pub fn run(action: Action, target: HWND) {
             if IsZoomed(target).as_bool() {
                 let _ = ShowWindow(target, SW_RESTORE);
             }
-            let Some((outer, visible)) = frame(target) else { return };
+            let Some((_, visible)) = frame(target) else { return };
             let next = if action == Action::Restore {
                 restore
             } else {
@@ -99,16 +86,22 @@ pub fn run(action: Action, target: HWND) {
                 }
             };
             let Some(next) = next else { return };
-            let ok = SetWindowPos(
-                target,
-                None,
-                (next.x + outer.x - visible.x).round() as i32,
-                (next.y + outer.y - visible.y).round() as i32,
-                (next.w + outer.w - visible.w).round() as i32,
-                (next.h + outer.h - visible.h).round() as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .is_ok();
+            // Twice: a window that arrives on a screen of another scale resizes itself to it, and its unseen border
+            // changes too. On a screen of the same scale the second time changes nothing.
+            let mut ok = false;
+            for _ in 0..2 {
+                let Some((outer, visible)) = frame(target) else { return };
+                ok = SetWindowPos(
+                    target,
+                    None,
+                    (next.x + outer.x - visible.x).round() as i32,
+                    (next.y + outer.y - visible.y).round() as i32,
+                    (next.w + outer.w - visible.w).round() as i32,
+                    (next.h + outer.h - visible.h).round() as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .is_ok();
+            }
             if ok {
                 if action == Action::Restore {
                     saved.remove(&key);

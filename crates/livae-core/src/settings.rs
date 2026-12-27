@@ -44,6 +44,8 @@ pub struct Settings {
     pub breaks: Breaks,
     /// The evening journal (the Vesper prompt).
     pub journal: Journal,
+    /// Gentle late-evening sleep nudges (off until turned on in Settings).
+    pub sleep: Sleep,
     /// Currency for money answers when none is named ("100 usd"); empty: the system's region decides.
     pub currency: String,
     /// Text expansion: typed triggers become their snippet in any app (off until turned on).
@@ -80,6 +82,7 @@ impl Settings {
             ignore_apps,
             breaks: Breaks::default(),
             journal: Journal::defaults_for(platform),
+            sleep: Sleep::default(),
             currency: String::new(),
             expansion: false,
             updates: true,
@@ -91,12 +94,34 @@ impl Settings {
     }
 }
 
+/// How break reminders run: the classic timed break with quotes (`standard`), or a 20 s camera-gated look-away
+/// break every 20 min with a 3 s warning and no quotes (`look-away`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BreakMode {
+    #[default]
+    Standard,
+    LookAway,
+}
+
+impl BreakMode {
+    pub const ALL: [BreakMode; 2] = [BreakMode::Standard, BreakMode::LookAway];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BreakMode::Standard => "Standard (quotes)",
+            BreakMode::LookAway => "Look away (camera)",
+        }
+    }
+}
+
 /// Off until turned on in Settings. Then: 20 s mini breaks every 20 min that cannot be skipped, long breaks off,
 /// weekends off, the timer resets after 5 min away (Stretchly's rhythm).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Breaks {
     pub enabled: bool,
+    pub mode: BreakMode,
     pub mini_every_min: u32,
     pub mini_seconds: u32,
     /// A mini break cannot be skipped (Stretchly "strict mode").
@@ -122,6 +147,7 @@ impl Default for Breaks {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: BreakMode::Standard,
             mini_every_min: 20,
             mini_seconds: 20,
             mini_strict: true,
@@ -140,10 +166,12 @@ impl Default for Breaks {
 
 impl Breaks {
     /// The scheduler's rules, in seconds. A break interval, a break and a long break last at least a minute, a
-    /// second and a minute.
+    /// second and a minute. In `LookAway` mode, the rhythm is fixed to 3 s warning and 20 s every 20 min with no
+    /// long quote breaks, leaving the user's `Standard` schedule intact when switching back.
     pub fn rules(&self) -> crate::breaks::Rules {
-        crate::breaks::Rules {
+        let standard = crate::breaks::Rules {
             enabled: self.enabled,
+            mode: self.mode,
             every: self.mini_every_min.max(1) as f64 * 60.0,
             mini_seconds: self.mini_seconds.max(1) as f64,
             mini_strict: self.mini_strict,
@@ -155,6 +183,10 @@ impl Breaks {
             natural_reset: self.natural_reset_min as f64 * 60.0,
             notice: self.notice_seconds as f64,
             delay: self.delay_min.max(1) as f64 * 60.0,
+        };
+        match self.mode {
+            BreakMode::Standard => standard,
+            BreakMode::LookAway => crate::breaks::Rules { every: 20.0 * 60.0, mini_seconds: 20.0, long_enabled: false, notice: 3.0, ..standard },
         }
     }
 }
@@ -172,26 +204,25 @@ pub struct Journal {
     pub file: String,
     /// The daily Yes/No check-ins, in the order shown.
     pub habits: Vec<Habit>,
-    /// What the evening popup shows, one thing at a time: the journal, today's drill, or one after the other.
+    /// What the evening popup shows, one thing at a time: the journal, tonight's game, or one after the other.
     pub evening: EveningFlow,
-    /// The drills the evening deals from, and how it picks today's.
-    pub drills: DrillPool,
+    pub game: Tonight,
     /// While the note is snoozed, a small countdown capsule at the top of the screen; a click opens the note early.
     pub snooze_pill: bool,
 }
 
-/// The evening popup's order (Mateus, 07.12.2026). It is only ever one thing at a time: the journal or a drill.
+/// The evening popup's order (Mateus, 07.12.2026). It is only ever one thing at a time: the journal or a game.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EveningFlow {
     /// The journal, closed by Save.
     JournalOnly,
-    /// The journal; Save moves on to today's drill, which can be skipped.
+    /// The journal; Save moves on to tonight's game, which can be left.
     #[default]
     JournalThenGame,
-    /// Today's drill (or Skip), then the journal.
+    /// Tonight's game, then the journal.
     GameThenJournal,
-    /// Today's drill only.
+    /// Tonight's game only.
     GameOnly,
 }
 
@@ -202,44 +233,41 @@ impl EveningFlow {
     pub fn label(self) -> &'static str {
         match self {
             EveningFlow::JournalOnly => "Journal only",
-            EveningFlow::JournalThenGame => "Journal, then drill",
-            EveningFlow::GameThenJournal => "Drill, then journal",
-            EveningFlow::GameOnly => "Drill only",
+            EveningFlow::JournalThenGame => "Journal, then game",
+            EveningFlow::GameThenJournal => "Game, then journal",
+            EveningFlow::GameOnly => "Game only",
         }
     }
 }
 
-/// How the evening picks today's drill from the pool.
+/// Tonight's game.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum DrillMode {
-    /// One of the pool, dealt from the date (the same on the Mac and the PC), none twice before the pool is used up.
+pub enum Tonight {
+    /// Seven quick cards.
     #[default]
-    Random,
-    /// Always `pick`.
-    Pick,
+    Run,
+    /// Twenty words in five groups.
+    Board,
+    /// One one evening, the other the next.
+    Turns,
 }
 
-/// The drills the evening deals from. Ids as after `--game`: "sharp" (the day's three rounds) and the games' own
-/// ("flaw", "dial", "verdict", "digits", "groups", "lexis", "pulse", "chrono", "trivia").
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct DrillPool {
-    pub pool: Vec<String>,
-    pub mode: DrillMode,
-    /// The drill `Pick` always deals.
-    pub pick: String,
-}
+impl Tonight {
+    pub const ALL: [Tonight; 3] = [Tonight::Run, Tonight::Board, Tonight::Turns];
 
-impl Default for DrillPool {
-    /// Daily Sharp and the four judgment drills; the five older games join when ticked.
-    fn default() -> Self {
-        Self { pool: ["sharp", "flaw", "dial", "verdict", "digits"].map(String::from).to_vec(), mode: DrillMode::Random, pick: "sharp".into() }
+    /// The name in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tonight::Run => "The run",
+            Tonight::Board => "The board",
+            Tonight::Turns => "Take turns",
+        }
     }
 }
 
 /// `[journal]` as written. Files from before the evening flow had `games = false` to hide the games: that still
-/// means the journal alone, unless `evening` says otherwise.
+/// means the journal alone, unless `evening` says otherwise. A `drills` table from before 0.3.0 is left unread.
 #[derive(Deserialize)]
 #[serde(default)]
 struct JournalFile {
@@ -250,7 +278,7 @@ struct JournalFile {
     file: String,
     habits: Vec<Habit>,
     evening: Option<EveningFlow>,
-    drills: DrillPool,
+    game: Tonight,
     snooze_pill: bool,
     games: Option<bool>,
 }
@@ -266,7 +294,7 @@ impl Default for JournalFile {
             file: j.file,
             habits: j.habits,
             evening: None,
-            drills: j.drills,
+            game: j.game,
             snooze_pill: j.snooze_pill,
             games: None,
         }
@@ -276,7 +304,7 @@ impl Default for JournalFile {
 impl From<JournalFile> for Journal {
     fn from(f: JournalFile) -> Self {
         let evening = f.evening.unwrap_or(if f.games == Some(false) { EveningFlow::JournalOnly } else { EveningFlow::default() });
-        Self { enabled: f.enabled, at: f.at, snooze_min: f.snooze_min, nag_min: f.nag_min, file: f.file, habits: f.habits, evening, drills: f.drills, snooze_pill: f.snooze_pill }
+        Self { enabled: f.enabled, at: f.at, snooze_min: f.snooze_min, nag_min: f.nag_min, file: f.file, habits: f.habits, evening, game: f.game, snooze_pill: f.snooze_pill }
     }
 }
 
@@ -303,7 +331,7 @@ impl Journal {
             file: file.into(),
             habits: Vec::new(),
             evening: EveningFlow::default(),
-            drills: DrillPool::default(),
+            game: Tonight::default(),
             snooze_pill: true,
         }
     }
@@ -317,6 +345,30 @@ impl Journal {
 impl Default for Journal {
     fn default() -> Self {
         Self::defaults_for(Platform::current())
+    }
+}
+
+/// Gentle late-evening sleep nudge: off until turned on in Settings. After `after` ("HH:MM", default 23:00),
+/// pops up calmly every `every_min` minutes (default 15) until sleep or silenced for the night.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Sleep {
+    pub enabled: bool,
+    /// "HH:MM", local evening hour (default "23:00").
+    pub after: String,
+    /// Minutes between gentle nudges (default 15, minimum 1).
+    pub every_min: u32,
+}
+
+impl Default for Sleep {
+    fn default() -> Self {
+        Self { enabled: false, after: "23:00".into(), every_min: 15 }
+    }
+}
+
+impl Sleep {
+    pub fn schedule(&self) -> crate::sleep::SleepSchedule {
+        crate::sleep::SleepSchedule::new(&self.after, self.every_min)
     }
 }
 
@@ -425,27 +477,33 @@ mod tests {
         let s = parse("glass = 0.5\n[breaks]\nmini_every_min = 90\n[journal]\nat = \"21:30\"\n").unwrap();
         assert_eq!((s.breaks.rules().every, s.breaks.mini_seconds, s.journal.schedule().at.to_string()), (5400.0, 20, "21:30:00".into()));
         assert_eq!(s.journal.habits, Journal::default().habits);
-        // The capsule is on unless turned off; a file from before the evening flow reads as journal, then drill.
+        // The capsule is on unless turned off; a file from before the evening flow reads as journal, then game.
         assert!(Journal::default().snooze_pill && s.journal.snooze_pill);
-        assert_eq!((s.journal.evening, &s.journal.drills), (EveningFlow::JournalThenGame, &DrillPool::default()));
+        assert_eq!((s.journal.evening, s.journal.game), (EveningFlow::JournalThenGame, Tonight::Run));
         let off = parse("[journal]\nenabled = true\nsnooze_pill = false\n").unwrap().journal;
         assert_eq!((off.enabled, off.snooze_pill, off.snooze_min), (true, false, 15));
         let text = toml::to_string_pretty(&Settings::defaults_for(Platform::Windows)).unwrap();
         assert!(text.contains("evening = \"journal-then-game\"") && text.contains("snooze_pill = true") && !text.contains("games ="), "{text}");
+        // Look-away mode fixes the 20 min / 3 s / 20 s rhythm without overwriting custom Standard values.
+        let la = parse("[breaks]\nenabled = true\nmode = \"look-away\"\nmini_every_min = 90\nmini_seconds = 60\nlong_enabled = true\nnotice_seconds = 10\n").unwrap().breaks;
+        assert_eq!(la.mode, BreakMode::LookAway);
+        let lr = la.rules();
+        assert_eq!((lr.mode, lr.every, lr.mini_seconds, lr.notice, lr.long_enabled), (BreakMode::LookAway, 1200.0, 20.0, 3.0, false));
+        assert_eq!((la.mini_every_min, la.mini_seconds, la.notice_seconds), (90, 60, 10));
     }
 
     #[test]
-    fn the_evening_flow_and_the_drill_pool_round_trip() {
+    fn the_evening_flow_and_tonights_game_round_trip() {
         // `games = false` from before the flow meant the journal alone, and still does; a written flow wins.
         assert_eq!(parse("[journal]\ngames = false\n").unwrap().journal.evening, EveningFlow::JournalOnly);
         assert_eq!(parse("[journal]\ngames = true\n").unwrap().journal.evening, EveningFlow::JournalThenGame);
         assert_eq!(parse("[journal]\ngames = false\nevening = \"game-only\"\n").unwrap().journal.evening, EveningFlow::GameOnly);
         assert!(parse("[journal]\nevening = \"games\"\n").is_none());
-        let s = parse("[journal]\nevening = \"game-then-journal\"\n[journal.drills]\npool = [\"lexis\"]\nmode = \"pick\"\npick = \"flaw\"\n").unwrap();
+        let s = parse("[journal]\nevening = \"game-then-journal\"\ngame = \"turns\"\n").unwrap();
         assert_eq!(s.journal.evening, EveningFlow::GameThenJournal);
-        assert_eq!(s.journal.drills, DrillPool { pool: vec!["lexis".into()], mode: DrillMode::Pick, pick: "flaw".into() });
-        // A partial pool table keeps the rest of its defaults.
-        assert_eq!(parse("[journal.drills]\nmode = \"pick\"\n").unwrap().journal.drills.pool, DrillPool::default().pool);
+        assert_eq!(s.journal.game, Tonight::Turns);
+        // The drills of 0.2.0 are gone; a file that still names them reads on.
+        assert_eq!(parse("[journal]\nenabled = true\n[journal.drills]\npool = [\"lexis\"]\nmode = \"pick\"\npick = \"flaw\"\n").unwrap().journal.game, Tonight::Run);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
         save(&path, &s, "").unwrap();
@@ -476,5 +534,15 @@ mod tests {
         assert_eq!(expand("~/Projects", home), home.join("Projects"));
         assert_eq!(expand("~\\Projects", home), home.join("Projects"));
         assert_eq!(expand(" /data ", home), PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn sleep_table_defaults_and_round_trip() {
+        let d = Sleep::default();
+        assert!(!d.enabled && d.after == "23:00" && d.every_min == 15);
+        let s = parse("[sleep]\nenabled = true\nafter = \"22:30\"\nevery_min = 20\n").unwrap();
+        assert!(s.sleep.enabled && s.sleep.after == "22:30" && s.sleep.every_min == 20);
+        // Existing files without [sleep] keep defaults cleanly.
+        assert_eq!(parse("glass = 0.8\n").unwrap().sleep, d);
     }
 }

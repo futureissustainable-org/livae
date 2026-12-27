@@ -4,7 +4,7 @@ import { fakeBrowser } from './fake.mjs'
 
 // The browser's rules take domains only in canonical form (lower case, no scheme, path or spaces) and refuse the
 // whole update otherwise. This fake refuses the same way.
-const canonical = d => typeof d === 'string' && /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(d)
+const canonical = d => typeof d === 'string' && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.?$/.test(d)
 
 test('domains typed loosely in Livae still gate their sites', async () => {
   const fake = fakeBrowser({
@@ -28,11 +28,11 @@ test('domains typed loosely in Livae still gate their sites', async () => {
   await fake.listeners.installed[0]()
   const ask = message => new Promise(resolve => fake.listeners.message[0](message, {}, resolve))
 
-  assert.deepEqual(fake.rulesNow().map(r => r.condition.requestDomains), [['reddit.com', 'old.reddit.com'], ['news.example']])
+  assert.deepEqual(fake.rulesNow().map(r => r.condition.requestDomains), [['reddit.com', 'reddit.com.', 'old.reddit.com', 'old.reddit.com.'], ['news.example', 'news.example.']])
   assert.equal((await ask({ type: 'gate:info', url: 'https://www.reddit.com/r/rust' })).seconds, 7)
   assert.equal(await ask({ type: 'gate:info', url: 'https://junk.example/' }), null)
   assert.deepEqual(await ask({ type: 'gate:pass', siteId: 'reddit' }), { ok: true })
-  assert.deepEqual(fake.rulesNow().map(r => r.condition.requestDomains), [['news.example']], 'a pass lifts the rule')
+  assert.deepEqual(fake.passesNow(), ['reddit.com'], 'a pass lies over the gate')
 })
 
 test('a domain typed with www. covers the bare domain too', async () => {

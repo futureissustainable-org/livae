@@ -19,10 +19,7 @@ pub fn evaluate(q: &str) -> Option<String> {
     let value = evalexpr::eval(&q).ok()?;
     match value {
         evalexpr::Value::Int(n) => Some(n.to_string()),
-        evalexpr::Value::Float(f) if f.is_finite() => {
-            let s = format!("{f:.10}");
-            Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
-        }
+        evalexpr::Value::Float(f) if f.is_finite() => Some(crate::answers::trimmed(f, 10)),
         _ => None,
     }
 }

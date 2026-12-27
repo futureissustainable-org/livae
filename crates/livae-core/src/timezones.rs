@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use chrono::{DateTime, FixedOffset, Local, NaiveTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 
 use crate::answers::Answer;
@@ -121,7 +121,7 @@ fn clock(words: &[&str]) -> Option<(NaiveTime, usize)> {
     Some((NaiveTime::from_hms_opt(h, m, 0)?, used))
 }
 
-/// Where "here" is: the system's zone, or a fixed zone in tests.
+/// Whose clock: the system's own zone, or a named one.
 #[derive(Clone, Copy)]
 pub enum Here {
     Local,
@@ -129,21 +129,21 @@ pub enum Here {
 }
 
 impl Here {
-    fn offset(self, at: DateTime<Utc>) -> FixedOffset {
+    /// What the clock there shows at `at`.
+    fn at(self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
         match self {
-            Here::Local => Local.offset_from_utc_datetime(&at.naive_utc()).fix(),
-            Here::Zone(tz) => tz.offset_from_utc_datetime(&at.naive_utc()).fix(),
+            Here::Local => at.with_timezone(&Local).fixed_offset(),
+            Here::Zone(tz) => at.with_timezone(&tz).fixed_offset(),
         }
     }
 
-    /// The UTC moment of a wall-clock time today here.
+    /// The UTC moment of a wall-clock time today there.
     fn moment(self, t: NaiveTime, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let day = now.with_timezone(&self.offset(now)).date_naive();
-        let local = day.and_time(t);
-        Some(match self {
-            Here::Local => Local.from_local_datetime(&local).earliest()?.with_timezone(&Utc),
-            Here::Zone(tz) => tz.from_local_datetime(&local).earliest()?.with_timezone(&Utc),
-        })
+        let local = self.at(now).date_naive().and_time(t);
+        match self {
+            Here::Local => Local.from_local_datetime(&local).earliest().map(|d| d.to_utc()),
+            Here::Zone(tz) => tz.from_local_datetime(&local).earliest().map(|d| d.to_utc()),
+        }
     }
 }
 
@@ -188,16 +188,15 @@ pub fn answers_at(q: &str, now: DateTime<Utc>, here: Here) -> Vec<Answer> {
 
 fn answer_at(q: &str, now: DateTime<Utc>, here: Here) -> Option<Answer> {
     let q = q.trim().trim_end_matches('?').trim().to_lowercase();
-    let here_now = now.with_timezone(&here.offset(now));
     // The time somewhere now: "time in tokyo", "tokyo time", "what time is it in tokyo".
     let asked = ["what time is it in ", "what's the time in ", "current time in ", "time in ", "time at ", "now in ", "time "]
         .iter()
         .find_map(|p| q.strip_prefix(p))
         .or_else(|| q.strip_suffix(" time").or_else(|| q.strip_suffix(" now")));
     if let Some((label, tz)) = asked.and_then(place) {
-        let there = now.with_timezone(&tz.offset_from_utc_datetime(&now.naive_utc()).fix());
+        let there = Here::Zone(tz).at(now);
         let title = format!("{} in {label}", hm(there));
-        let detail = format!("{}, {}, {}", there.format("%a %-d %b"), utc_label(*there.offset()), gap(*there.offset(), *here_now.offset()));
+        let detail = format!("{}, {}, {}", there.format("%a %-d %b"), utc_label(*there.offset()), gap(*there.offset(), *here.at(now).offset()));
         return Some(Answer { title, detail, copy: hm(there) });
     }
     // A time to convert: "10am london" (there to here), "15:00 in sydney" (here to there), "9:30 pst to tokyo".
@@ -214,24 +213,12 @@ fn answer_at(q: &str, now: DateTime<Utc>, here: Here) -> Option<Answer> {
         }
     };
     // The moment the time names, then that moment where it is asked for.
-    let moment = match &from {
-        Some((_, tz)) => {
-            let day = now.with_timezone(tz).date_naive();
-            tz.from_local_datetime(&day.and_time(t)).earliest()?.with_timezone(&Utc)
-        }
-        None => here.moment(t, now)?,
-    };
-    let source = match &from {
-        Some((_, tz)) => moment.with_timezone(&tz.offset_from_utc_datetime(&moment.naive_utc()).fix()),
-        None => moment.with_timezone(&here.offset(moment)),
-    };
-    let (target, label) = match &to {
-        Some((label, tz)) => (moment.with_timezone(&tz.offset_from_utc_datetime(&moment.naive_utc()).fix()), format!("in {label}")),
-        None => (moment.with_timezone(&here.offset(moment)), "here".to_string()),
-    };
-    let source_label = from.as_ref().map_or("here".to_string(), |(l, _)| format!("in {l}"));
-    let title = format!("{} {label}{}", hm(target), day_note(target, source));
-    let detail = format!("{} {source_label}", hm(source));
+    let zone = |p: &Option<Place>| p.as_ref().map_or(here, |(_, tz)| Here::Zone(*tz));
+    let label = |p: &Option<Place>| p.as_ref().map_or("here".to_string(), |(l, _)| format!("in {l}"));
+    let moment = zone(&from).moment(t, now)?;
+    let (source, target) = (zone(&from).at(moment), zone(&to).at(moment));
+    let title = format!("{} {}{}", hm(target), label(&to), day_note(target, source));
+    let detail = format!("{} {}", hm(source), label(&from));
     Some(Answer { title, detail, copy: hm(target) })
 }
 

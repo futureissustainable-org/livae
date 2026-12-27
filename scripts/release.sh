@@ -16,8 +16,9 @@ LAST=$(git describe --tags --abbrev=0 --match 'v*')
 if [ $DRY = 0 ]; then
   LAST=$(gh release view -R "$REPO" --json tagName --jq .tagName)
   [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$COMMIT" ] || { echo "main has moved on; the newer push publishes"; exit 0; }
-  # A push that leaves the apps as they were (README, the add-on, CI) is no new version to anyone.
-  if git diff --quiet "$LAST" HEAD -- crates assets/fonts assets/lucide assets/Livae.icns assets/livae.ico Cargo.toml Cargo.lock; then
+  # A push that leaves the apps as they were (README, the add-on, CI) is no new version to anyone. build-mac.sh is
+  # in the list: it writes the Mac app's Info.plist and what goes in its bundle.
+  if git diff --quiet "$LAST" HEAD -- crates assets/fonts assets/lucide assets/Livae.icns assets/livae.ico Cargo.toml Cargo.lock scripts/build-mac.sh; then
     echo "the apps are the same as in $LAST"; exit 0
   fi
 fi

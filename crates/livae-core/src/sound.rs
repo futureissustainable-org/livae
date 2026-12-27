@@ -1,6 +1,8 @@
 //! Sound: the microphone and the output the system uses, chosen from a list in order, and the equaliser each output
 //! gets. The platform code lists the devices, switches them and runs the equaliser; the choices live here.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::eq::{Design, Profile};
@@ -26,6 +28,36 @@ pub struct Sound {
 /// The device to switch to: the first of `wanted` that is connected, or none (then nothing changes).
 pub fn pick<'a>(wanted: &'a [String], connected: &[String]) -> Option<&'a str> {
     wanted.iter().find(|w| connected.iter().any(|c| c == *w)).map(String::as_str)
+}
+
+/// Keeps Livae from fighting over a device: when something has switched away from the chosen one six times in ten
+/// seconds, it is left alone for a minute. One each for the output and the microphone.
+#[derive(Debug, Default)]
+pub struct SwitchGuard {
+    /// Livae's own recent switches.
+    times: Vec<Instant>,
+    until: Option<Instant>,
+}
+
+impl SwitchGuard {
+    pub const fn new() -> Self {
+        Self { times: Vec::new(), until: None }
+    }
+
+    /// Whether Livae may switch the device at `now`; a yes counts as a switch.
+    pub fn allow(&mut self, now: Instant) -> bool {
+        if self.until.is_some_and(|u| now < u) {
+            return false;
+        }
+        self.times.retain(|t| now.duration_since(*t).as_secs() < 10);
+        if self.times.len() >= 6 {
+            self.until = Some(now + Duration::from_secs(60));
+            self.times.clear();
+            return false;
+        }
+        self.times.push(now);
+        true
+    }
 }
 
 impl Sound {
@@ -131,6 +163,19 @@ mod tests {
         assert_eq!(pick(&wanted, &names(&["AirPods", "MacBook Pro Microphone"])), Some("MacBook Pro Microphone"));
         assert_eq!(pick(&wanted, &names(&["AirPods"])), None);
         assert_eq!(pick(&[], &names(&["AirPods"])), None);
+    }
+
+    #[test]
+    fn six_switches_in_ten_seconds_stand_livae_down_for_a_minute() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut g = SwitchGuard::new();
+        assert!((0..6).all(|s| g.allow(at(s))));
+        assert!(!g.allow(at(6)), "the seventh in ten seconds");
+        assert!(!g.allow(at(65)));
+        assert!(g.allow(at(66)), "a minute later");
+        let mut slow = SwitchGuard::new();
+        assert!((0..20).all(|i| slow.allow(at(i * 2))), "five in ten seconds is no fight");
     }
 
     #[test]
