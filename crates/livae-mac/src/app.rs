@@ -109,6 +109,8 @@ thread_local! {
     static BREAKS_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static JOURNAL_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static SLEEP_STATUS: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    /// Night shift in the menu: its item, on or off, and tonight.
+    static NIGHT_ITEMS: RefCell<Option<[Retained<NSMenuItem>; 3]>> = const { RefCell::new(None) };
     /// Adaptive housekeeping timer: 30 s idle, 5 s while pending shortcuts or Settings/Welcome are open.
     static HOUSEKEEPING: RefCell<Option<(Retained<NSTimer>, f64)>> = const { RefCell::new(None) };
     /// The menu-bar menu, for `--design-dump`.
@@ -353,6 +355,9 @@ pub fn settings_changed(before: &Settings, after: &Settings) {
     if before.sleep != after.sleep {
         crate::sleep::settings_changed();
     }
+    if before.night_shift != after.night_shift {
+        crate::night::settings_changed(&before.night_shift, &after.night_shift);
+    }
     if before.glass != after.glass {
         crate::launcher::set_glass(after.glass);
         crate::clipboard::set_glass(after.glass);
@@ -424,6 +429,19 @@ define_class!(
         #[unsafe(method(sleepOffTonight:))]
         fn sleep_off_tonight(&self, _s: Option<&AnyObject>) {
             crate::sleep::dismiss_tonight();
+        }
+
+        #[unsafe(method(nightToggle:))]
+        fn night_toggle(&self, _s: Option<&AnyObject>) {
+            let target = !config::with(|s| s.night_shift.enabled);
+            config::update(|s| s.night_shift.enabled = target);
+            crate::settings::refresh();
+        }
+
+        #[unsafe(method(nightTonight:))]
+        fn night_tonight(&self, _s: Option<&AnyObject>) {
+            crate::night::toggle_tonight();
+            crate::settings::refresh();
         }
 
         #[unsafe(method(eqToggle:))]
@@ -524,6 +542,16 @@ fn refresh_menu() {
     SLEEP_STATUS.with(|s| {
         if let Some(item) = s.borrow().as_ref() {
             subtitle(item, &crate::sleep::status_line());
+        }
+    });
+    NIGHT_ITEMS.with(|n| {
+        if let Some([item, toggle, tonight]) = n.borrow().as_ref() {
+            let on = config::with(|s| s.night_shift.enabled);
+            // "Off" says nothing.
+            subtitle(item, &if on { crate::night::status_line() } else { String::new() });
+            toggle.setTitle(if on { ns_string!("Turn Off") } else { ns_string!("Turn On") });
+            tonight.setTitle(if crate::night::off_tonight() { ns_string!("Back On Tonight") } else { ns_string!("Off for Tonight") });
+            tonight.setEnabled(on);
         }
     });
     EQ_ITEMS.with(|e| {
@@ -658,6 +686,17 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     sleep_item.setSubmenu(Some(&sleep_menu));
     menu.addItem(&sleep_item);
     SLEEP_STATUS.with(|s| *s.borrow_mut() = Some(sleep_item));
+    // Night shift: when it starts or ends (the subtitle), on or off, or only not tonight.
+    let night_item = item(mtm, "Night Shift", None, delegate);
+    let night_menu = NSMenu::new(mtm);
+    night_menu.setAutoenablesItems(false);
+    let night_toggle = menu_item(mtm, "Turn On", sel!(nightToggle:), "", delegate);
+    night_menu.addItem(&night_toggle);
+    let night_tonight = menu_item(mtm, "Off for Tonight", sel!(nightTonight:), "", delegate);
+    night_menu.addItem(&night_tonight);
+    night_item.setSubmenu(Some(&night_menu));
+    menu.addItem(&night_item);
+    NIGHT_ITEMS.with(|n| *n.borrow_mut() = Some([night_item.clone(), night_toggle, night_tonight]));
     // The equaliser: what it is doing (the subtitle), on or off, compare, and its window.
     let eq_item = item(mtm, "Equaliser", None, delegate);
     let eq_menu = NSMenu::new(mtm);
@@ -686,6 +725,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     crate::breaks::install(mtm);
     crate::journal::install(mtm);
     crate::sleep::install(mtm);
+    crate::night::install();
     // A test copy leaves the real devices alone unless a check asks for them.
     if !test_mode() || std::env::var_os("LIVAE_TEST_SOUND").is_some() {
         crate::sound::install();
@@ -889,6 +929,7 @@ pub(crate) fn schedule_housekeeping() {
             config::reload();
             crate::expand::apply();
             crate::sound::recheck();
+            crate::night::check();
             claim_pending();
             crate::update::tick();
             crate::welcome::refresh();

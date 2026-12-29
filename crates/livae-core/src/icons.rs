@@ -51,6 +51,7 @@ icons! {
     Search => "search",
     Settings => "settings",
     SlidersVertical => "sliders-vertical",
+    Sunset => "sunset",
     TextCursorInput => "text-cursor-input",
     TextQuote => "text-quote",
     Timer => "timer",

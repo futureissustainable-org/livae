@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{breaks, clipboard, config, expand, gate, glass, hotkeys, journal, launcher, liquid, pill, shell, sleep, sound, tray, update, year};
+use crate::{breaks, clipboard, config, expand, gate, glass, hotkeys, journal, launcher, liquid, night, pill, shell, sleep, sound, tray, update, year};
 
 const WM_RUN: u32 = WM_APP + 2;
 const WM_HOTKEY_PRESSED: u32 = WM_APP + 3;
@@ -45,6 +45,7 @@ const T_BLINK: usize = 5;
 const T_BREAKS: usize = 6;
 const T_JOURNAL: usize = 7;
 const T_SLEEP: usize = 9;
+const T_NIGHT: usize = 10;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 /// The display on/off notification, unregistered when Livae quits.
@@ -137,6 +138,11 @@ pub fn reschedule_journal() {
 /// Reschedule `T_SLEEP` to the exact sleep-nudge deadline (0 wakeups/hr when disabled).
 pub fn reschedule_sleep() {
     arm(T_SLEEP, sleep::next_check_ms());
+}
+
+/// Look at night shift again in `ms`; None leaves it to the housekeeping tick.
+pub fn night_in(ms: Option<u32>) {
+    arm(T_NIGHT, ms);
 }
 
 fn reschedule_retry() {
@@ -296,6 +302,7 @@ pub fn run() {
     }
     journal::install();
     sleep::install();
+    night::check();
     reschedule_retry();
     reschedule_breaks();
     reschedule_journal();
@@ -471,6 +478,9 @@ fn apply_settings(before: &Settings, after: &Settings) {
         sleep::settings_changed();
         reschedule_sleep();
     }
+    if before.night_shift != after.night_shift {
+        night::settings_changed(&before.night_shift, &after.night_shift);
+    }
     if after.breaks.enabled && after.breaks.mode == BreakMode::LookAway && !config::test_mode() {
         livae_core::gaze::ensure_models_async(config::data_dir(), || {});
     }
@@ -484,12 +494,19 @@ fn tick() {
     if let Some((before, after)) = reloaded {
         apply_settings(&before, &after);
     }
+    night::check();
     update::tick();
     if !config::test_mode() {
         hotkeys::retry();
     }
     tray::refresh();
     reschedule_retry();
+}
+
+/// The launcher's command: night shift off for tonight or back on; turned on when it was off altogether.
+pub fn toggle_night() {
+    if config::with(|s| s.night_shift.enabled) { night::toggle_tonight() } else { change(|s| s.night_shift.enabled = true) }
+    glass::toast(&format!("Night shift: {}", night::status_line()), glass::cursor());
 }
 
 fn command(cmd: u32) {
@@ -514,6 +531,7 @@ fn command(cmd: u32) {
             reschedule_sleep();
             tray::refresh();
         }
+        tray::NIGHT_TONIGHT => night::toggle_tonight(),
         // Each turns what the menu showed, also when the file was edited since.
         tray::BREAK_LOOK_AWAY => {
             let mode = if config::with(|s| s.breaks.mode) == BreakMode::LookAway { BreakMode::Standard } else { BreakMode::LookAway };
@@ -522,6 +540,10 @@ fn command(cmd: u32) {
         tray::GAME => {
             let evening = if config::with(|s| s.journal.evening) == EveningFlow::JournalOnly { EveningFlow::default() } else { EveningFlow::JournalOnly };
             change(|s| s.journal.evening = evening);
+        }
+        tray::NIGHT_TOGGLE => {
+            let on = !config::with(|s| s.night_shift.enabled);
+            change(|s| s.night_shift.enabled = on);
         }
         tray::EQ_TOGGLE => {
             let on = !config::with(|s| s.sound.eq);
@@ -597,6 +619,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         reschedule_sleep();
                         tray::refresh();
                     }
+                    T_NIGHT => {
+                        night::check();
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -637,12 +662,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             WM_DISPLAYCHANGE => {
                 launcher::hide();
                 clipboard::hide();
+                night::look_again();
                 LRESULT(0)
             }
             WM_WTSSESSION_CHANGE => {
                 match wparam.0 as u32 {
                     WTS_SESSION_LOCK => breaks::set_locked(true),
-                    WTS_SESSION_UNLOCK => breaks::set_locked(false),
+                    WTS_SESSION_UNLOCK => {
+                        breaks::set_locked(false);
+                        night::look_again();
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -656,12 +685,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         reschedule_journal();
                         sleep::check();
                         reschedule_sleep();
+                        night::look_again();
                     }
                     PBT_POWERSETTINGCHANGE => {
                         // The console display: 0 off, 1 on, 2 dimmed.
                         if let Some(p) = (lparam.0 as *const POWERBROADCAST_SETTING).as_ref()
                             && p.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && p.DataLength >= 1 {
                                 breaks::set_displays_off(p.Data[0] == 0);
+                                if p.Data[0] != 0 {
+                                    night::look_again();
+                                }
                             }
                     }
                     _ => {}
@@ -674,6 +707,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             WM_DESTROY => {
                 expand::stop();
+                night::restore();
                 if !config::test_mode() {
                     tray::remove();
                     let _ = RemoveClipboardFormatListener(hwnd);

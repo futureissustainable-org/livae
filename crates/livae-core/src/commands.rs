@@ -14,6 +14,8 @@ pub enum System {
     LogOut,
     EmptyTrash,
     DarkMode,
+    /// Night shift off for tonight, or back on.
+    NightShift,
     /// Quit the app that was in front when the launcher opened.
     QuitApp,
     ForceQuitApp,
@@ -51,6 +53,7 @@ const SYSTEM: &[Def] = &[
     sys(System::ShutDown, "shut-down", "Shut Down", "shutdown power off turn off"),
     sys(System::LogOut, "log-out", "Log Out", "sign out logout signout"),
     sys(System::DarkMode, "dark-mode", "Toggle Dark Mode", "dark mode light mode appearance theme"),
+    sys(System::NightShift, "night-shift", "Toggle Night Shift", "night light blue light warm dim screen dark evening tonight"),
     sys(System::QuitApp, "quit-app", "Quit App", "close app quit front"),
     sys(System::ForceQuitApp, "force-quit-app", "Force Quit App", "kill frozen not responding"),
 ];

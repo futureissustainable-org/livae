@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
+# The system's time zone by name (src/night.rs); chrono uses it already.
+iana-time-zone = "0.1"
 unicode-segmentation = "1"
 nucleo-matcher = "0.3"
 evalexpr = "13"

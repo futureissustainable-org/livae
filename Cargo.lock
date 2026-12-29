@@ -728,6 +728,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "evalexpr",
+ "iana-time-zone",
  "nucleo-matcher",
  "resvg",
  "rten",

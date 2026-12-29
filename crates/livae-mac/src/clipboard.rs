@@ -335,12 +335,6 @@ fn front_bundle() -> String {
         .unwrap_or_default()
 }
 
-/// A short confirmation just above the mouse.
-fn say(text: &str) {
-    let mouse = NSEvent::mouseLocation();
-    crate::hud::show(text, NSPoint::new(mouse.x, mouse.y + 40.0));
-}
-
 /// Settings, Clipboard, Never record from.
 fn is_ignored_bundle(bundle: &str) -> bool {
     !bundle.is_empty() && config::with(|c| c.ignore_apps.iter().any(|b| b.eq_ignore_ascii_case(bundle)))
@@ -785,7 +779,7 @@ impl Clipboard {
         self.forget_images(image);
         self.save();
         self.filter();
-        say("Image file is gone");
+        crate::hud::say("Image file is gone");
     }
 
     /// Put the item back on the clipboard and paste it into the app in front.
@@ -844,7 +838,7 @@ impl Clipboard {
         self.save();
         self.hide();
         if !then_paste {
-            return say("Copied");
+            return crate::hud::say("Copied");
         }
         let paste = config::get().paste;
         if paste && !crate::access::trusted() {
@@ -860,7 +854,7 @@ impl Clipboard {
             let after = dispatch2::DispatchTime::NOW.time(60_000_000);
             let _ = dispatch2::DispatchQueue::main().after(after, crate::access::post_paste);
         } else {
-            say("Copied. Press ⌘V to paste");
+            crate::hud::say("Copied. Press ⌘V to paste");
         }
     }
 

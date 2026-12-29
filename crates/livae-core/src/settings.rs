@@ -46,6 +46,8 @@ pub struct Settings {
     pub journal: Journal,
     /// Gentle late-evening sleep nudges (off until turned on in Settings).
     pub sleep: Sleep,
+    /// The screen darker and warmer at night (off until turned on).
+    pub night_shift: NightShift,
     /// Currency for money answers when none is named ("100 usd"); empty: the system's region decides.
     pub currency: String,
     /// Text expansion: typed triggers become their snippet in any app (off until turned on).
@@ -83,6 +85,7 @@ impl Settings {
             breaks: Breaks::default(),
             journal: Journal::defaults_for(platform),
             sleep: Sleep::default(),
+            night_shift: NightShift::default(),
             currency: String::new(),
             expansion: false,
             updates: true,
@@ -372,10 +375,37 @@ impl Sleep {
     }
 }
 
+/// Night shift: from `from` to `to` the screen is darker and warmer. Off until turned on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NightShift {
+    pub enabled: bool,
+    /// "sunset", or "HH:MM".
+    pub from: String,
+    /// "sunrise", or "HH:MM".
+    pub to: String,
+    /// How bright the screen still is at full night, in percent (50 to 100).
+    pub brightness: u32,
+    /// How warm its white is then: 0 as by day, 100 as by candlelight.
+    pub warmth: u32,
+}
+
+impl Default for NightShift {
+    fn default() -> Self {
+        Self { enabled: false, from: "sunset".into(), to: "sunrise".into(), brightness: 70, warmth: 50 }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self::defaults_for(Platform::current())
     }
+}
+
+/// An hour in the settings, "HH:MM"; None for anything else.
+pub fn clock(text: &str) -> Option<chrono::NaiveTime> {
+    let (h, m) = text.trim().split_once(':')?;
+    chrono::NaiveTime::from_hms_opt(h.trim().parse().ok()?, m.trim().parse().ok()?, 0)
 }
 
 /// The most rows a panel shows at once (and the row views each one keeps).
@@ -534,6 +564,16 @@ mod tests {
         assert_eq!(expand("~/Projects", home), home.join("Projects"));
         assert_eq!(expand("~\\Projects", home), home.join("Projects"));
         assert_eq!(expand(" /data ", home), PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn night_shift_table_defaults_and_round_trip() {
+        let d = NightShift::default();
+        assert!(!d.enabled && (d.from.as_str(), d.to.as_str(), d.brightness, d.warmth) == ("sunset", "sunrise", 70, 50));
+        let s = parse("[night_shift]\nenabled = true\nfrom = \"21:00\"\n").unwrap();
+        assert_eq!(s.night_shift, NightShift { enabled: true, from: "21:00".into(), ..d });
+        assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()).unwrap(), s);
+        assert_eq!((clock(" 7:05"), clock("sunset"), clock("24:00")), (chrono::NaiveTime::from_hms_opt(7, 5, 0), None, None));
     }
 
     #[test]

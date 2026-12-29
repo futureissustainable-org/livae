@@ -49,6 +49,7 @@ pub fn run(action: System, id: &str, front: Option<&NSRunningApplication>) {
         System::EmptyTrash => script("tell application \"Finder\" to empty trash"),
         System::EjectDisks => script("tell application \"Finder\" to eject (every disk whose ejectable is true)"),
         System::DarkMode => script("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"),
+        System::NightShift => crate::night::toggle(),
         System::QuitApp => {
             if let Some(app) = front {
                 app.terminate();

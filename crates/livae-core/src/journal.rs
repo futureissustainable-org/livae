@@ -497,9 +497,8 @@ impl Mode {
 impl Schedule {
     /// From the settings: `at` is "HH:MM" (anything unreadable means 20:00); minutes under 1 count as 1.
     pub fn new(at: &str, snooze_min: u32, nag_min: u32) -> Self {
-        let parsed = at.trim().split_once(':').and_then(|(h, m)| NaiveTime::from_hms_opt(h.trim().parse().ok()?, m.trim().parse().ok()?, 0));
         Self {
-            at: parsed.unwrap_or(NaiveTime::from_hms_opt(20, 0, 0).unwrap()),
+            at: crate::settings::clock(at).unwrap_or(NaiveTime::from_hms_opt(20, 0, 0).unwrap()),
             snooze: TimeDelta::minutes(snooze_min.max(1).into()),
             nag: TimeDelta::minutes(nag_min.max(1).into()),
         }

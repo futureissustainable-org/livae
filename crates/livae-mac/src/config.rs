@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-/// Breaks, the journal and sleep nudges have the same tables on the PC; their types live in the core.
-pub use livae_core::settings::{Breaks, Habit, Journal, Sleep};
+/// Breaks, the journal, sleep nudges and night shift have the same tables on the PC; their types live in the core.
+pub use livae_core::settings::{Breaks, Habit, Journal, NightShift, Sleep};
 use livae_core::{gate::Gate, quicklinks::Quicklink, snippets::Snippet};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -36,6 +36,8 @@ pub struct Settings {
     pub journal: Journal,
     /// Gentle late-evening sleep nudges (off until turned on in Settings).
     pub sleep: Sleep,
+    /// The screen darker and warmer at night (off until turned on).
+    pub night_shift: NightShift,
     /// Livae for Zen's sites, waits and pass length (the browser add-on reads them from Livae).
     pub gate: Gate,
     /// Apps whose copies the clipboard never records (bundle ids, e.g. "com.apple.keychainaccess").
@@ -69,6 +71,7 @@ impl Default for Settings {
             breaks: c.breaks,
             journal: c.journal,
             sleep: c.sleep,
+            night_shift: c.night_shift,
             gate: Gate::default(),
             ignore_apps: c.ignore_apps,
             currency: c.currency,
@@ -223,7 +226,9 @@ const HEADER: &str = "# Livae settings. Change them in Livae → Settings, or he
 # [[quicklinks]]: the keyword, a space and words open the url with {query} replaced (\"gh livae\").\n\
 # [sound]: outputs and inputs = device names, first choice first (Settings, Sound); [[sound.profiles]] = the Equaliser.\n\
 # [sleep]: late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\
+# [night_shift]: a darker, warmer screen at night; enabled = false until turned on. from = \"sunset\" and to = \"sunrise\", or \"HH:MM\";\n\
+#   brightness = percent left at full night (50 to 100); warmth = 0 (as by day) to 100 (candlelight). A new look shows for 3 s.\n\
 # [hotkeys]: a shortcut for any launcher command, by id: left-half = \"Ctrl+Opt+Left\", lock-screen = \"Hyper+L\".\n\
 #   Window: left-half right-half top-half bottom-half maximize almost-maximize center left-third center-third right-third\n\
 #   left-two-thirds right-two-thirds top-left top-right bottom-left bottom-right next-display restore.\n\
-#   System: lock-screen sleep displays-off restart shut-down log-out empty-trash eject dark-mode quit-app force-quit-app.\n\n";
+#   System: lock-screen sleep displays-off restart shut-down log-out empty-trash eject dark-mode night-shift quit-app force-quit-app.\n\n";

@@ -6,7 +6,7 @@ macro_rules! mac {
 }
 mac! {
     access app apps breaks camera clipboard config equalizer expand font games gate glass hud inspect
-    journal launcher list motion pane panel pill settings sleep sound system ui update visual welcome winmgr
+    journal launcher list motion night pane panel pill settings sleep sound system ui update visual welcome winmgr
     year
 }
 
