@@ -11,8 +11,8 @@ Written in Rust, native on macOS (Liquid Glass) and Windows 11, true black and q
   and the Trash takes either (on Windows, files only).
 - **Money and time**: `100 eur to ron` at the European Central Bank's daily rates (kept on disk, so it works
   offline), `time in tokyo`, `10am london` in your time, `9:30 pst to berlin`. Enter copies the answer.
-- **Commands**: lock, sleep, turn off displays, restart, shut down, log out, empty the trash, toggle dark mode,
-  quit or force quit the app in front. Ones that lose work ask for a second Enter.
+- **Commands**: lock, sleep, turn off displays, restart, shut down, log out, empty the trash, toggle dark mode or
+  night shift, quit or force quit the app in front. Ones that lose work ask for a second Enter.
 - **Window manager**: halves, thirds, two thirds, quarters, maximize, center, next display and restore for the window
   in front, from search or your own shortcuts.
 - **Quicklinks**: a keyword, a space and words (`gh livae`, `yt lofi`, `maps cluj`) search that site. Add your own.
@@ -38,6 +38,10 @@ Written in Rust, native on macOS (Liquid Glass) and Windows 11, true black and q
   answer moves the sun on in the window at the top of the panel.
 - **Sleep nudge** (off until you turn it on): from 23:00, or the hour you set, a small panel shows the time and says it is
   time for sleep. It comes back every 15 minutes until 05:00. "Off for tonight" in the menu ends it for the night.
+- **Night shift** (off until you turn it on): from sunset the screen slowly gets darker and warmer, and after sunrise it is
+  itself again. Or set your own hours, brightness and warmth. Sunset comes from your time zone, worked out on your
+  machine, so Livae never asks where you are. It uses the graphics card's own colour table: nothing is drawn over your
+  apps and screenshots keep their colours. "Off for tonight" is in the menu. On Windows it may not show on a screen in HDR.
 - **Year view**: every day of the year as a square, by mood or by habits done; point at a day or a colour to
   light the matching days.
 - **Livae for Zen** (optional browser extension in `extensions/livae-for-zen`): a short wait and a quote before distracting
@@ -81,7 +85,7 @@ Everything is in one file (the Mac also has a Settings window):
 - macOS: `~/Library/Application Support/Livae/settings.toml`
 - Windows: `%APPDATA%\Livae\settings.toml`
 
-Shortcuts, glass darkness, clipboard size, ignored apps, the `[breaks]`, `[journal]` and `[sleep]` tables
+Shortcuts, glass darkness, clipboard size, ignored apps, the `[breaks]`, `[journal]`, `[sleep]` and `[night_shift]` tables
 (`enabled = true` to turn them on, `mode = "look-away"` in `[breaks]` for the other mode) and Livae for Zen's sites all
 live there. Break quotes are in `quotes.md` next to it. A saved edit applies within a minute. Livae for Zen asks for
 its sites and quotes when the browser starts and every hour.

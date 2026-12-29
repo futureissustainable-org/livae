@@ -78,7 +78,7 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 # [[quicklinks]]: name, keyword, url; {query} in the URL becomes your search words.\n\
 # [hotkeys]: command id = shortcut, e.g. left-half = \"Hyper+Left\".\n\
 # System ids: lock-screen, sleep, displays-off, restart, shut-down, log-out.\n\
-# More system ids: empty-trash, dark-mode, quit-app, force-quit-app.\n\
+# More system ids: empty-trash, dark-mode, night-shift, quit-app, force-quit-app.\n\
 # Window ids: left-half, right-half, top-half, bottom-half, maximize, almost-maximize.\n\
 # More window ids: center, restore, next-display, left-third, center-third, right-third.\n\
 # More window ids: left-two-thirds, right-two-thirds, top-left, top-right, bottom-left, bottom-right.\n\
@@ -93,7 +93,10 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 #   its line name in the journal, so keep it when renaming). snooze_pill = false hides the countdown capsule after a snooze.\n\
 #   evening: \"journal-only\", \"journal-then-game\" (Save moves on to tonight's game), \"game-then-journal\" or \"game-only\".\n\
 #   game: tonight's game; \"run\" (seven cards from sunrise to nightfall), \"board\" (twenty words, five groups) or \"turns\" (one evening each).\n\
-# [sleep]: gentle late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\n";
+# [sleep]: gentle late-evening sleep nudge; enabled = false until turned on, after = \"23:00\", every_min = 15.\n\
+# [night_shift]: a darker, warmer screen at night; enabled = false until turned on. from = \"sunset\" and to = \"sunrise\", or \"HH:MM\";\n\
+#   brightness = percent left at full night (50 to 100); warmth = 0 (as by day) to 100 (candlelight). A new look shows for 3 s.\n\
+#   Windows lets no colour go under half: at warmth 50 the screen gets no darker than 70, at 0 it goes down to 51.\n\n";
 
 struct Current {
     settings: Settings,

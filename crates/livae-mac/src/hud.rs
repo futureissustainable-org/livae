@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSPanel, NSTextAlignment, NSTextField, NSWindowCollectionBehavior,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSEvent, NSPanel, NSTextAlignment, NSTextField, NSWindowCollectionBehavior,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -35,6 +35,12 @@ fn build(mtm: MainThreadMarker) -> Hud {
     glass.content.addSubview(&label);
     panel.setContentView(Some(&glass.root));
     Hud { panel, glass, label, shown: 0 }
+}
+
+/// Show `text` just above the mouse.
+pub fn say(text: &str) {
+    let mouse = NSEvent::mouseLocation();
+    show(text, NSPoint::new(mouse.x, mouse.y + 40.0));
 }
 
 /// Show `text` centred on `at` (screen point, AppKit coordinates) for about 1.4 s.

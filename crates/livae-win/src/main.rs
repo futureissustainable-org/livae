@@ -34,6 +34,8 @@ mod liquid;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
+mod night;
+#[cfg(windows)]
 mod note;
 #[cfg(windows)]
 mod pane;

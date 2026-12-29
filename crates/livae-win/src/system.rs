@@ -69,6 +69,7 @@ pub fn run(action: System, front: HWND) {
                 let _ = SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
             }
             System::DarkMode => dark_mode(),
+            System::NightShift => app::toggle_night(),
             System::QuitApp | System::ForceQuitApp => quit_app(front, action == System::ForceQuitApp),
             System::EjectDisks => {}
         }

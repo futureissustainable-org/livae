@@ -17,6 +17,7 @@ pub mod icons;
 pub mod journal;
 pub mod motion;
 pub mod needs;
+pub mod night;
 pub mod paint;
 pub mod quicklinks;
 pub mod rangefinder;

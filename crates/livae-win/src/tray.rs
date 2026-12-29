@@ -46,6 +46,8 @@ pub const BREAK_LOOK_AWAY: u32 = 21;
 pub const SLEEP_SHOW: u32 = 22;
 pub const SLEEP_OFF: u32 = 23;
 pub const GAME: u32 = 24;
+pub const NIGHT_TOGGLE: u32 = 25;
+pub const NIGHT_TONIGHT: u32 = 26;
 
 /// What the icon shows: (paused, the dot's colour, light taskbar).
 type Look = (bool, Option<[u8; 3]>, bool);
@@ -216,6 +218,12 @@ pub fn menu(hwnd: HWND) -> u32 {
             separator(sub);
             item(sub, MF_STRING, SLEEP_SHOW, "Show nudge now");
             item(sub, MF_STRING, SLEEP_OFF, "Off for tonight");
+        });
+        // Night shift: when it starts or ends, on or off, or only not tonight.
+        submenu(m, "Night shift", &crate::night::status_line(), |sub| {
+            separator(sub);
+            item(sub, MF_STRING, NIGHT_TOGGLE, if s.night_shift.enabled { "Turn off" } else { "Turn on" });
+            item(sub, if s.night_shift.enabled { MF_STRING } else { MF_GRAYED }, NIGHT_TONIGHT, if crate::night::off_tonight() { "Back on tonight" } else { "Off for tonight" });
         });
         // The equaliser: what it is doing, on or off, and where its profiles live (settings.toml, [sound]).
         submenu(m, "Equaliser", &crate::sound::status(), |sub| {

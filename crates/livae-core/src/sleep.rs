@@ -52,13 +52,9 @@ pub struct SleepSchedule {
 impl SleepSchedule {
     /// Parse `after` as `"HH:MM"` (defaults to `23:00` if unreadable); `every_min` clamps to `>= 1`.
     pub fn new(after: &str, every_min: u32) -> Self {
-        let parsed = after
-            .trim()
-            .split_once(':')
-            .and_then(|(h, m)| NaiveTime::from_hms_opt(h.trim().parse().ok()?, m.trim().parse().ok()?, 0));
         let mins = every_min.max(1);
         Self {
-            after: parsed.unwrap_or_else(|| NaiveTime::from_hms_opt(23, 0, 0).unwrap()),
+            after: crate::settings::clock(after).unwrap_or_else(|| NaiveTime::from_hms_opt(23, 0, 0).unwrap()),
             every: TimeDelta::minutes(mins.into()),
             every_min: mins,
         }

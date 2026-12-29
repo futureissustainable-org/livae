@@ -46,7 +46,7 @@ const BUTTON_W: f64 = 104.0;
 const CONTROL_H: f64 = 32.0;
 const VALUE_W: f64 = 220.0;
 /// The panes: id, title, icon.
-const PANES: [(&str, &str, Icon); 8] = [
+const PANES: [(&str, &str, Icon); 9] = [
     ("general", "General", Icon::Settings),
     ("search", "Search", Icon::Search),
     ("clipboard", "Clipboard", Icon::Clipboard),
@@ -55,6 +55,7 @@ const PANES: [(&str, &str, Icon); 8] = [
     ("sound", "Sound", Icon::Volume2),
     ("expansion", "Text Expansion", Icon::TextCursorInput),
     ("sleep", "Sleep", Icon::Moon),
+    ("night", "Night Shift", Icon::Sunset),
 ];
 const HISTORY: [usize; 4] = [100, 500, 1000, 5000];
 const RESULTS: [u32; 7] = [5, 6, 7, 8, 9, 10, 12];
@@ -63,6 +64,10 @@ const BREAK_SECONDS: [u32; 4] = [20, 30, 60, 120];
 const JOURNAL_AT: [&str; 6] = ["18:00", "19:00", "20:00", "21:00", "22:00", "23:00"];
 const SLEEP_AFTER: [&str; 9] = ["21:00", "21:30", "22:00", "22:30", "23:00", "23:30", "00:00", "00:30", "01:00"];
 const SLEEP_EVERY: [u32; 7] = [5, 10, 15, 20, 30, 45, 60];
+const NIGHT_FROM: [&str; 9] = ["sunset", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00", "00:00"];
+const NIGHT_TO: [&str; 6] = ["sunrise", "05:00", "06:00", "07:00", "08:00", "09:00"];
+const NIGHT_BRIGHTNESS: [u32; 6] = [100, 90, 80, 70, 60, 50];
+const NIGHT_WARMTH: [u32; 5] = [0, 25, 50, 75, 100];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recording {
@@ -100,6 +105,10 @@ struct Ui {
     sleep_status: Retained<NSTextField>,
     sleep_after: Retained<NSPopUpButton>,
     sleep_every: Retained<NSPopUpButton>,
+    night_on: Retained<NSSwitch>,
+    night_status: Retained<NSTextField>,
+    /// Starts, ends, brightness and warmth.
+    night: [Retained<NSPopUpButton>; 4],
     /// The habits' names under their row, and the menus that rename and remove one.
     habits_help: Retained<NSTextField>,
     rename: Retained<NSPopUpButton>,
@@ -345,6 +354,41 @@ define_class!(
         #[unsafe(method(previewSleep:))]
         fn preview_sleep(&self, _s: Option<&AnyObject>) {
             crate::sleep::show();
+        }
+
+        #[unsafe(method(nightToggled:))]
+        fn night_toggled(&self, sender: Option<&AnyObject>) {
+            let Some(on) = switched(sender) else { return };
+            config::update(|s| s.night_shift.enabled = on);
+            refresh();
+        }
+
+        #[unsafe(method(nightFromChanged:))]
+        fn night_from_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &NIGHT_FROM) else { return };
+            config::update(|s| s.night_shift.from = picked.to_string());
+            refresh();
+        }
+
+        #[unsafe(method(nightToChanged:))]
+        fn night_to_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &NIGHT_TO) else { return };
+            config::update(|s| s.night_shift.to = picked.to_string());
+            refresh();
+        }
+
+        #[unsafe(method(nightBrightnessChanged:))]
+        fn night_brightness_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &NIGHT_BRIGHTNESS) else { return };
+            config::update(|s| s.night_shift.brightness = picked);
+            refresh();
+        }
+
+        #[unsafe(method(nightWarmthChanged:))]
+        fn night_warmth_changed(&self, sender: Option<&AnyObject>) {
+            let Some(picked) = choice(sender, &NIGHT_WARMTH) else { return };
+            config::update(|s| s.night_shift.warmth = picked);
+            refresh();
         }
 
         #[unsafe(method(addHabit:))]
@@ -733,8 +777,7 @@ fn finish_recording(shortcut: Option<String>) {
         let other = { let c = config::get(); if which == Recording::Launcher { c.clipboard } else { c.launcher } };
         if s.eq_ignore_ascii_case(&other) {
             let what = if which == Recording::Launcher { "the clipboard" } else { "search" };
-            let mouse = NSEvent::mouseLocation();
-            crate::hud::show(&format!("{} already opens {what}", crate::ui::shortcut_label(&s)), NSPoint::new(mouse.x, mouse.y + 40.0));
+            crate::hud::say(&format!("{} already opens {what}", crate::ui::shortcut_label(&s)));
         } else {
             config::update(|c| if which == Recording::Launcher { c.launcher = s } else { c.clipboard = s });
         }
@@ -813,6 +856,12 @@ fn length_label(sec: u32) -> String {
     if sec < 60 || !sec.is_multiple_of(60) { format!("{sec} s") } else { format!("{} min", sec / 60) }
 }
 
+/// Night shift's start or end in its menu: "Sunset", or the hour.
+fn night_label(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map(|c| c.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
 /// Keep a popup in sync with `current`, appending a custom item when `settings.toml` holds a valid non-preset value.
 fn sync_popup_value(popup: &NSPopUpButton, presets: &[String], current: &str) {
     let base = presets.len() as isize;
@@ -861,6 +910,15 @@ fn refresh_now() {
         sync_popup_value(&ui.sleep_every, &SLEEP_EVERY.map(|m| format!("{m} min")), &format!("{} min", s.sleep.every_min.max(1)));
         ui.sleep_after.setEnabled(s.sleep.enabled);
         ui.sleep_every.setEnabled(s.sleep.enabled);
+        let n = &s.night_shift;
+        ui.night_on.setState(if n.enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+        ui.night_status.setStringValue(&NSString::from_str(&crate::night::status_line()));
+        let [from, to, brightness, warmth] = &ui.night;
+        sync_popup_value(from, &NIGHT_FROM.map(night_label), &night_label(n.from.trim()));
+        sync_popup_value(to, &NIGHT_TO.map(night_label), &night_label(n.to.trim()));
+        sync_popup_value(brightness, &NIGHT_BRIGHTNESS.map(|v| format!("{v}%")), &format!("{}%", n.brightness));
+        sync_popup_value(warmth, &NIGHT_WARMTH.map(|v| format!("{v}%")), &format!("{}%", n.warmth));
+        ui.night.iter().for_each(|p| p.setEnabled(n.enabled));
         ui.ignore_reset.setHidden(s.ignore_apps == config::Settings::default().ignore_apps);
         let (items, pinned) = crate::clipboard::counts();
         ui.history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
@@ -1113,7 +1171,7 @@ fn build(mtm: MainThreadMarker) {
     let root: &NSView = &glass.content;
 
     // The sidebar: one row per pane, its icon and name; the chosen one sits on the lit lane from the window's edge,
-    // its name white. Arrow keys and Cmd+1 to 8 move between panes too.
+    // its name white. Arrow keys and Cmd+1 to 9 move between panes too.
     let selection = crate::ui::lane(mtm);
     root.addSubview(&selection);
     let mut buttons = Vec::new();
@@ -1334,7 +1392,7 @@ fn build(mtm: MainThreadMarker) {
     p.row("Settings file", &[(&edit, BUTTON_W, CONTROL_H)], Some(&edit_help));
     views.push(v);
 
-    // Sleep (Cmd+8, last so Cmd+1 to 7 stay where they were): the nudge on or off with what it will do next, then
+    // Sleep (Cmd+8): the nudge on or off with what it will do next, then
     // the bedtime and how often it comes back, then a look at the card. The same three groups as Breaks and Journal.
     let v = pane_view();
     let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
@@ -1362,6 +1420,27 @@ fn build(mtm: MainThreadMarker) {
     p.row("Nudge card", &[(&sleep_preview, BUTTON_W, CONTROL_H)], Some(&sleep_help));
     views.push(v);
 
+    // Night shift (Cmd+9): on or off with when it starts or ends, its hours, then its look. `refresh_now` picks the values.
+    let v = pane_view();
+    let mut p = Pane { mtm, view: &v, top: TITLEBAR - 8.0 };
+    p.title("Night Shift");
+    let night_on = switch(s.night_shift.enabled, sel!(nightToggled:));
+    let night_status = help();
+    p.row("Night shift", &[(&night_on, 40.0, 22.0)], Some(&night_status));
+    p.group();
+    let night_from = popup(NIGHT_FROM.map(night_label).to_vec(), 0, sel!(nightFromChanged:));
+    p.row("Starts", &[(&night_from, VALUE_W, CONTROL_H)], None);
+    let night_to = popup(NIGHT_TO.map(night_label).to_vec(), 0, sel!(nightToChanged:));
+    p.row("Ends", &[(&night_to, VALUE_W, CONTROL_H)], None);
+    p.group();
+    let night_brightness = popup(NIGHT_BRIGHTNESS.map(|v| format!("{v}%")).to_vec(), 0, sel!(nightBrightnessChanged:));
+    p.row("Brightness", &[(&night_brightness, VALUE_W, CONTROL_H)], None);
+    let night_warmth = popup(NIGHT_WARMTH.map(|v| format!("{v}%")).to_vec(), 0, sel!(nightWarmthChanged:));
+    let night_help = help();
+    night_help.setStringValue(ns_string!("A new look shows for three seconds"));
+    p.row("Warmth", &[(&night_warmth, VALUE_W, CONTROL_H)], Some(&night_help));
+    views.push(v);
+
     // Shortcut recording: the next key press in this window becomes the shortcut; Esc cancels.
     let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let ev = unsafe { event.as_ref() };
@@ -1370,7 +1449,7 @@ fn build(mtm: MainThreadMarker) {
             return event.as_ptr();
         }
         if RECORDING.with(|r| r.get()).is_none() {
-            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 8 jump to one.
+            // Up and down move between panes (unless a text box has the keyboard), Cmd+1 to 9 jump to one.
             let typing = ev.window(MainThreadMarker::new().unwrap()).and_then(|w| w.firstResponder()).is_some_and(|r| r.isKindOfClass(<objc2_app_kit::NSTextView as objc2::ClassType>::class()));
             let now = PANE.with(|p| p.get());
             let cmd = ev.modifierFlags().contains(NSEventModifierFlags::Command);
@@ -1407,6 +1486,7 @@ fn build(mtm: MainThreadMarker) {
             window, glass, glass_slider: slider, launcher, clipboard, results, recent, folders, home_only: reset, paste, keep, ignored, ignore_reset, history_count,
             breaks_on, breaks_status, break_mode, break_mode_help, break_every: every, break_length: length, weekends, camera_access,
             journal_on, journal_at: at, journal_status, sleep_on, sleep_status, sleep_after, sleep_every,
+            night_on, night_status, night: [night_from, night_to, night_brightness, night_warmth],
             habits_help, rename, remove, evening: evening_menu, game, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
